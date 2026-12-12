@@ -85,23 +85,28 @@ func TestMCPToolsAndSessionCleanup(t *testing.T) {
 	if err := json.Unmarshal(h.exchange(t, "tools", "tools/list", nil), &listed); err != nil {
 		t.Fatal(err)
 	}
-	var names []string
+	nameSet := make(map[string]bool, len(listed.Tools))
 	for _, tool := range listed.Tools {
 		if tool.Input == nil {
 			t.Fatalf("missing schema for %s", tool.Name)
 		}
-		names = append(names, tool.Name)
+		nameSet[tool.Name] = true
 	}
-	wantNames := []string{"list_brands", "session_start", "session_status", "session_stop", "open_tab", "list_tabs",
+	legacyNames := []string{"list_brands", "session_start", "session_status", "session_stop", "open_tab", "list_tabs",
 		"close_tab", "release_tab", "navigate", "snapshot", "extract", "brand_fetch", "screenshot", "click", "hover",
 		"drag", "scroll", "fill", "insert_text", "press_key", "select_option", "batch_actions", "upload_file",
 		"wait_for", "handle_dialog", "request_human_handoff"}
-	if !reflect.DeepEqual(names, wantNames) {
-		t.Fatalf("tools = %v, want %v", names, wantNames)
+	for _, want := range legacyNames {
+		if !nameSet[want] {
+			t.Fatalf("missing expected MCP tool %q in %v", want, nameSet)
+		}
 	}
 
 	h.exchange(t, "brands", "tools/call", tool("list_brands", nil))
-	h.exchange(t, "start", "tools/call", tool("session_start", map[string]any{"brand": "Example"}))
+	startedRaw := h.exchange(t, "start", "tools/call", tool("session_start", map[string]any{"brand": "Example"}))
+	if strings.Contains(string(startedRaw), "job-token") || strings.Contains(string(startedRaw), "session_token") {
+		t.Fatalf("MCP session_start leaked session_token: %s", startedRaw)
+	}
 	for i := 0; i < 16; i++ {
 		h.send(t, "wait"+strconv.Itoa(i), "tools/call", tool("wait_for", map[string]any{"tab_id": "tab", "text": "ready"}))
 		select {
@@ -207,16 +212,17 @@ func TestMCPToolSchemas(t *testing.T) {
 	}
 	var result struct {
 		Tools []struct {
-			Name        string         `json:"name"`
-			Description string         `json:"description"`
-			InputSchema browser.Schema `json:"inputSchema"`
+			Name        string                   `json:"name"`
+			Description string                   `json:"description"`
+			InputSchema browser.Schema           `json:"inputSchema"`
+			Annotations *browser.ToolAnnotations `json:"annotations"`
 		} `json:"tools"`
 	}
 	if err := json.Unmarshal(reply.Result, &result); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != 26 || len(browser.Tools) != 26 {
-		t.Fatalf("MCP exposes %d tools and browser defines %d, want 26", len(result.Tools), len(browser.Tools))
+	if len(result.Tools) != len(browser.Tools) || len(browser.Tools) < 50 {
+		t.Fatalf("MCP exposes %d tools and browser defines %d, want >= 50 matching tools", len(result.Tools), len(browser.Tools))
 	}
 	seen := make(map[string]bool)
 	for _, exposed := range result.Tools {
@@ -228,6 +234,9 @@ func TestMCPToolSchemas(t *testing.T) {
 			if exposed.Description == "" {
 				t.Fatal("missing tool description")
 			}
+			if exposed.Annotations == nil {
+				t.Fatal("missing MCP tool annotations")
+			}
 			definition, ok := browser.Lookup(exposed.Name)
 			if !ok {
 				t.Fatalf("MCP exposed unknown tool %q", exposed.Name)
@@ -236,8 +245,13 @@ func TestMCPToolSchemas(t *testing.T) {
 				t.Fatalf("MCP schema = %+v, want %+v", exposed.InputSchema, definition.InputSchema)
 			}
 			validateSchema(t, exposed.InputSchema)
+			for pname, prop := range exposed.InputSchema.Properties {
+				if prop.Description == "" {
+					t.Fatalf("property %q missing description", pname)
+				}
+			}
 			_, hasSession := exposed.InputSchema.Properties["session_id"]
-			if hasSession != definition.Session {
+			if exposed.Name != "session_attach" && hasSession != definition.Session {
 				t.Fatalf("session_id present = %v, tool session = %v", hasSession, definition.Session)
 			}
 		})
@@ -312,12 +326,14 @@ func validateProperty(t *testing.T, path string, property browser.Property) {
 func TestOptimalToolContracts(t *testing.T) {
 	extract := expectTool(t, "extract", "page.extract", true, []string{"tab_id"}, map[string]string{
 		"tab_id": "string", "mode": "string", "scope_ref": "string", "max_chars": "integer",
+		"offset": "integer", "mode_budgets": "object",
 	})
-	requireEnum(t, property(t, extract, "mode"), "markdown", "links", "forms", "tables", "text", "all")
+	requireEnum(t, property(t, extract, "mode"), "markdown", "text", "links", "forms", "tables", "structured", "all")
 
 	fetch := expectTool(t, "brand_fetch", "page.fetch", true, []string{"tab_id", "url"}, map[string]string{
 		"tab_id": "string", "url": "string", "method": "string", "headers": "object", "body": "string",
 		"cache": "string", "response_type": "string", "max_bytes": "integer",
+		"mode": "string", "format": "string", "max_chars": "integer", "timeout_ms": "integer",
 	})
 	requireEnum(t, property(t, fetch, "method"), "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
 	requireEnum(t, property(t, fetch, "cache"), "default", "force-cache", "no-cache", "reload")
@@ -359,9 +375,9 @@ func TestOptimalToolContracts(t *testing.T) {
 	requireStringArray(t, step.Properties["modifiers"], "modifiers")
 	requireStringArray(t, step.Properties["values"], "values")
 
-	expectTool(t, "release_tab", "tab.release", true, []string{"tab_id"}, map[string]string{"tab_id": "string"})
+	expectTool(t, "release_tab", "tab.release", true, []string{"tab_id"}, map[string]string{"tab_id": "string", "to": "string"})
 	open := expectTool(t, "open_tab", "tab.open", true, []string{"url"}, map[string]string{
-		"url": "string", "viewport": "object", "block_media": "boolean",
+		"url": "string", "viewport": "object", "block_media": "boolean", "wait_until": "string", "timeout_ms": "integer",
 	})
 	viewport := property(t, open, "viewport")
 	if !reflect.DeepEqual(viewport.Required, []string{"width", "height"}) ||
@@ -370,8 +386,9 @@ func TestOptimalToolContracts(t *testing.T) {
 	}
 
 	snapshot := expectTool(t, "snapshot", "page.snapshot", true, []string{"tab_id"}, map[string]string{
-		"tab_id": "string", "scope_ref": "string", "interactive_only": "boolean", "diff_from_gen": "integer",
-		"format": "string", "max_nodes": "integer",
+		"tab_id": "string", "scope_ref": "string", "interactive_only": "boolean", "viewport_only": "boolean",
+		"roles": "array", "fields": "array", "include_boxes": "boolean", "diff_from_gen": "integer",
+		"format": "string", "max_nodes": "integer", "max_bytes": "integer",
 	})
 	requireEnum(t, property(t, snapshot, "format"), "json", "compact")
 
@@ -551,9 +568,12 @@ func expectTool(t *testing.T, name, method string, session bool, required []stri
 	}
 	wantProperties := len(properties)
 	if session {
-		wantProperties++
+		wantProperties += 2
 		if tool.InputSchema.Properties["session_id"].Type != "string" {
 			t.Fatalf("%s session_id schema = %+v", name, tool.InputSchema.Properties["session_id"])
+		}
+		if tool.InputSchema.Properties["brand"].Type != "string" {
+			t.Fatalf("%s brand schema = %+v", name, tool.InputSchema.Properties["brand"])
 		}
 	}
 	if len(tool.InputSchema.Properties) != wantProperties {
@@ -613,9 +633,16 @@ func testMCPProtocol(t *testing.T, version string) {
 	}
 	var data struct {
 		ProtocolVersion string `json:"protocolVersion"`
+		ServerInfo      struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"serverInfo"`
 	}
 	if err := json.Unmarshal(reply.Result, &data); err != nil || data.ProtocolVersion != version {
 		t.Fatalf("unexpected initialize result %s", reply.Result)
+	}
+	if data.ServerInfo.Version != browser.ServerVersion || !strings.HasPrefix(data.ServerInfo.Version, "1.2.") {
+		t.Fatalf("serverInfo.version = %q, want %q", data.ServerInfo.Version, browser.ServerVersion)
 	}
 	for _, id := range []string{"ping", "list"} {
 		reply = mcpReply{}
@@ -625,6 +652,97 @@ func testMCPProtocol(t *testing.T, version string) {
 	}
 	if err := dec.Decode(&reply); err != io.EOF {
 		t.Fatalf("expected EOF after the list response, got %v", err)
+	}
+}
+
+func TestMCPStructuredErrorsAndTokenScrubbing(t *testing.T) {
+	runtime := testserver.Runtime(t)
+	secretToken := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	socket := testserver.Start(t, runtime, "cccccccc", "errtest", func(req testserver.Request) (any, *protocol.Error) {
+		switch req.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "session.start":
+			return map[string]any{
+				"session_id":    "job-err",
+				"session_token": secretToken,
+				"nested":        map[string]any{"csrf_token": "should-be-stripped", "ok": true},
+			}, nil
+		case "input.click":
+			raw, _ := json.Marshal(map[string]any{
+				"agent_code": "origin_not_allowed",
+				"retryable":  false,
+				"hint":       "Add origin to allowlist; never leak " + secretToken,
+				"url":        "https://blocked.example/secret",
+			})
+			return nil, &protocol.Error{Code: -32040, Message: "origin blocked for " + secretToken, Data: raw}
+		case "page.extract":
+			return map[string]any{"token_count": 42, "text": "hello " + secretToken}, nil
+		case "page.screenshot":
+			return map[string]any{"mime_type": "image/jpeg", "data_base64": "/9j/"}, nil
+		case "session.stop":
+			return map[string]any{"ok": true, "echo": secretToken}, nil
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected"}
+	})
+
+	h := startMCP(t)
+	t.Setenv("STRATACAT_AGENT_SOCK", socket)
+	h.run(t)
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	h.send(t, "", "notifications/initialized", nil)
+
+	startRaw := h.exchange(t, "start", "tools/call", tool("session_start", map[string]any{"brand": "Example"}))
+	if strings.Contains(string(startRaw), secretToken) || strings.Contains(string(startRaw), "session_token") || strings.Contains(string(startRaw), "csrf_token") {
+		t.Fatalf("session_start leaked token fields: %s", startRaw)
+	}
+
+	h.send(t, "click", "tools/call", tool("click", map[string]any{"tab_id": "tab-1", "ref": "@f0e1"}))
+	select {
+	case reply := <-h.replies:
+		if reply.ID != "click" || reply.Error != nil {
+			t.Fatalf("unexpected click reply: %+v", reply)
+		}
+		if strings.Contains(string(reply.Result), secretToken) {
+			t.Fatalf("error result leaked session token: %s", reply.Result)
+		}
+		var res struct {
+			IsError           bool                     `json:"isError"`
+			Content           []struct{ Type, Text string } `json:"content"`
+			StructuredContent *browser.StructuredError `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(reply.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		if !res.IsError || res.StructuredContent == nil || res.StructuredContent.Code != "origin_not_allowed" {
+			t.Fatalf("unexpected structured error: %+v (%s)", res, reply.Result)
+		}
+		if !strings.HasPrefix(res.Content[0].Text, "[origin_not_allowed] ") {
+			t.Fatalf("error content text = %q, want [origin_not_allowed] prefix", res.Content[0].Text)
+		}
+	case <-h.ctx.Done():
+		t.Fatal("timed out waiting for click error")
+	}
+
+	extractRaw := h.exchange(t, "extract", "tools/call", tool("extract", map[string]any{"tab_id": "tab-1"}))
+	if !strings.Contains(string(extractRaw), "token_count") {
+		t.Fatalf("extract stripped legitimate data field token_count: %s", extractRaw)
+	}
+	if strings.Contains(string(extractRaw), secretToken) {
+		t.Fatalf("extract leaked session token value: %s", extractRaw)
+	}
+	jpegRaw := h.exchange(t, "shot", "tools/call", tool("screenshot", map[string]any{"tab_id": "tab-1", "format": "jpeg"}))
+	if !strings.Contains(string(jpegRaw), `"mimeType":"image/jpeg"`) {
+		t.Fatalf("screenshot rejected image/jpeg: %s", jpegRaw)
+	}
+	stopRaw := h.exchange(t, "stop", "tools/call", tool("session_stop", map[string]any{}))
+	if strings.Contains(string(stopRaw), secretToken) {
+		t.Fatalf("session_stop leaked cleared session token: %s", stopRaw)
+	}
+
+	h.input.Close()
+	if err := <-h.done; err != nil {
+		t.Fatal(err)
 	}
 }
 

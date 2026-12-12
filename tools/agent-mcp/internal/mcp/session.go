@@ -15,11 +15,38 @@ import (
 type session struct {
 	// Serializes changes to session ownership, including shutdown.
 	lifecycle sync.Mutex
-	// Protects the active handle and connection, independently of browser calls.
-	mu     sync.Mutex
-	target client.Target
-	active browser.SessionHandle
-	conn   *client.Client
+	// Protects the active handle, seen tokens, and connection, independently of browser calls.
+	mu         sync.Mutex
+	target     client.Target
+	active     browser.SessionHandle
+	seenTokens []string
+	conn       *client.Client
+}
+
+func (s *session) rememberTokenLocked(token string) {
+	if token == "" {
+		return
+	}
+	for _, existing := range s.seenTokens {
+		if existing == token {
+			return
+		}
+	}
+	s.seenTokens = append(s.seenTokens, token)
+	if len(s.seenTokens) > 16 {
+		s.seenTokens = s.seenTokens[len(s.seenTokens)-16:]
+	}
+}
+
+func (s *session) knownTokens() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active.Token != "" {
+		s.rememberTokenLocked(s.active.Token)
+	}
+	out := make([]string, len(s.seenTokens))
+	copy(out, s.seenTokens)
+	return out
 }
 
 func sessionRejected(err error) bool {
@@ -27,11 +54,7 @@ func sessionRejected(err error) bool {
 	if !errors.As(err, &rpc) {
 		return false
 	}
-	var data struct {
-		AgentCode string `json:"agent_code"`
-	}
-	json.Unmarshal(rpc.Data, &data)
-	switch data.AgentCode {
+	switch rpc.AgentCode() {
 	case "session_not_found", "invalid_session_token", "unauthorized", "invalid_token":
 		return true
 	}
@@ -52,6 +75,9 @@ func (s *session) connect(ctx context.Context) (*client.Client, browser.SessionH
 			return s.conn, s.active, nil
 		}
 	}
+	if s.active.Token != "" {
+		s.rememberTokenLocked(s.active.Token)
+	}
 	conn, err := client.Connect(ctx, s.target, s.active.Token)
 	if err != nil {
 		if s.active.Token != "" && sessionRejected(err) {
@@ -62,6 +88,12 @@ func (s *session) connect(ctx context.Context) (*client.Client, browser.SessionH
 	s.conn = conn
 	s.target = client.Target{Socket: conn.SocketPath()}
 	return conn, s.active, nil
+}
+
+func (s *session) activeToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active.Token
 }
 
 func (s *session) clearHandle(active browser.SessionHandle) {
@@ -125,6 +157,7 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		}
 		s.mu.Lock()
 		s.active = started
+		s.rememberTokenLocked(started.Token)
 		s.mu.Unlock()
 		if started.Token == "" {
 			return nil, errors.New("browser did not return a reconnectable session token")

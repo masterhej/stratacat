@@ -8,7 +8,7 @@
       "auth_tier": "session",
       "session": true,
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
-      "description": "Open a new background tab inside the session's brand profile, optionally waiting for load completion and returning HTTP status and redirect/block attribution.",
+      "description": "Open a new background tab inside the session's brand profile (optionally blocking media), awaiting load completion and returning HTTP status and redirect/block attribution.",
       "properties": {
         "url": { "type": "string", "description": "Initial URL to load (must be allowed by navigate_allow)." },
         "viewport": {
@@ -108,7 +108,7 @@
       "auth_tier": "session",
       "session": true,
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
-      "description": "Release a tab back to the brand pool for another session to claim, or convert it to a normal visible human tab.",
+      "description": "Release a tab back to the brand pool or hand it to the human without closing it.",
       "properties": {
         "tab_id": { "type": "string", "description": "Tab identifier to release." },
         "to": { "type": "string", "enum": ["brand", "human"], "default": "human", "description": "Destination after release: 'brand' returns to the hidden pool; 'human' surfaces as a user tab." }

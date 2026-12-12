@@ -118,6 +118,10 @@ function goStr(s) {
 }
 
 function renderGoProperty(p, indent = "\t\t\t") {
+  return renderGoPropertyInline(p, indent);
+}
+
+function renderGoPropertyInline(p, indent = "\t\t\t") {
   const parts = [];
   if (p.type) parts.push(`Type: ${goStr(p.type)}`);
   if (p.description) parts.push(`Description: ${goStr(p.description)}`);
@@ -125,29 +129,16 @@ function renderGoProperty(p, indent = "\t\t\t") {
     parts.push(`Enum: []string{${p.enum.map(goStr).join(", ")}}`);
   }
   if (p.items && typeof p.items === "object") {
-    parts.push(`Items: &Property{${renderGoPropertyInline(p.items)}}`);
+    parts.push(`Items: &Property{${renderGoPropertyInline(p.items, indent)}}`);
   }
   if (p.properties && typeof p.properties === "object") {
     const subEntries = Object.entries(p.properties)
-      .map(([k, v]) => `${indent}\t${goStr(k)}: {${renderGoPropertyInline(v)}},`)
+      .map(([k, v]) => `${indent}\t${goStr(k)}: {${renderGoPropertyInline(v, indent + "\t")}},`)
       .join("\n");
     parts.push(`Properties: map[string]Property{\n${subEntries}\n${indent}}`);
   }
   if (Array.isArray(p.required) && p.required.length) {
     parts.push(`Required: []string{${p.required.map(goStr).join(", ")}}`);
-  }
-  return parts.join(", ");
-}
-
-function renderGoPropertyInline(p) {
-  const parts = [];
-  if (p.type) parts.push(`Type: ${goStr(p.type)}`);
-  if (p.description) parts.push(`Description: ${goStr(p.description)}`);
-  if (Array.isArray(p.enum) && p.enum.length) {
-    parts.push(`Enum: []string{${p.enum.map(goStr).join(", ")}}`);
-  }
-  if (p.items && typeof p.items === "object") {
-    parts.push(`Items: &Property{${renderGoPropertyInline(p.items)}}`);
   }
   return parts.join(", ");
 }

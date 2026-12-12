@@ -802,6 +802,9 @@ export const BrandTunnelManager = {
   observe(subject, topic) {
     if (topic === "http-on-opening-request" || topic === "http-on-stop-request" ||
         topic === "http-on-failed-opening-request") {
+      if (!(subject instanceof Ci.nsIHttpChannel)) {
+        return;
+      }
       const channel = subject.QueryInterface(Ci.nsIHttpChannel);
       let id;
       try {

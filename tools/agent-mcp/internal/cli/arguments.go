@@ -41,7 +41,7 @@ var commands = map[string]command{
 	"batch":          {"batch_actions", []string{"tab_id", "steps"}},
 	"upload":         {"upload_file", []string{"tab_id", "ref"}},
 	"wait":           {"wait_for", []string{"tab_id"}},
-	"dialog":         {"handle_dialog", []string{"tab_id", "dialog_id"}},
+	"dialog":         {"handle_dialog", []string{"tab_id"}},
 	"handoff":        {"request_human_handoff", []string{"tab_id", "reason"}},
 }
 
@@ -182,14 +182,22 @@ func validateObject(object map[string]json.RawMessage, schema *browser.Property)
 
 func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool) (map[string]json.RawMessage, string, error) {
 	fields := make(map[string]*argument)
+	properties := make(map[string]browser.Property, len(tool.InputSchema.Properties))
 	for key, property := range tool.InputSchema.Properties {
-		if key == "session_id" {
+		properties[key] = property
+	}
+	_, hasPluralPaths := properties["paths"]
+	for key, property := range properties {
+		if key == "session_id" || (key == "path" && hasPluralPaths) {
 			continue
 		}
 		name := strings.ReplaceAll(key, "_", "-")
 		arg := &argument{property: property}
 		fields[key] = arg
-		description := property.Type
+		description := property.Description
+		if description == "" {
+			description = property.Type
+		}
 		switch {
 		case property.Type == "array" && property.Items != nil && property.Items.Type == "object":
 			description = "Pass a JSON array of objects or repeat JSON objects"
@@ -224,7 +232,11 @@ func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool
 		if len(positional) == 0 {
 			break
 		}
-		if arg := fields[key]; arg.value == nil {
+		arg := fields[key]
+		if arg == nil {
+			continue
+		}
+		if arg.value == nil {
 			if err := arg.Set(positional[0]); err != nil {
 				return nil, "", fmt.Errorf("%s: %w", key, err)
 			}

@@ -188,8 +188,8 @@
 | Parameter | Type | Required | Description |
 | --- | --- | :---: | --- |
 | `tab_id` | string | yes | Target tab identifier. |
-| `dialog_id` | string | yes | Dialog identifier from dialog_opened or session_status. |
-| `accept` | boolean | no | Accept (true) or dismiss/cancel (false) the dialog. |
+| `dialog_id` | string | no | Optional dialog identifier from dialog_opened or session_status (defaults to the active dialog on tab_id). |
+| `accept` | boolean | yes | Accept (true) or dismiss/cancel (false) the dialog. |
 | `prompt_text` | string | no | Response string when accepting a window.prompt dialog. |
 
 ## Domain: `file`
@@ -242,7 +242,7 @@
 
 ## Domain: `handoff`
 
-### `handoff.request` (MCP: `request_handoff`)
+### `handoff.request` (MCP: `request_human_handoff`)
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
@@ -251,7 +251,7 @@
 | Parameter | Type | Required | Description |
 | --- | --- | :---: | --- |
 | `tab_id` | string | yes | Target tab identifier. |
-| `reason` | string (`captcha`, `2fa_sms`, `2fa_app`, `passkey`, `login`, `payment`, `review`, `other`) | yes | Structured category for the requested human intervention. |
+| `reason` | string | yes | Intervention reason or category (recommended: captcha, 2fa_sms, 2fa_app, passkey, login, payment, review, other). |
 | `message` | string | no | Optional concise instructions displayed to the human operator. |
 | `notify` | array | no | Notification channels to fire when requesting handoff. |
 | `wait` | boolean | no | Legacy blocking wait flag; prefer non-blocking request_handoff followed by handoff_wait. |
@@ -407,11 +407,11 @@
 | `index` | integer | no | Zero-based option index to select. |
 | `values` | array | no | Multiple option values for multi-select elements. |
 
-### `input.batch` (MCP: `input_batch`)
+### `input.batch` (MCP: `batch_actions`)
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
-- **Description:** Execute a sequence of input and wait_for steps on a tab in a single RPC round-trip.
+- **Description:** Prefer batch_actions for multi-step input and wait_for sequences on a tab in a single RPC round-trip.
 
 | Parameter | Type | Required | Description |
 | --- | --- | :---: | --- |
@@ -523,7 +523,7 @@
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
-- **Description:** Capture an accessibility and interactive DOM snapshot with stable WeakMap refs, optional incremental diffs, viewport filtering, and byte budgets.
+- **Description:** Capture an accessibility and interactive DOM snapshot with stable WeakMap refs, optional incremental diffs, viewport filtering, and byte budgets. Prefer extract for reading prose; use compact format and max_nodes to minimize tokens.
 
 | Parameter | Type | Required | Description |
 | --- | --- | :---: | --- |
@@ -558,7 +558,7 @@
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
-- **Description:** Extract readable markdown, text, links, forms, tables, or structured data from the current document with exact max_chars truncation metadata.
+- **Description:** Prefer extract over snapshot when reading page content: extract readable markdown, text, links, forms, tables, or structured data with exact max_chars truncation metadata.
 
 | Parameter | Type | Required | Description |
 | --- | --- | :---: | --- |
@@ -569,19 +569,25 @@
 | `offset` | integer | no | Character offset for paging truncated output. |
 | `mode_budgets` | object | no | Optional per-mode character budgets when mode='all'. |
 
-### `page.fetch` (MCP: `fetch`)
+### `page.fetch` (MCP: `brand_fetch`)
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
-- **Description:** Fetch an allowlisted URL inside the brand's cookies and network route, returning raw text/JSON or extracted HTML without creating a visible tab.
+- **Description:** Fetch an allowlisted URL inside the brand's cookies, cache, and network route, returning raw text/JSON or extracted HTML without creating a visible tab.
 
 | Parameter | Type | Required | Description |
 | --- | --- | :---: | --- |
 | `tab_id` | string | yes | Target tab identifier providing the brand execution context. |
 | `url` | string | yes | Allowlisted HTTP(S) URL to fetch. |
+| `method` | string (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`) | no | HTTP request method. |
+| `headers` | object | no | Optional non-forbidden HTTP request headers. |
+| `body` | string | no | Optional request body for POST/PUT/PATCH/DELETE requests. |
+| `cache` | string (`default`, `force-cache`, `no-cache`, `reload`) | no | HTTP cache policy for the fetch. |
+| `response_type` | string (`text`, `json`, `headers_only`) | no | Response representation format. |
+| `max_bytes` | integer | no | Maximum response byte length. |
 | `mode` | string (`markdown`, `text`, `links`, `forms`, `tables`, `structured`, `all`, `raw`) | no | Extraction mode or 'raw' for unmodified body + content_type. |
 | `format` | string (`extracted`, `raw`) | no | Set 'raw' to return response body and content_type directly (ideal for JSON APIs). |
-| `max_chars` | integer | no | Maximum response characters or bytes to return. |
+| `max_chars` | integer | no | Maximum response characters to return when extracting. |
 | `timeout_ms` | integer | no | Request timeout in milliseconds. |
 
 ### `page.screenshot` (MCP: `screenshot`)
@@ -783,7 +789,7 @@
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
-- **Description:** Open a new background tab inside the session's brand profile, optionally waiting for load completion and returning HTTP status and redirect/block attribution.
+- **Description:** Open a new background tab inside the session's brand profile (optionally blocking media), awaiting load completion and returning HTTP status and redirect/block attribution.
 
 | Parameter | Type | Required | Description |
 | --- | --- | :---: | --- |
@@ -829,7 +835,7 @@
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`false`, destructive=`false`, idempotent=`true`
-- **Description:** Release a tab back to the brand pool for another session to claim, or convert it to a normal visible human tab.
+- **Description:** Release a tab back to the brand pool or hand it to the human without closing it.
 
 | Parameter | Type | Required | Description |
 | --- | --- | :---: | --- |

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import vm from "node:vm";
 
 import {
   detectCrossBrandFile,
@@ -79,4 +81,147 @@ test("drive and UNC paths require Windows semantics", () => {
   });
   assert.equal(match.brandId, other.id);
   assert.equal(match.filePath, "c:/other/file");
+});
+
+
+function loadFileGuard(globals) {
+  const url = new URL(
+    "../../overlay/browser/components/brandbrowser/BrandFileGuard.sys.mjs",
+    import.meta.url,
+  );
+  const source = readFileSync(url, "utf8")
+    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export\s+/gm, "");
+  return vm.runInNewContext(
+    source + "\n({ ensureBrandRoots, ensureBrandUploadRoot, ensureBrandDownloadRoot })",
+    {
+      ChromeUtils: { generateQI: () => () => {} },
+      console,
+      ...globals,
+    },
+    { filename: url.pathname },
+  );
+}
+
+test("async brand root helpers create private upload and download roots", async () => {
+  const directories = new Set();
+  const modes = new Map();
+  const calls = [];
+  class FakeFile {
+    constructor(path) {
+      this.path = path;
+    }
+    exists() {
+      return directories.has(this.path);
+    }
+    isDirectory() {
+      return directories.has(this.path);
+    }
+    isSymlink() {
+      return false;
+    }
+    get permissions() {
+      return modes.get(this.path);
+    }
+    set permissions(mode) {
+      modes.set(this.path, mode);
+    }
+  }
+  const io = {
+    async makeDirectory(path, options) {
+      calls.push([path, options]);
+      if (!directories.has(path)) {
+        directories.add(path);
+        modes.set(path, options.permissions);
+      }
+    },
+    async stat(path) {
+      return { permissions: modes.get(path) };
+    },
+  };
+  const catalog = {
+    getCachedBrand: () => null,
+    isDeletionPendingCached: () => false,
+  };
+  const guard = loadFileGuard({
+    BrandCatalog: catalog,
+    FileUtils: { File: FakeFile },
+    IOUtils: io,
+    PathUtils: {
+      profileDir: "/profile",
+      join: (...parts) => parts.join("/"),
+      parent: path => path.slice(0, path.lastIndexOf("/")) || "/",
+    },
+    Services: { appinfo: { OS: "Linux" } },
+    toNativePath: path => path,
+  });
+
+  const roots = await guard.ensureBrandRoots("brand-1");
+  assert.equal(roots.uploadRoot, "/profile/brand-files/brand-1/upload_root");
+  assert.equal(roots.downloadRoot, "/profile/brand-files/brand-1/download_root");
+  assert.equal(JSON.stringify(calls), JSON.stringify([
+    ["/profile/brand-files/brand-1/upload_root", {
+      createAncestors: true,
+      ignoreExisting: true,
+      permissions: 0o700,
+    }],
+    ["/profile/brand-files/brand-1/download_root", {
+      createAncestors: true,
+      ignoreExisting: true,
+      permissions: 0o700,
+    }],
+  ]));
+  assert.equal(modes.get("/profile/brand-files/brand-1/upload_root"), 0o700);
+  assert.equal(modes.get("/profile/brand-files/brand-1/download_root"), 0o700);
+
+  modes.set("/profile/brand-files/brand-1/upload_root", 0o755);
+  await guard.ensureBrandUploadRoot("brand-1");
+  assert.equal(modes.get("/profile/brand-files/brand-1/upload_root"), 0o700);
+  await guard.ensureBrandDownloadRoot("brand-1");
+});
+
+test("async brand root helpers use cached custom roots and reject deleting brands", async () => {
+  const calls = [];
+  class FakeFile {
+    constructor(path) {
+      this.path = path;
+    }
+    exists() { return true; }
+    isDirectory() { return true; }
+    isSymlink() { return false; }
+    get permissions() { return 0o700; }
+  }
+  const brand = {
+    uuid: "brand-custom",
+    uploadDir: "/custom/uploads",
+    downloadDir: "/custom/downloads",
+  };
+  let deleting = false;
+  const guard = loadFileGuard({
+    BrandCatalog: {
+      getCachedBrand: () => brand,
+      isDeletionPendingCached: () => deleting,
+    },
+    FileUtils: { File: FakeFile },
+    IOUtils: {
+      async makeDirectory(path, options) {
+        calls.push([path, options]);
+      },
+      async stat() {
+        return { permissions: 0o700 };
+      },
+    },
+    PathUtils: {
+      profileDir: "/profile",
+      join: (...parts) => parts.join("/"),
+    },
+    Services: { appinfo: { OS: "Linux" } },
+    toNativePath: path => path,
+  });
+  const roots = await guard.ensureBrandRoots("brand-custom");
+  assert.equal(roots.uploadRoot, "/custom/uploads");
+  assert.equal(roots.downloadRoot, "/custom/downloads");
+  assert.equal(JSON.stringify(calls.map(([path]) => path)), JSON.stringify(["/custom/uploads", "/custom/downloads"]));
+  deleting = true;
+  await assert.rejects(guard.ensureBrandRoots("brand-custom"), /deleted brand/);
 });

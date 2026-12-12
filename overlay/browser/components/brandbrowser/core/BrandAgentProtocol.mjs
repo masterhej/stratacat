@@ -1,44 +1,24 @@
-export const AGENT_PROTOCOL_VERSION = "1.0";
+import {
+  CONTRACT_CONTROL_LANE_METHODS,
+  CONTRACT_ERROR_CATALOG,
+  CONTRACT_METHOD_META,
+  CONTRACT_OBSERVER_LANE_METHODS,
+  CONTRACT_PROTOCOL_VERSION,
+  CONTRACT_RPC_METHODS,
+  lookupErrorMeta as lookupContractErrorMeta,
+} from "./BrandAgentContract.generated.mjs";
+
+export const AGENT_PROTOCOL_VERSION = CONTRACT_PROTOCOL_VERSION;
 export const AGENT_SOCKET_MAX_PATH_BYTES = 103;
 export const AGENT_SOCKET_PATH_BUDGET = 28;
 export const DEFAULT_NDJSON_MAX_LINE_BYTES = 1024 * 1024;
 
-export const RPC_METHODS = Object.freeze([
-  "auth",
-  "brands.list",
-  "session.start",
-  "session.status",
-  "session.stop",
-  "tab.open",
-  "tab.list",
-  "tab.close",
-  "tab.release",
-  "tab.navigate",
-  "page.snapshot",
-  "page.extract",
-  "page.fetch",
-  "page.screenshot",
-  "input.click",
-  "input.batch",
-  "input.hover",
-  "input.drag",
-  "input.scroll",
-  "input.fill",
-  "input.insert_text",
-  "input.press_key",
-  "input.select_option",
-  "file.stage",
-  "file.upload",
-  "page.wait_for",
-  "dialog.handle",
-  "handoff.request",
-]);
-
-export const CONTROL_LANE_METHODS = Object.freeze([
-  "dialog.handle",
-  "session.status",
-  "session.stop",
-]);
+export const RPC_METHODS = CONTRACT_RPC_METHODS;
+export const CONTROL_LANE_METHODS = CONTRACT_CONTROL_LANE_METHODS;
+export const OBSERVER_LANE_METHODS = CONTRACT_OBSERVER_LANE_METHODS;
+export const METHOD_META = CONTRACT_METHOD_META;
+export const ERROR_CATALOG = CONTRACT_ERROR_CATALOG;
+export const lookupErrorMeta = lookupContractErrorMeta;
 
 export const AGENT_CAPABILITIES = Object.freeze(
   RPC_METHODS.filter((method) => method !== "auth"),
@@ -410,6 +390,10 @@ export function isControlLaneMethod(method) {
   return CONTROL_LANE_METHODS.includes(String(method ?? ""));
 }
 
+export function isObserverLaneMethod(method) {
+  return OBSERVER_LANE_METHODS.includes(String(method ?? ""));
+}
+
 export function validateRpcRequest(frame) {
   const errors = [];
   if (!isObject(frame)) {
@@ -480,7 +464,7 @@ function validateSessionAndTab(params, errors, { tab = false } = {}) {
   }
 }
 
-export const DOCUMENT_WAIT_STATES = Object.freeze(["loading", "interactive", "complete"]);
+export const DOCUMENT_WAIT_STATES = Object.freeze(["loading", "interactive", "complete", "load"]);
 const ELEMENT_WAIT_STATES = [
   "attached", "detached", "visible", "hidden", "enabled", "disabled", "checked", "editable",
 ];
@@ -494,7 +478,7 @@ const BATCH_PARAMETERS = new Map(Object.entries({
   insert_text: ["ref", "text"],
   press_key: ["ref", "key", "modifiers"],
   select_option: ["ref", "value", "values", "label", "index"],
-  wait_for: ["ref", "state", "text", "url_pattern", "value", "timeout_ms"],
+  wait_for: ["ref", "selector", "state", "text", "url", "url_pattern", "value", "network_idle_ms", "any_of", "timeout_ms"],
 }));
 
 function optionalChoice(params, key, choices, errors) {
@@ -539,6 +523,44 @@ function validateBatchStep(step, target, errors) {
   if (params.modifiers != null && !Number.isSafeInteger(params.modifiers) &&
       !(Array.isArray(params.modifiers) && params.modifiers.every(v => typeof v === "string"))) {
     errors.push("invalid modifiers");
+  }
+}
+
+function validateWaitCriteria(params, errors, label = "", depth = 0) {
+  const {
+    ref, state, text, url, url_pattern, value, selector, network_idle_ms, any_of,
+  } = params;
+  if ([ref, state, text, url, url_pattern, value, selector, network_idle_ms, any_of]
+    .every(criterion => criterion == null)) {
+    errors.push(`${label}wait_for requires a wait criterion`);
+  }
+  for (const key of ["text", "url", "url_pattern", "selector"]) {
+    if (params[key] != null) {
+      requireString(params, key, errors);
+    }
+  }
+  optionalString(params, "value", errors);
+  if (state != null && !DOCUMENT_WAIT_STATES.includes(state) && !ELEMENT_WAIT_STATES.includes(state)) {
+    errors.push("unknown wait state");
+  }
+  if ((value != null || ELEMENT_WAIT_STATES.includes(state)) && !ref && !selector) {
+    errors.push("element waits require a ref or selector");
+  }
+  optionalNumber(params, "network_idle_ms", errors, { min: 1, integer: true });
+  if (any_of != null) {
+    if (!Array.isArray(any_of) || !any_of.length) {
+      errors.push("any_of must be a non-empty array of wait criteria");
+    } else if (depth >= 4) {
+      errors.push("any_of wait criteria are nested too deeply");
+    } else {
+      for (const criterion of any_of) {
+        if (!isObject(criterion)) {
+          errors.push("any_of entries must be objects");
+        } else {
+          validateWaitCriteria(criterion, errors, "any_of entry ", depth + 1);
+        }
+      }
+    }
   }
 }
 
@@ -625,19 +647,24 @@ export function validateRpcParams(method, params = {}) {
       break;
     }
     case "page.screenshot":
-      if (params.format != null && !["png", "webp"].includes(params.format)) {
-        errors.push("format must be png or webp");
+      if (params.format != null && !["png", "webp", "jpeg"].includes(params.format)) {
+        errors.push("format must be png, webp, or jpeg");
       }
       validateSessionAndTab(params, errors, { tab: true });
       break;
     case "page.fetch":
       validateSessionAndTab(params, errors, { tab: true });
       validateFetch(params, errors);
+      optionalChoice(params, "format", ["extracted", "raw"], errors);
+      optionalChoice(params, "mode", ["markdown", "text", "links", "forms", "tables", "structured", "all", "raw"], errors);
+      optionalNumber(params, "max_chars", errors, { integer: true, min: 1 });
+      optionalNumber(params, "timeout_ms", errors, { integer: true, min: 1 });
       break;
     case "page.extract":
       validateSessionAndTab(params, errors, { tab: true });
-      optionalChoice(params, "mode", ["markdown", "links", "forms", "tables", "text", "all"], errors);
+      optionalChoice(params, "mode", ["markdown", "links", "forms", "tables", "text", "structured", "all"], errors);
       optionalNumber(params, "max_chars", errors, { integer: true, min: 1 });
+      optionalNumber(params, "offset", errors, { integer: true, min: 0 });
       break;
     case "input.batch":
       optionalNumber(params, "timeout_ms", errors, { integer: true, min: 1 });
@@ -724,9 +751,13 @@ export function validateRpcParams(method, params = {}) {
       requireString(params, "session_id", errors);
       requireString(params, "path", errors);
       break;
-    case "file.upload":
-      if (![params.paths, params.asset_ids].some(items => Array.isArray(items) && items.length)) {
-        errors.push("paths or asset_ids are required");
+    case "file.upload": {
+      const hasSinglePath = typeof params.path === "string" && params.path.length > 0;
+      if (params.path != null && !hasSinglePath) {
+        errors.push("path must be a non-empty string");
+      }
+      if (!hasSinglePath && ![params.paths, params.asset_ids].some(items => Array.isArray(items) && items.length)) {
+        errors.push("path, paths, or asset_ids are required");
       }
       for (const items of [params.paths, params.asset_ids]) {
         if (items != null && (!Array.isArray(items) || items.some(item => typeof item !== "string" || !item))) {
@@ -736,24 +767,10 @@ export function validateRpcParams(method, params = {}) {
       validateSessionAndTab(params, errors, { tab: true });
       requireString(params, "ref", errors);
       break;
+    }
     case "page.wait_for": {
       validateSessionAndTab(params, errors, { tab: true });
-      const { ref, state, text, url_pattern, value } = params;
-      if ([ref, state, text, url_pattern, value].every(criterion => criterion == null)) {
-        errors.push("wait_for requires a wait criterion");
-      }
-      for (const key of ["text", "url_pattern"]) {
-        if (params[key] != null) {
-          requireString(params, key, errors);
-        }
-      }
-      optionalString(params, "value", errors);
-      if (state != null && !DOCUMENT_WAIT_STATES.includes(state) && !ELEMENT_WAIT_STATES.includes(state)) {
-        errors.push("unknown wait state");
-      }
-      if ((value != null || ELEMENT_WAIT_STATES.includes(state)) && !ref) {
-        errors.push("element waits require a ref");
-      }
+      validateWaitCriteria(params, errors);
       optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
       break;
     }
@@ -768,10 +785,22 @@ export function validateRpcParams(method, params = {}) {
       requireString(params, "reason", errors);
       optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
       break;
-    default:
+    default: {
       if (!isRpcMethod(method)) {
         errors.push(`unknown method: ${String(method)}`);
+        break;
       }
+      const meta = CONTRACT_METHOD_META[method];
+      if (meta?.session) {
+        requireString(params, "session_id", errors);
+      }
+      for (const reqKey of meta?.required ?? []) {
+        if (params[reqKey] == null || params[reqKey] === "") {
+          errors.push(`${reqKey} is required`);
+        }
+      }
+      break;
+    }
   }
   return { ok: errors.length === 0, errors };
 }

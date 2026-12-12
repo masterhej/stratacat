@@ -1,4 +1,5 @@
 import { Sqlite } from "resource://gre/modules/Sqlite.sys.mjs";
+import { ensureBrandRoots } from "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs";
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   ContextualIdentityService:
@@ -379,6 +380,17 @@ function rowBrand(row) {
   };
 }
 
+async function ensureNewBrandRoots(uuid) {
+  if (
+    typeof ensureBrandRoots != "function" ||
+    typeof IOUtils == "undefined" ||
+    typeof IOUtils.makeDirectory != "function"
+  ) {
+    return;
+  }
+  await ensureBrandRoots(uuid);
+}
+
 async function storeBlob(directory, extension, bytes) {
   const hash = sha256Hex(bytes);
   const dir = PathUtils.join(PathUtils.profileDir, directory);
@@ -635,7 +647,10 @@ export const BrandCatalog = {
       }
     }
     if (!this._brandCache.size) {
-      await this._save({ name: DEFAULT_BRAND_NAME, pinned: true });
+      const brand = await this._save({ name: DEFAULT_BRAND_NAME, pinned: true });
+      await ensureNewBrandRoots(brand.uuid).catch((ex) =>
+        console.error("BrandCatalog: unable to create brand file roots", ex),
+      );
     } else {
       await this._flushIdentityService(lazy.ContextualIdentityService);
     }
@@ -1044,6 +1059,9 @@ export const BrandCatalog = {
   async saveBrand(draft, uuid = null, options = {}) {
     const brand = await this._run(() => this._save(draft, uuid, options));
     if (!uuid) {
+      await ensureNewBrandRoots(brand.uuid).catch((ex) =>
+        console.error("BrandCatalog: unable to create brand file roots", ex),
+      );
       // The Brand transaction has committed. A Places failure is recoverable
       // on first use and must not prompt a retry that creates a second Brand.
       await lazy.BrandBookmarks.ensureBrandFolder(brand.uuid).catch(console.error);

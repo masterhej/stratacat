@@ -304,7 +304,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "sensitive_fields": [],
     "required": [
       "tab_id",
-      "dialog_id"
+      "accept"
     ]
   },
   "file.stage": {
@@ -352,7 +352,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
   },
   "handoff.request": {
     "domain": "handoff",
-    "mcp_tool": "request_handoff",
+    "mcp_tool": "request_human_handoff",
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
@@ -494,7 +494,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
   },
   "input.batch": {
     "domain": "input",
-    "mcp_tool": "input_batch",
+    "mcp_tool": "batch_actions",
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
@@ -624,7 +624,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
   },
   "page.fetch": {
     "domain": "page",
-    "mcp_tool": "fetch",
+    "mcp_tool": "brand_fetch",
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,

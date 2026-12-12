@@ -8,6 +8,7 @@ import {
   computeAgentSocketLayout,
   isControlLaneMethod,
   isRpcMethod,
+  lookupErrorMeta,
   makeRpcErrorResponse,
   makeRpcResult,
   validateRpcRequest,
@@ -56,13 +57,27 @@ function errorCodeFor(ex) {
   if (Number.isInteger(ex?.rpcCode)) {
     return ex.rpcCode;
   }
-  if (ex?.agentCode == "invalid_params") {
-    return -32602;
-  }
-  if (ex?.agentCode == "method_not_found") {
-    return -32601;
+  if (ex?.agentCode) {
+    return lookupErrorMeta(ex.agentCode).rpc_code;
   }
   return -32000;
+}
+
+function errorDataFor(ex) {
+  if (!ex?.agentCode && ex?.agentData === undefined) {
+    return undefined;
+  }
+  const code = ex?.agentCode || "internal_error";
+  const meta = lookupErrorMeta(code);
+  const payload = {
+    agent_code: code,
+    retryable: typeof ex?.retryable === "boolean" ? ex.retryable : meta.retryable,
+    hint: typeof ex?.hint === "string" && ex.hint ? ex.hint : meta.hint,
+  };
+  if (ex?.agentData !== undefined) {
+    payload.data = ex.agentData;
+  }
+  return payload;
 }
 
 class AgentClientConnection {
@@ -169,7 +184,7 @@ class AgentClientConnection {
           request.id,
           errorCodeFor(ex),
           ex?.message ?? "Agent RPC failed",
-          ex?.agentCode ? { agent_code: ex.agentCode } : undefined,
+          errorDataFor(ex),
         ));
       }
     }

@@ -103,7 +103,7 @@ Homepage: https://cyberfracture.com
 Section: web
 Priority: optional
 Installed-Size: $installed_size
-Depends: libc6, libstdc++6, libglib2.0-0t64 | libglib2.0-0, libgtk-3-0t64 | libgtk-3-0, libdbus-glib-1-2, libxt6t64 | libxt6, libasound2t64 | libasound2, libx11-6, libx11-xcb1, libxcb1, libnss3, ca-certificates
+Depends: libc6, libstdc++6, libglib2.0-0t64 | libglib2.0-0, libgtk-3-0t64 | libgtk-3-0, libxt6t64 | libxt6, libasound2t64 | libasound2, libx11-6, libx11-xcb1, libxcb1, libnss3, ca-certificates
 Description: Multi-profile privacy browser
  Stratacat provides per-profile fail-closed VPN routing and a background AI
  agent.

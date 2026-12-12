@@ -72,6 +72,133 @@ function downloadRootForBrand(brand) {
   return brand.downloadDir || defaultDownloadRoot(brand);
 }
 
+function brandForRootCreation(brandUuid) {
+  if (typeof brandUuid == "object" && brandUuid) {
+    return brandUuid;
+  }
+  const uuid = String(brandUuid ?? "");
+  let cached = null;
+  try {
+    cached = typeof BrandCatalog != "undefined" &&
+      typeof BrandCatalog.getCachedBrand == "function"
+      ? BrandCatalog.getCachedBrand(uuid)
+      : null;
+  } catch (ex) {
+    cached = null;
+  }
+  return cached ?? { uuid };
+}
+
+function assertBrandRootCreationAllowed(brand) {
+  if (!brand?.uuid) {
+    throw new Error("Cannot create brand file roots without a brand UUID");
+  }
+  if (
+    typeof BrandCatalog != "undefined" &&
+    typeof BrandCatalog.isDeletionPendingCached == "function" &&
+    BrandCatalog.isDeletionPendingCached(brand.uuid)
+  ) {
+    throw new Error("Cannot create file roots for a deleted brand");
+  }
+}
+
+async function brandDirectoryMode(path, file) {
+  if (typeof IOUtils.stat == "function") {
+    try {
+      const stat = await IOUtils.stat(path);
+      if (Number.isFinite(stat?.permissions)) {
+        return stat.permissions & 0o777;
+      }
+    } catch (ex) {}
+  }
+  try {
+    if (Number.isFinite(file.permissions)) {
+      return file.permissions & 0o777;
+    }
+  } catch (ex) {}
+  return null;
+}
+
+async function enforceBrandDirectoryPermissions(path, file) {
+  if (Services.appinfo.OS === "WINNT") {
+    return;
+  }
+  let mode = await brandDirectoryMode(path, file);
+  if (mode === 0o700) {
+    return;
+  }
+  if (mode !== null) {
+    if (typeof IOUtils.setPermissions == "function") {
+      await IOUtils.setPermissions(path, 0o700);
+    } else {
+      try {
+        file.permissions = 0o700;
+      } catch (ex) {}
+    }
+    mode = await brandDirectoryMode(path, file);
+  }
+  if (mode !== null && mode !== 0o700) {
+    throw new Error(`Brand file root must be private (0700): ${path}`);
+  }
+}
+
+async function ensurePrivateBrandDirectory(path, { enforcePrivate = true } = {}) {
+  const preExisting = (() => {
+    try {
+      const f = fileForPath(path);
+      return typeof f.exists == "function" && f.exists();
+    } catch {
+      return false;
+    }
+  })();
+  await IOUtils.makeDirectory(path, {
+    createAncestors: true,
+    ignoreExisting: true,
+    permissions: 0o700,
+  });
+  const file = fileForPath(path);
+  const missing = typeof file.exists == "function" && !file.exists();
+  const symlink = typeof file.isSymlink == "function" && file.isSymlink();
+  const directory = typeof file.isDirectory == "function" ? file.isDirectory() : true;
+  if (missing || symlink || !directory) {
+    throw new Error(`Invalid private brand file root: ${path}`);
+  }
+  if (enforcePrivate || !preExisting) {
+    await enforceBrandDirectoryPermissions(path, file);
+  }
+  return path;
+}
+
+export async function ensureBrandUploadRoot(brandUuid) {
+  const brand = brandForRootCreation(brandUuid);
+  assertBrandRootCreationAllowed(brand);
+  return ensurePrivateBrandDirectory(uploadRootForBrand(brand), {
+    enforcePrivate: !brand.uploadDir,
+  });
+}
+
+export async function ensureBrandDownloadRoot(brandUuid) {
+  const brand = brandForRootCreation(brandUuid);
+  assertBrandRootCreationAllowed(brand);
+  return ensurePrivateBrandDirectory(downloadRootForBrand(brand), {
+    enforcePrivate: !brand.downloadDir,
+  });
+}
+
+export async function ensureBrandRoots(brandUuid) {
+  const brand = brandForRootCreation(brandUuid);
+  assertBrandRootCreationAllowed(brand);
+  const [uploadRoot, downloadRoot] = await Promise.all([
+    ensurePrivateBrandDirectory(uploadRootForBrand(brand), {
+      enforcePrivate: !brand.uploadDir,
+    }),
+    ensurePrivateBrandDirectory(downloadRootForBrand(brand), {
+      enforcePrivate: !brand.downloadDir,
+    }),
+  ]);
+  return { uploadRoot, downloadRoot };
+}
+
 function pickerMode(mode) {
   return String(mode) === String(Ci.nsIFilePicker.modeSave) ||
     ["save", "download"].includes(mode)

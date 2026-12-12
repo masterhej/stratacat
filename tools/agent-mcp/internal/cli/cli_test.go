@@ -192,8 +192,8 @@ func TestBatchRejectsInvalidStepsCleanly(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var out, stderr bytes.Buffer
 			args := append([]string{"--no-cache"}, test.args...)
-			if code := Run(context.Background(), args, strings.NewReader(""), &out, &stderr); code != 1 {
-				t.Fatalf("%v exit = %d, want 1; stdout = %s, stderr = %s", args, code, &out, &stderr)
+			if code := Run(context.Background(), args, strings.NewReader(""), &out, &stderr); code != 2 {
+				t.Fatalf("%v exit = %d, want 2 (usage/invalid_params); stdout = %s, stderr = %s", args, code, &out, &stderr)
 			}
 			if out.Len() != 0 || !strings.Contains(stderr.String(), test.want) || strings.Contains(stderr.String(), "panic") {
 				t.Fatalf("%v stdout = %q, stderr = %q, want clean error containing %q", args, out.String(), stderr.String(), test.want)
@@ -447,8 +447,11 @@ func TestCLISessionRoundTrips(t *testing.T) {
 		t.Fatalf("unexpected discover output: %s", discovered)
 	}
 	started := invoke("--profile", "example", "session", "start", "Example")
-	if !strings.Contains(started, "job-token") {
-		t.Fatalf("missing session handle: %s", started)
+	if strings.Contains(started, "job-token") || strings.Contains(started, "session_token") {
+		t.Fatalf("session start leaked session_token without --show-token: %s", started)
+	}
+	if !strings.Contains(started, `"session_id": "job"`) {
+		t.Fatalf("missing session_id in session start output: %s", started)
 	}
 	stat, err := os.Stat(cachePath)
 	if err != nil {
@@ -473,16 +476,95 @@ func TestCLISessionRoundTrips(t *testing.T) {
 	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
 		t.Fatalf("session cache survived stop: %v", err)
 	}
+	shown := invoke("--profile", "example", "--no-cache", "--show-token", "session", "start", "Example")
+	if !strings.Contains(shown, "job-token") {
+		t.Fatalf("--show-token should include session_token: %s", shown)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	wantAuth := []string{"bootstrap-token", "job-token", "job-token", "job-token", "job-token"}
+	wantAuth := []string{"bootstrap-token", "job-token", "job-token", "job-token", "job-token", "bootstrap-token"}
 	if !reflect.DeepEqual(auth, wantAuth) {
 		t.Fatalf("auth = %v, want %v", auth, wantAuth)
 	}
 	wantMethods := []string{"auth", "session.start", "auth", "input.click", "auth", "file.upload", "auth",
-		"page.screenshot", "auth", "session.stop"}
+		"page.screenshot", "auth", "session.stop", "auth", "session.start"}
 	if !reflect.DeepEqual(methods, wantMethods) {
 		t.Fatalf("browser methods = %v, want %v", methods, wantMethods)
+	}
+}
+
+func TestHelpPrintsOnceAndStructuredExitCodes(t *testing.T) {
+	for _, args := range [][]string{
+		{"--help"},
+		{"handoff", "--help"},
+		{"session", "--help"},
+	} {
+		var out, stderr bytes.Buffer
+		if code := Run(context.Background(), args, strings.NewReader(""), &out, &stderr); code != 0 {
+			t.Fatalf("%v exit = %d, stderr = %s", args, code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("%v wrote unexpected stderr: %q", args, stderr.String())
+		}
+		if count := strings.Count(out.String(), "Usage"); count != 1 {
+			t.Fatalf("%v printed Usage %d times, want 1:\n%s", args, count, out.String())
+		}
+	}
+
+	runtimeDir := testserver.Runtime(t)
+	socket := testserver.Start(t, runtimeDir, "bbbbbbbb", "codes", func(r testserver.Request) (any, *protocol.Error) {
+		if r.Method == "auth" {
+			return map[string]bool{"ok": true}, nil
+		}
+		code := r.String("tab_id")
+		meta := browser.LookupErrorMeta(code)
+		raw, _ := json.Marshal(map[string]any{
+			"agent_code": code,
+			"retryable":  meta.Retryable,
+			"hint":       meta.Hint,
+		})
+		return nil, &protocol.Error{Code: meta.RPCCode, Message: "simulated " + code, Data: raw}
+	})
+
+	cases := []struct {
+		code     string
+		wantExit int
+	}{
+		{"invalid_params", 2},
+		{"invalid_token", 3},
+		{"origin_not_allowed", 4},
+		{"dialog_pending", 5},
+		{"timeout", 6},
+		{"handoff_pending", 7},
+	}
+	for _, tc := range cases {
+		var out, stderr bytes.Buffer
+		args := []string{"--no-cache", "--session", "job", "--token", "tok", "--socket", socket, "--json", "click", tc.code, "@f0e1"}
+		gotExit := Run(context.Background(), args, strings.NewReader(""), &out, &stderr)
+		if gotExit != tc.wantExit {
+			t.Fatalf("code %q exit = %d, want %d; stderr=%s", tc.code, gotExit, tc.wantExit, stderr.String())
+		}
+		var payload struct {
+			Error browser.StructuredError `json:"error"`
+		}
+		if err := json.Unmarshal(stderr.Bytes(), &payload); err != nil {
+			t.Fatalf("code %q stderr not valid JSON: %q (%v)", tc.code, stderr.String(), err)
+		}
+		if payload.Error.Code != tc.code {
+			t.Fatalf("code %q structured code = %q", tc.code, payload.Error.Code)
+		}
+	}
+
+	// Regression: --json with no subcommand must emit pure JSON on stderr without plain-text usage prefix.
+	var emptyOut, emptyErr bytes.Buffer
+	if code := Run(context.Background(), []string{"--json"}, strings.NewReader(""), &emptyOut, &emptyErr); code != 2 {
+		t.Fatalf("--json with no subcommand exit = %d, want 2", code)
+	}
+	var missingPayload struct {
+		Error browser.StructuredError `json:"error"`
+	}
+	if err := json.Unmarshal(emptyErr.Bytes(), &missingPayload); err != nil || missingPayload.Error.Code != "invalid_params" {
+		t.Fatalf("--json empty subcommand stderr not clean JSON: %q (%v)", emptyErr.String(), err)
 	}
 }

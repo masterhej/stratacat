@@ -3,7 +3,7 @@
   "methods": [
     {
       "method": "handoff.request",
-      "mcp_tool": "request_handoff",
+      "mcp_tool": "request_human_handoff",
       "lane": "mutation",
       "auth_tier": "session",
       "session": true,
@@ -11,7 +11,7 @@
       "description": "Request human operator intervention on a tab (captcha, 2FA, passkey, login, payment, review), surfacing the tab and emitting desktop/webhook notifications.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "reason": { "type": "string", "enum": ["captcha", "2fa_sms", "2fa_app", "passkey", "login", "payment", "review", "other"], "default": "other", "description": "Structured category for the requested human intervention." },
+        "reason": { "type": "string", "default": "other", "description": "Intervention reason or category (recommended: captcha, 2fa_sms, 2fa_app, passkey, login, payment, review, other)." },
         "message": { "type": "string", "description": "Optional concise instructions displayed to the human operator." },
         "notify": { "type": "array", "items": { "type": "string", "enum": ["desktop", "webhook"] }, "description": "Notification channels to fire when requesting handoff." },
         "wait": { "type": "boolean", "default": false, "description": "Legacy blocking wait flag; prefer non-blocking request_handoff followed by handoff_wait." },

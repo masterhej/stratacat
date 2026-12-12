@@ -68,6 +68,32 @@ function setPref(branch, key, value) {
   }
 }
 
+function environmentFlag(name) {
+  const value = Services.env.get(name);
+  return Boolean(value && value !== "0");
+}
+
+function runningHeadless() {
+  try {
+    if (Cc?.["@mozilla.org/gfx/info;1"]?.getService(Ci.nsIGfxInfo)?.isHeadless) {
+      return true;
+    }
+  } catch (ex) {}
+  return environmentFlag("MOZ_HEADLESS");
+}
+
+function disableBrowserBackupWhenUnattended(branch) {
+  if (!runningHeadless() &&
+      !environmentFlag("STRATACAT_ENABLE_AGENT") &&
+      !environmentFlag("BRANDBROWSER_ENABLE_AGENT")) {
+    return;
+  }
+  const pref = "browser.backup.enabled";
+  if (!Services.prefs.prefIsLocked(pref) && !Services.prefs.prefHasUserValue(pref)) {
+    branch.setBoolPref(pref, false);
+  }
+}
+
 export const BrandBrowserGlue = {
   _ready: null,
   _shuttingDown: false,
@@ -84,6 +110,7 @@ export const BrandBrowserGlue = {
     if (!Services.prefs.prefIsLocked("stratacat.agent.enabled")) {
       branch.setBoolPref("stratacat.agent.enabled", false);
     }
+    disableBrowserBackupWhenUnattended(branch);
     for (const [name, value] of Object.entries(IMMUTABLE_LOCKS)) {
       if (name === "xpinstall.signatures.required" && Cu.isInAutomation) {
         continue;
@@ -250,10 +277,7 @@ export const BrandBrowserGlue = {
   },
 
   _showOnboarding(controller) {
-    const headlessEnv = Services.env.get("MOZ_HEADLESS");
-    const isHeadless = Boolean(Cc?.["@mozilla.org/gfx/info;1"]?.getService(Ci.nsIGfxInfo)?.isHeadless ||
-      (headlessEnv && headlessEnv !== "0"));
-    if (this._onboardingShown || Cu.isInAutomation || isHeadless ||
+    if (this._onboardingShown || Cu.isInAutomation || runningHeadless() ||
         Services.env.get("STRATACAT_NO_ONBOARDING") === "1" ||
         Services.prefs.prefIsLocked(ONBOARDED_PREF) || Services.prefs.prefIsLocked(PRESET_PREF) ||
         Services.prefs.getBoolPref(ONBOARDED_PREF, false)) {

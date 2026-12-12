@@ -50,8 +50,9 @@ type content struct {
 }
 
 type toolResult struct {
-	Content []content `json:"content"`
-	IsError bool      `json:"isError,omitempty"`
+	Content           []content                `json:"content"`
+	IsError           bool                     `json:"isError,omitempty"`
+	StructuredContent *browser.StructuredError `json:"structuredContent,omitempty"`
 }
 
 func textResult(text string, isError bool) toolResult {
@@ -134,7 +135,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err 
 				}
 				json.Unmarshal(req.Params, &params)
 				slots := general
-				if params.Name == "session_stop" || params.Name == "handle_dialog" {
+				if tool, ok := browser.Lookup(params.Name); ok && tool.Lane == "control" {
 					slots = control
 				}
 				select {
@@ -201,7 +202,7 @@ func handle(req request) response {
 		return success(req.ID, map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": struct{}{}},
-			"serverInfo":      map[string]string{"name": "stratacat-agent", "version": "1.0"},
+			"serverInfo":      map[string]string{"name": "stratacat-agent", "version": browser.ServerVersion},
 		})
 	case "ping":
 		return success(req.ID, struct{}{})
@@ -236,15 +237,59 @@ func callTool(ctx context.Context, s *session, req request) response {
 	defer cancel()
 	result, err := s.call(ctx, tool, params.Args)
 	if err != nil {
-		return success(req.ID, textResult(err.Error(), true))
+		return success(req.ID, toolErrorResult(s, err))
 	}
 	if tool.Name == "screenshot" {
 		var image browser.Screenshot
-		if err := json.Unmarshal(result, &image); err != nil || image.Base64 == "" ||
-			(image.MIMEType != "image/png" && image.MIMEType != "image/webp") {
-			return success(req.ID, textResult("Browser returned an invalid screenshot", true))
+		if err := json.Unmarshal(result, &image); err != nil {
+			return success(req.ID, toolErrorResult(s, errors.New("browser returned an invalid screenshot")))
+		}
+		if image.Path != "" && image.Base64 == "" {
+			return success(req.ID, textResult(scrubbedResultText(s, tool.Method, result), false))
+		}
+		if image.Base64 == "" || !browser.IsSupportedImageMIME(image.MIMEType) {
+			return success(req.ID, toolErrorResult(s, errors.New("browser returned an invalid screenshot")))
 		}
 		return success(req.ID, toolResult{Content: []content{{Type: "image", Data: image.Base64, MIMEType: image.MIMEType}}})
 	}
-	return success(req.ID, textResult(string(result), false))
+	return success(req.ID, textResult(scrubbedResultText(s, tool.Method, result), false))
+}
+
+func shouldStripTokenKeys(method string) bool {
+	switch method {
+	case "session.start", "session.attach", "session.status", "session.heartbeat", "session.renew", "agent.info", "agent.health":
+		return true
+	}
+	return false
+}
+
+func toolErrorResult(s *session, err error) toolResult {
+	structured := browser.DescribeError(err)
+	var tokens []string
+	if s != nil {
+		tokens = s.knownTokens()
+	}
+	structured.Message = browser.ScrubSensitiveText(structured.Message, tokens...)
+	structured.Hint = browser.ScrubSensitiveText(structured.Hint, tokens...)
+	if len(structured.Data) != 0 {
+		redacted := browser.RedactTokenFieldsJSON(structured.Data)
+		structured.Data = json.RawMessage(browser.ScrubSensitiveText(string(redacted), tokens...))
+	}
+	text := "[" + structured.Code + "] " + structured.Message
+	return toolResult{
+		Content:           []content{{Type: "text", Text: text}},
+		IsError:           true,
+		StructuredContent: &structured,
+	}
+}
+
+func scrubbedResultText(s *session, method string, result json.RawMessage) string {
+	payload := result
+	if shouldStripTokenKeys(method) {
+		payload = browser.RedactTokenFieldsJSON(payload)
+	}
+	if s == nil {
+		return string(payload)
+	}
+	return browser.ScrubSensitiveText(string(payload), s.knownTokens()...)
 }

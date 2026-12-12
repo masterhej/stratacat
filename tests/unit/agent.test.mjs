@@ -20,6 +20,18 @@ function loadGeckoModule(name, globals) {
   }, { filename: url.pathname });
 }
 
+function loadGeckoModuleExports(name, globals, names) {
+  const url = new URL(name + ".sys.mjs", component);
+  const source = readFileSync(url, "utf8")
+    .replace(/^import[\s\S]*?from "[^"]+";\n/gm, "")
+    .replace(/^export /gm, "");
+  return vm.runInNewContext(source + "\n({" + names.join(", ") + "})", {
+    TextEncoder,
+    ChromeUtils: { generateQI: () => () => {} },
+    ...globals,
+  }, { filename: url.pathname });
+}
+
 function serverFixture(platform) {
   const windows = platform === "WINNT";
   const paths = windows ? win32 : posix;
@@ -184,4 +196,191 @@ test("Windows broker accepts Windows staging directories and resolves executable
   assert.equal(broker._validateStagedPaths([win32.join(root, "file.txt")], root), true);
   assert.equal(broker._validateStagedPaths([root + "-other\\file.txt"], root), false);
   assert.equal(broker._validateStagedPaths(["relative\\file.txt"]), false);
+});
+
+
+test("classifyStageFileError maps helper stderr to every typed agent code", () => {
+  const { classifyStageFileError } = loadGeckoModuleExports(
+    "BrandAgentFileBroker",
+    {},
+    ["classifyStageFileError"],
+  );
+  const uploadRoot = "/profile/brand-files/brand/upload_root";
+  for (const [stderr, agentCode] of [
+    ["stat /profile/brand-files/brand/upload_root: no such file or directory", "upload_root_missing"],
+    ["candidate path is outside the upload root", "path_outside_root"],
+    ["file must be beneath the upload root", "path_outside_root"],
+    ["openat2: invalid cross-device link", "path_outside_root"],
+    ["refusing symbolic link while staging", "symlink_rejected"],
+    ["open /profile/brand-files/brand/upload_root/missing.txt: no such file or directory", "not_found"],
+    ["file size exceeds max-bytes", "too_large"],
+    ["unexpected copy failure", "stage_failed"],
+    ["stage-file: path_outside_root: parent traversal", "path_outside_root"],
+  ]) {
+    const classified = classifyStageFileError(2, stderr, uploadRoot);
+    assert.equal(classified.agentCode, agentCode, stderr);
+    assert.equal(classified.data.upload_root, uploadRoot);
+    assert.equal(classified.data.stderr, stderr);
+    assert.match(classified.message, /stage-file/);
+  }
+});
+
+test("stageFile pipes stderr and rejects with typed agent details", async () => {
+  const binaryPath = "/bin/stratacat-agent";
+  const directories = new Set(["/profile"]);
+  const modes = new Map();
+  const madeDirectories = [];
+  let subprocessOptions;
+  class FakeFile {
+    constructor(path) {
+      this.path = path;
+    }
+    clone() {
+      return new FakeFile(this.path);
+    }
+    append(name) {
+      this.path = posix.join(this.path, name);
+    }
+    exists() {
+      return this.path === binaryPath || directories.has(this.path);
+    }
+    isFile() {
+      return this.path === binaryPath;
+    }
+    isDirectory() {
+      return directories.has(this.path);
+    }
+    isSymlink() {
+      return false;
+    }
+    normalize() {}
+    get permissions() {
+      return modes.get(this.path) ?? 0o700;
+    }
+    set permissions(mode) {
+      modes.set(this.path, mode);
+    }
+  }
+  function stream(text) {
+    let pending = text;
+    return {
+      async readString() {
+        const chunk = pending;
+        pending = "";
+        return chunk;
+      },
+    };
+  }
+  const stderr = "candidate path is outside the upload root\n";
+  const brokerModule = loadGeckoModuleExports("BrandAgentFileBroker", {
+    FileUtils: { File: FakeFile },
+    Ci: {},
+    console: { error() {} },
+    setTimeout,
+    clearTimeout,
+    Services: {
+      appinfo: { OS: "Linux" },
+      env: { get: name => name === "STRATACAT_AGENT_BIN" ? binaryPath : "" },
+      obs: { addObserver() {} },
+    },
+    PathUtils: {
+      profileDir: "/profile",
+      join: posix.join,
+      filename: posix.basename,
+      parent: posix.dirname,
+      isAbsolute: posix.isAbsolute,
+    },
+    IOUtils: {
+      async makeDirectory(path, options) {
+        madeDirectories.push([path, options]);
+        directories.add(path);
+        modes.set(path, options.permissions);
+      },
+      async stat(path) {
+        return { permissions: modes.get(path) ?? 0o700 };
+      },
+      async createUniqueDirectory(root, prefix, mode) {
+        const path = posix.join(root, prefix + "1");
+        directories.add(path);
+        modes.set(path, mode);
+        return path;
+      },
+      async getChildren() {
+        return [];
+      },
+      async remove() {},
+    },
+    Subprocess: {
+      async call(options) {
+        subprocessOptions = options;
+        return {
+          stdout: stream(""),
+          stderr: stream(stderr),
+          async wait() {
+            return { exitCode: 2 };
+          },
+          async kill() {},
+        };
+      },
+    },
+  }, ["BrandAgentFileBroker", "classifyStageFileError"]);
+  const broker = brokerModule.BrandAgentFileBroker;
+  broker.removeAsset = async () => {};
+  const uploadRoot = "/profile/brand-files/brand/upload_root";
+  const error = await broker.stageFile(
+    { id: "session", uploadRoot },
+    "/outside/file.txt",
+  ).then(() => null, reason => reason);
+  assert.ok(error);
+  assert.match(error.message, /stage-file/);
+  assert.equal(error.agentCode, "path_outside_root");
+  assert.equal(error.agentData.upload_root, uploadRoot);
+  assert.equal(error.agentData.stderr, stderr);
+  assert.equal(subprocessOptions.stderr, "pipe");
+  assert.equal(madeDirectories[0][0], uploadRoot);
+  assert.equal(madeDirectories[0][1].createAncestors, true);
+  assert.equal(madeDirectories[0][1].ignoreExisting, true);
+  assert.equal(madeDirectories[0][1].permissions, 0o700);
+});
+
+test("BrandTunnelManager ignores non-HTTP notification subjects before QueryInterface", () => {
+  class nsIHttpChannel {}
+  const proxyService = {
+    registerChannelFilter() {},
+    newProxyInfoWithAuth() {},
+  };
+  const tunnel = loadGeckoModule("BrandTunnelManager", {
+    ChromeUtils: {
+      defineESModuleGetters() {},
+      generateQI: () => () => {},
+    },
+    Services: {
+      pps: proxyService,
+      obs: { addObserver() {}, enumerateObservers: () => [] },
+    },
+    Ci: {
+      nsIHttpChannel,
+      nsIProxyInfo: { TRANSPARENT_PROXY_RESOLVES_HOST: 1 },
+      nsIWebSocketChannel: { CLOSE_GOING_AWAY: 1001 },
+    },
+    console,
+  });
+  let queried = false;
+  const foreign = {
+    QueryInterface() {
+      queried = true;
+      throw new Error("NS_NOINTERFACE");
+    },
+  };
+  tunnel.observe(foreign, "http-on-opening-request");
+  assert.equal(queried, false);
+
+  const channel = new nsIHttpChannel();
+  channel.QueryInterface = iface => {
+    assert.equal(iface, nsIHttpChannel);
+    queried = true;
+    return channel;
+  };
+  tunnel.observe(channel, "http-on-opening-request");
+  assert.equal(queried, true);
 });

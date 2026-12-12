@@ -229,11 +229,12 @@ for (const fallback of [true, false]) {
     assert.equal(fields['Installed-Size'], String(installedKiB(payload)));
     assert.equal(fields.Description, 'Multi-profile privacy browser');
     for (const dependency of [
-      'libgtk-3-0t64 | libgtk-3-0', 'libdbus-glib-1-2', 'libxt6t64 | libxt6',
+      'libgtk-3-0t64 | libgtk-3-0', 'libxt6t64 | libxt6',
       'libasound2t64 | libasound2', 'libx11-xcb1', 'ca-certificates',
     ]) {
       assert.ok(fields.Depends.split(', ').includes(dependency), dependency);
     }
+    assert.ok(!fields.Depends.split(', ').includes('libdbus-glib-1-2'));
     for (const script of ['postinst', 'postrm']) {
       const path = join(dir, 'control', script);
       assert.equal(lstatSync(path).mode & 0o777, 0o755);

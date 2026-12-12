@@ -201,6 +201,161 @@ function parseStageOutput(output, fallbackPath) {
   return { path: lastLine || fallbackPath };
 }
 
+const STAGE_ERROR_CODES = [
+  "upload_root_missing",
+  "path_outside_root",
+  "symlink_rejected",
+  "not_found",
+  "too_large",
+  "stage_failed",
+];
+
+function explicitStageErrorCode(stderr) {
+  for (const code of STAGE_ERROR_CODES) {
+    const pattern = new RegExp(
+      `(?:^|[^a-z0-9])${code.replaceAll("_", "[_ -]?")}(?:$|[^a-z0-9])`,
+      "i",
+    );
+    if (pattern.test(stderr)) {
+      return code;
+    }
+  }
+  return null;
+}
+
+export function classifyStageFileError(exitCode, stderr, uploadRoot) {
+  const errorText = safeString(stderr);
+  const detail = errorText.trim();
+  const lower = detail.toLowerCase();
+  const uploadRootItself = /upload[_ -]?root(?:["']?\s*(?::|$)|\s+(?:is\s+)?(?:missing|inaccessible|not|does|permission))/u.test(lower);
+  let agentCode = explicitStageErrorCode(lower);
+  if (!agentCode) {
+    if (/symlink|symbolic link/u.test(lower)) {
+      agentCode = "symlink_rejected";
+    } else if (
+      /parent traversal|invalid cross-device link|\bexdev\b/u.test(lower) ||
+      (/outside|escapes?|not within|not inside|beneath/u.test(lower) && /root|upload/u.test(lower))
+    ) {
+      agentCode = "path_outside_root";
+    } else if (
+      uploadRootItself &&
+      /missing|inaccessible|not accessible|not available|not a directory|permission denied|no such file|not found|does not exist/u.test(lower)
+    ) {
+      agentCode = "upload_root_missing";
+    } else if (
+      /too large|exceeds? .*?(?:size|byte|limit|cap)|max(?:imum)?[_ -]?bytes|size[_ -]?(?:cap|limit)/u.test(lower)
+    ) {
+      agentCode = "too_large";
+    } else if (/not found|no such file|does not exist|enoent/u.test(lower)) {
+      agentCode = "not_found";
+    } else {
+      agentCode = "stage_failed";
+    }
+  }
+  const base = exitCode === undefined
+    ? "stratacat-agent stage-file failed"
+    : `stratacat-agent stage-file exited with ${exitCode}`;
+  return {
+    agentCode,
+    message: detail ? `${base}: ${detail}` : base,
+    data: { upload_root: uploadRoot, stderr: errorText },
+  };
+}
+
+function makeStageError(exitCode, stderr, uploadRoot) {
+  const classified = classifyStageFileError(exitCode, stderr, uploadRoot);
+  const error = new Error(classified.message);
+  error.agentCode = classified.agentCode;
+  error.agentData = classified.data;
+  return error;
+}
+
+async function uploadDirectoryMode(path, directory) {
+  if (typeof IOUtils.stat == "function") {
+    try {
+      const stat = await IOUtils.stat(path);
+      if (Number.isFinite(stat?.permissions)) {
+        return stat.permissions & 0o777;
+      }
+    } catch (ex) {}
+  }
+  try {
+    if (Number.isFinite(directory.permissions)) {
+      return directory.permissions & 0o777;
+    }
+  } catch (ex) {}
+  return null;
+}
+
+function isProfileManagedBrandRoot(path) {
+  try {
+    const profileDir = PathUtils.profileDir;
+    if (!profileDir || !path) {
+      return true;
+    }
+    const base = PathUtils.join(profileDir, "brand-files");
+    const normBase = String(base).replace(/\\+/g, "/").replace(/\/+$/u, "");
+    const normPath = String(path).replace(/\\+/g, "/").replace(/\/+$/u, "");
+    return normPath === normBase || normPath.startsWith(normBase + "/");
+  } catch {
+    return true;
+  }
+}
+
+async function ensurePrivateUploadRoot(path) {
+  const preExisting = (() => {
+    try {
+      const f = new FileUtils.File(path);
+      return typeof f.exists == "function" && f.exists();
+    } catch {
+      return false;
+    }
+  })();
+  await IOUtils.makeDirectory(path, {
+    createAncestors: true,
+    ignoreExisting: true,
+    permissions: 0o700,
+  });
+  const directory = new FileUtils.File(path);
+  const missing = typeof directory.exists == "function" && !directory.exists();
+  const symlink = typeof directory.isSymlink == "function" && directory.isSymlink();
+  const isDirectory = typeof directory.isDirectory == "function" ? directory.isDirectory() : true;
+  if (missing || symlink || !isDirectory) {
+    throw new Error(`Invalid brand upload_root: ${path}`);
+  }
+  if (Services.appinfo.OS === "WINNT") {
+    return path;
+  }
+  if (preExisting && !isProfileManagedBrandRoot(path)) {
+    return path;
+  }
+  let mode = await uploadDirectoryMode(path, directory);
+  if (mode !== 0o700 && mode !== null) {
+    if (typeof IOUtils.setPermissions == "function") {
+      await IOUtils.setPermissions(path, 0o700);
+    } else {
+      try {
+        directory.permissions = 0o700;
+      } catch (ex) {}
+    }
+    mode = await uploadDirectoryMode(path, directory);
+  }
+  if (mode !== null && mode !== 0o700) {
+    throw new Error(`Brand upload_root must be private (0700): ${path}`);
+  }
+  return path;
+}
+
+function makeUploadRootError(uploadRoot, cause) {
+  const detail = safeString(cause?.message ?? cause);
+  const error = new Error(
+    `Brand upload_root is missing or inaccessible: ${uploadRoot}${detail ? `: ${detail}` : ""}`,
+  );
+  error.agentCode = "upload_root_missing";
+  error.agentData = { upload_root: uploadRoot, stderr: detail };
+  return error;
+}
+
 function greBinaryFile(leafName) {
   const binary = cloneFile(Services.dirsvc.get("GreBinD", Ci.nsIFile));
   binary.append(leafName);
@@ -314,6 +469,11 @@ export const BrandAgentFileBroker = {
       throw new Error("file.stage requires a path");
     }
     const sessionDir = await this.ensureSessionStaging(session);
+    try {
+      await ensurePrivateUploadRoot(session.uploadRoot);
+    } catch (ex) {
+      throw makeUploadRootError(session.uploadRoot, ex);
+    }
     const stagingDir = await IOUtils.createUniqueDirectory(sessionDir, "asset-", 0o700);
     let timeout = null;
     let proc;
@@ -334,17 +494,22 @@ export const BrandAgentFileBroker = {
           directory.path,
         ],
         environmentAppend: true,
+        stderr: "pipe",
       });
       const timeoutPromise = new Promise((_, reject) => {
         timeout = setTimeout(() => reject(new Error("Timed out staging file")), 15000);
       });
-      const [output, waitResult] = await Promise.race([
-        Promise.all([readStreamFully(proc.stdout), proc.wait()]),
+      const [output, errorOutput, waitResult] = await Promise.race([
+        Promise.all([
+          readStreamFully(proc.stdout),
+          readStreamFully(proc.stderr),
+          proc.wait(),
+        ]),
         timeoutPromise,
       ]);
       const exitCode = typeof waitResult == "object" ? waitResult.exitCode : waitResult;
       if (exitCode !== 0 && exitCode !== undefined) {
-        throw new Error(`stratacat-agent stage-file exited with ${exitCode}`);
+        throw makeStageError(exitCode, errorOutput, session.uploadRoot);
       }
       const staged = parseStageOutput(output, candidatePath);
       const stagedPath = staged.staged_path ?? staged.stagedPath ?? staged.path;

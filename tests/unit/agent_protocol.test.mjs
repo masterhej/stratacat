@@ -3,10 +3,11 @@ import test from "node:test";
 import { CATALOG_DDL } from "../../overlay/browser/components/brandbrowser/core/BrandSchema.mjs";
 
 import {
-  AGENT_CAPABILITIES, CONTROL_LANE_METHODS, NdjsonFramer, RPC_METHODS,
+  AGENT_CAPABILITIES, CONTROL_LANE_METHODS, ERROR_CATALOG, METHOD_META,
+  OBSERVER_LANE_METHODS, NdjsonFramer, RPC_METHODS,
   computeAgentSocketLayout, formatFrameRef, isOriginAllowed, isRedirectAllowed,
-  makeRpcErrorResponse, makeRpcResult, normalizeAllowedOrigins, parseFrameRef,
-  validateRpcParams, validateRpcRequest,
+  lookupErrorMeta, makeRpcErrorResponse, makeRpcResult, normalizeAllowedOrigins,
+  parseFrameRef, validateRpcParams, validateRpcRequest,
 } from "../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs";
 
 test("navigation compares complete origins including scheme and effective port", () => {
@@ -111,7 +112,17 @@ test("RPC helpers preserve IDs and distinguish notifications from invalid frames
     assert.equal(validateRpcRequest(invalid).ok, false);
   }
   assert.deepEqual(AGENT_CAPABILITIES, RPC_METHODS.filter(method => method !== "auth"));
-  assert.deepEqual(CONTROL_LANE_METHODS, ["dialog.handle", "session.status", "session.stop"]);
+  assert.ok(CONTROL_LANE_METHODS.includes("dialog.handle"));
+  assert.ok(CONTROL_LANE_METHODS.includes("session.status"));
+  assert.ok(CONTROL_LANE_METHODS.includes("session.stop"));
+  assert.ok(CONTROL_LANE_METHODS.includes("session.heartbeat"));
+  assert.ok(OBSERVER_LANE_METHODS.includes("page.wait_for"));
+  assert.ok(OBSERVER_LANE_METHODS.includes("tab.list"));
+  assert.equal(lookupErrorMeta("dialog_pending").cli_exit, 5);
+  assert.equal(lookupErrorMeta("handoff_pending").cli_exit, 7);
+  assert.equal(lookupErrorMeta("origin_not_allowed").cli_exit, 4);
+  assert.ok(Object.keys(ERROR_CATALOG).length >= 50);
+  assert.ok(Object.keys(METHOD_META).length === RPC_METHODS.length);
 });
 
 test("RPC parameter validation rejects partial coordinates, malformed refs and missing text", () => {
@@ -136,20 +147,47 @@ test("every advertised method accepts its documented parameter form", () => {
   const target = { ...tab, ref: "@f0e2" };
   const requests = {
     auth: { token: "token" },
+    "agent.info": {},
+    "agent.health": {},
     "brands.list": {},
+    "brand.create": { name: "Acme" },
+    "brand.update": { brand: "Acme", patch: { color: "#123456" } },
+    "brand.clone": { from: "Acme", name: "Acme Clone" },
+    "brand.delete": { brand: "Acme", confirm: "Acme" },
+    "brand.export": { brand: "Acme", path: "/tmp/acme-export.json" },
+    "brand.import": { path: "/tmp/acme.json" },
+    "brand.lock": { ...session, name: "edit" },
+    "brand.policy.add_origin": { brand: "Acme", pattern: "https://example.org" },
+    "brand.policy.remove_origin": { brand: "Acme", pattern: "https://example.org" },
+    "brand.cookies.export": { brand: "Acme", path: "/tmp/cookies.json" },
+    "brand.cookies.import": { brand: "Acme", path: "/tmp/cookies.json" },
+    "brand.storage.export": { brand: "Acme", origins: ["https://example.org"], path: "/tmp/storage.json" },
+    "brand.storage.import": { brand: "Acme", path: "/tmp/storage.json" },
+    "catalog.backup": {},
+    "catalog.restore": { path: "/tmp/backup.sqlite" },
+    "audit.query": {},
     "session.start": { brand: "brand", allowed_origins: ["https://example.org"] },
+    "session.attach": { session_id: "session", session_token: "token" },
     "session.status": session,
+    "session.heartbeat": session,
+    "session.renew": session,
     "session.stop": session,
+    "session.force_stop": { target_session_id: "session" },
+    "events.poll": session,
     "tab.open": { ...session, url: "about:blank", viewport: { width: 1280, height: 800 } },
     "tab.list": session,
     "tab.close": tab,
+    "tab.claim": tab,
     "tab.release": tab,
     "tab.navigate": { ...tab, action: "forward" },
     "page.snapshot": { ...tab, scope_ref: "@f0e2", diff_from_gen: 7 },
+    "page.find": { ...tab, text: "Submit" },
     "page.screenshot": { ...target, format: "webp" },
+    "page.save_pdf": { ...tab, path_in_download_root: "receipt.pdf" },
     "page.extract": { ...tab, mode: "all", scope_ref: "@f0e2", max_chars: 2048 },
     "page.fetch": { ...tab, url: "https://example.org", method: "POST", body: "query",
       cache: "no-cache", response_type: "json", headers: { Accept: "application/json" } },
+    "page.evaluate": { ...tab, expression: "document.title" },
     "input.batch": { ...tab, steps: [{ action: "fill", ref: "@f0e2", text: "test" },
       { action: "wait_for", state: "complete" }], snapshot_after: true },
     "input.click": target,
@@ -160,16 +198,32 @@ test("every advertised method accepts its documented parameter form", () => {
     "input.insert_text": { ...tab, text: "hello" },
     "input.press_key": { ...tab, key: "Enter" },
     "input.select_option": { ...target, values: ["one", "two"] },
+    "input.inspect_secret_target": target,
+    "input.fill_secret": target,
+    "input.fill_http_auth": tab,
     "file.stage": { ...session, path: "example.txt" },
     "file.upload": { ...target, asset_ids: ["asset"] },
+    "downloads.list": session,
+    "downloads.read": { ...session, id: "dl-1" },
     "page.wait_for": { ...tab, text: "Complete" },
     "dialog.handle": { ...tab, accept: false },
     "handoff.request": { ...tab, reason: "Review before submitting", wait: true },
+    "handoff.status": { ...session, handoff_id: "ho-1" },
+    "handoff.wait": { ...session, handoff_id: "ho-1" },
+    "handoff.complete": { handoff_id: "ho-1" },
+    "network.log": tab,
+    "network.capture": { ...tab, enabled: true },
+    "network.body": { ...tab, id: "req-1" },
+    "console.log": tab,
   };
   assert.deepEqual(Object.keys(requests).sort(), [...RPC_METHODS].sort());
   for (const [method, params] of Object.entries(requests)) {
     assert.deepEqual(validateRpcParams(method, params), { ok: true, errors: [] }, method);
   }
+  assert.ok(validateRpcParams("file.upload", { ...target, path: "single.txt" }).ok);
+  assert.equal(validateRpcParams("file.upload", { ...target, path: "" }).ok, false);
+  assert.ok(validateRpcParams("page.wait_for", { ...tab, state: "load" }).ok);
+  assert.ok(validateRpcParams("page.wait_for", { ...tab, selector: "#submit", any_of: [{ text: "Done" }, { network_idle_ms: 500 }] }).ok);
 });
 
 test("agent policy has a separate opt-in table with empty origins by default", () => {

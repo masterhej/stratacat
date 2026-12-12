@@ -1547,9 +1547,12 @@ export const BrandAgentManager = {
   async uploadFiles(session, params) {
     const record = this._tab(session, params.tab_id);
     const assetIds = new Set(Array.isArray(params.asset_ids) ? params.asset_ids.map(String) : []);
-    const paths = params.paths ?? [];
+    const paths = [
+      ...(typeof params.path === "string" && params.path ? [params.path] : []),
+      ...(Array.isArray(params.paths) ? params.paths : []),
+    ];
     if (!assetIds.size && !paths.length) {
-      throw agentError("invalid_params", "file.upload requires asset_ids or paths", { rpcCode: -32602 });
+      throw agentError("invalid_params", "file.upload requires path, paths, or asset_ids", { rpcCode: -32602 });
     }
     const assets = [];
     for (const assetId of assetIds) {

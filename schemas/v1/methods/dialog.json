@@ -11,11 +11,11 @@
       "description": "Accept or dismiss a pending alert, confirm, prompt, or beforeunload modal dialog on the lock-free control lane.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "dialog_id": { "type": "string", "description": "Dialog identifier from dialog_opened or session_status." },
+        "dialog_id": { "type": "string", "description": "Optional dialog identifier from dialog_opened or session_status (defaults to the active dialog on tab_id)." },
         "accept": { "type": "boolean", "default": true, "description": "Accept (true) or dismiss/cancel (false) the dialog." },
         "prompt_text": { "type": "string", "default": "", "description": "Response string when accepting a window.prompt dialog." }
       },
-      "required": ["tab_id", "dialog_id"],
+      "required": ["tab_id", "accept"],
       "outputSchema": {
         "type": "object",
         "properties": {
