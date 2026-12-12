@@ -1,0 +1,220 @@
+{
+  "domain": "brand",
+  "methods": [
+    {
+      "method": "brand.create",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Create a new brand profile headlessly with optional template, agent policy, network route, and locale settings (management scope only).",
+      "properties": {
+        "name": { "type": "string", "description": "Unique brand profile display name." },
+        "template": { "type": "string", "description": "Optional template name loaded from ~/.config/stratacat/brand-templates/<name>.json." },
+        "color": { "type": "string", "description": "Optional hex accent color or named studio tint." },
+        "icon": { "type": "string", "description": "Optional profile monogram/symbol or icon key." },
+        "agent": { "type": "object", "description": "Agent automation settings (enabled, navigate_allow, frame_allow, allow_known_embeds, allow_session_origins, allow_eval, max_sessions, default_ttl_s)." },
+        "network": { "type": "object", "description": "Network route configuration (type, proxy, failClosed)." },
+        "locale": { "type": "object", "description": "Default locale, timezone, and geolocation override settings." },
+        "privacy": { "type": "object", "description": "Per-brand privacy flags including persist_session_cookies and permissions." }
+      },
+      "required": ["name"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.update",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Update an existing brand profile's configuration, agent allowlists, or privacy settings (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "patch": { "type": "object", "description": "Fields to merge into the brand configuration." }
+      },
+      "required": ["brand", "patch"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.clone",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Clone an existing brand configuration (and optionally cookies) into a new brand (management scope only).",
+      "properties": {
+        "from": { "type": "string", "description": "Source brand UUID or name." },
+        "name": { "type": "string", "description": "New cloned brand display name." },
+        "copy_cookies": { "type": "boolean", "default": false, "description": "Copy container cookies into the new brand." }
+      },
+      "required": ["from", "name"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.delete",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Delete a brand profile and terminate its active agent sessions (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "confirm": { "type": "string", "description": "Exact brand name confirmation required to prevent accidental deletion." }
+      },
+      "required": ["brand", "confirm"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.export",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Export brand configuration (and optionally cookies/storage) to a 0600 JSON archive file (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "include": { "type": "array", "items": { "type": "string", "enum": ["config", "cookies", "storage"] }, "description": "Components to include in the export archive." },
+        "path": { "type": "string", "description": "Destination file path (created mode 0600)." }
+      },
+      "required": ["brand", "path"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.import",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Import a brand archive created by brand.export, enforcing VPN provenance consent checks (management scope only).",
+      "properties": {
+        "path": { "type": "string", "description": "Source archive file path." },
+        "rename": { "type": "string", "description": "Optional replacement name for the imported brand." },
+        "provenance_ack": { "type": "object", "description": "Explicit cross-provenance consent acknowledgement if importing cookies across VPN/direct boundaries." }
+      },
+      "required": ["path"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.policy.add_origin",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Add a navigate_allow or frame_allow origin pattern to a brand and propagate immediately to live sessions (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "pattern": { "type": "string", "description": "Origin or wildcard pattern (e.g. 'https://*.example.com')." },
+        "list": { "type": "string", "enum": ["navigate_allow", "frame_allow"], "default": "navigate_allow", "description": "Allowlist to extend." }
+      },
+      "required": ["brand", "pattern"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.policy.remove_origin",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Remove an origin pattern from a brand allowlist and immediately re-evaluate live sessions (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "pattern": { "type": "string", "description": "Origin or wildcard pattern to remove." },
+        "list": { "type": "string", "enum": ["navigate_allow", "frame_allow"], "default": "navigate_allow", "description": "Allowlist to modify." }
+      },
+      "required": ["brand", "pattern"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.cookies.export",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Export container cookies for a brand to a 0600 file in json or Netscape format; never echoes cookie values in RPC responses (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "format": { "type": "string", "enum": ["json", "netscape"], "default": "json", "description": "Export file format." },
+        "domains": { "type": "array", "items": { "type": "string" }, "description": "Optional domain filter globs (e.g. '*.example.com')." },
+        "path": { "type": "string", "description": "Destination file path (created mode 0600)." }
+      },
+      "required": ["brand", "path"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.cookies.import",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Import cookies into a brand's userContextId from json, netscape, or chrome-json file while enforcing VPN provenance guards (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "format": { "type": "string", "enum": ["json", "netscape", "chrome-json"], "default": "json", "description": "Input file format." },
+        "path": { "type": "string", "description": "Source cookie file path." },
+        "overwrite": { "type": "boolean", "default": false, "description": "Overwrite existing matching cookies." },
+        "persist_session_cookies": { "type": "boolean", "default": false, "description": "Convert imported session-only cookies to persistent cookies." },
+        "provenance_ack": { "type": "object", "description": "Explicit cross-provenance consent acknowledgement if target brand has VPN provenance." }
+      },
+      "required": ["brand", "path"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.storage.export",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Export per-origin localStorage entries for a brand to a 0600 file (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "origins": { "type": "array", "items": { "type": "string" }, "description": "List of HTTPS origins to export." },
+        "kinds": { "type": "array", "items": { "type": "string", "enum": ["localStorage"] }, "description": "Storage backends to export." },
+        "path": { "type": "string", "description": "Destination file path (created mode 0600)." }
+      },
+      "required": ["brand", "origins", "path"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "brand.storage.import",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Import per-origin localStorage entries into a brand from a file (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand UUID or display name." },
+        "path": { "type": "string", "description": "Source storage JSON file path." },
+        "overwrite": { "type": "boolean", "default": false, "description": "Overwrite existing storage keys." },
+        "provenance_ack": { "type": "object", "description": "Explicit cross-provenance consent acknowledgement when required." }
+      },
+      "required": ["brand", "path"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "catalog.backup",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Write an atomic backup copy of the brands.sqlite catalog (management scope only).",
+      "properties": {
+        "path": { "type": "string", "description": "Optional target backup path (defaults to daily rotated backup in profile)." }
+      },
+      "required": [],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "catalog.restore",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Restore the brands.sqlite catalog from a verified backup file (management scope only).",
+      "properties": {
+        "path": { "type": "string", "description": "Source catalog backup file path." }
+      },
+      "required": ["path"],
+      "outputSchema": { "type": "object" }
+    }
+  ]
+}

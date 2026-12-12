@@ -1,0 +1,469 @@
+{
+  "schema_version": "1.2",
+  "exit_codes": {
+    "2": "usage_or_invalid_params",
+    "3": "auth_or_session",
+    "4": "policy_or_security",
+    "5": "stale_or_retryable",
+    "6": "timeout",
+    "7": "human_intervention_needed"
+  },
+  "errors": [
+    {
+      "code": "invalid_params",
+      "rpc_code": -32602,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Check parameter types, required fields, and enum values against the tool schema.",
+      "description": "One or more RPC parameters failed schema or range validation."
+    },
+    {
+      "code": "method_not_found",
+      "rpc_code": -32601,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Verify the RPC method name and Stratacat server protocol version.",
+      "description": "Requested RPC method is unknown to the server."
+    },
+    {
+      "code": "invalid_format",
+      "rpc_code": -32602,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Format the value to match the input type (e.g. YYYY-MM-DD for date, HH:MM for time, #rrggbb for color).",
+      "description": "Input value did not match the required HTML input format."
+    },
+    {
+      "code": "not_authenticated",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Send an auth frame with a valid token before issuing RPC requests.",
+      "description": "Connection attempted an authenticated method before completing auth."
+    },
+    {
+      "code": "invalid_token",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Re-discover the active Stratacat socket and verify the token matches the target instance.",
+      "description": "Authentication token was rejected."
+    },
+    {
+      "code": "invalid_session_token",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Use the session_token issued by session.start or start a fresh session.",
+      "description": "Per-session token did not match the target session."
+    },
+    {
+      "code": "session_mismatch",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Use a connection authenticated for the target session_id or attach to it first.",
+      "description": "Connection is bound to a different session than the requested session_id."
+    },
+    {
+      "code": "unauthorized",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Authenticate with a token that holds the required scope for this method.",
+      "description": "Caller is not authorized to invoke this method."
+    },
+    {
+      "code": "unauthorized_scope",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Session methods require a session token; brand management methods require the opt-in management token.",
+      "description": "Authenticated scope does not permit calling this RPC method."
+    },
+    {
+      "code": "management_disabled",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Start Stratacat with --agent-management or enable stratacat.agent.management.enabled.",
+      "description": "Management scope RPCs are disabled on this browser instance."
+    },
+    {
+      "code": "agent_disabled",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Enable Settings -> Tabs and browsing -> AI Agent Runtime, set pref stratacat.agent.enabled=true, pass --agent, or set STRATACAT_ENABLE_AGENT=1.",
+      "description": "Agent runtime is disabled in this Stratacat profile."
+    },
+    {
+      "code": "session_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Start a new session with session.start.",
+      "description": "Referenced session_id does not exist or has already ended."
+    },
+    {
+      "code": "session_lost",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 3,
+      "hint": "Reconnect with session.attach or start a fresh session after browser restart.",
+      "description": "Previously tracked session was lost across a browser restart."
+    },
+    {
+      "code": "session_exists",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 3,
+      "hint": "Pass if_busy='wait' or if_busy='takeover', or raise max_sessions_per_brand.",
+      "description": "Brand has reached its concurrent session limit."
+    },
+    {
+      "code": "session_taken_over",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Another client or the human operator took over this session; start a new session when permitted.",
+      "description": "Session was taken over by another caller or human operator."
+    },
+    {
+      "code": "session_paused",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "Wait for the human operator to resume or return the session.",
+      "description": "Session is currently paused."
+    },
+    {
+      "code": "brand_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Run brands.list to inspect available profile names and UUIDs.",
+      "description": "Specified brand profile could not be found."
+    },
+    {
+      "code": "brand_agent_denied",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Allow agent automation on this brand in profile settings or via management brand.update.",
+      "description": "Agent automation is disabled for this brand profile or client ACL."
+    },
+    {
+      "code": "brand_exists",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Use brand.update or pick a distinct brand name.",
+      "description": "A brand with that name already exists."
+    },
+    {
+      "code": "tab_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 5,
+      "hint": "Call tab.list to see live tab_ids or open a new tab.",
+      "description": "Tab does not exist or has been closed."
+    },
+    {
+      "code": "tab_not_owned",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 4,
+      "hint": "Call tab.claim to acquire this tab or operate only on tabs owned by your session.",
+      "description": "Tab is currently leased to a different session."
+    },
+    {
+      "code": "tab_busy",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Retry with if_busy='wait' or wait for the current holder to release the tab.",
+      "description": "Tab is actively held by another session."
+    },
+    {
+      "code": "lock_busy",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Retry after the advisory brand lock TTL expires or wait for release.",
+      "description": "Requested advisory brand lock is held by another session."
+    },
+    {
+      "code": "origin_not_allowed",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Add the origin or wildcard pattern to the brand allowlist or pass extra_origins when permitted.",
+      "description": "URL or document origin is outside the session allowlist."
+    },
+    {
+      "code": "lease_revoked",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Re-snapshot the tab or verify the document stayed inside the session allowlist.",
+      "description": "Tab lease changed, expired, or navigated outside the lease boundary."
+    },
+    {
+      "code": "stale_ref",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Call page.snapshot or page.find to obtain a fresh ref for the current DOM.",
+      "description": "Element ref no longer resolves to a connected element in the current document."
+    },
+    {
+      "code": "not_editable",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Target an editable input, textarea, select, or contenteditable element.",
+      "description": "Target element cannot accept text input."
+    },
+    {
+      "code": "not_visible",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Scroll the element into view or wait for it to become visible.",
+      "description": "Target element has no visible bounding box."
+    },
+    {
+      "code": "value_mismatch",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Re-read the field or use fill mode='type' for masked or custom widgets.",
+      "description": "Element value after input did not match the requested text."
+    },
+    {
+      "code": "dialog_pending",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Call dialog.handle for the pending dialog in session.status before mutating this tab.",
+      "description": "Tab has an unresolved modal dialog blocking mutations."
+    },
+    {
+      "code": "dialog_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 5,
+      "hint": "Inspect session.status.pending_dialogs for active dialog IDs.",
+      "description": "No matching pending dialog exists for this tab."
+    },
+    {
+      "code": "handoff_pending",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "Wait on handoff.wait until the human clicks Return to bot; read-only screenshot/status remain allowed.",
+      "description": "Tab is currently handed off to a human operator."
+    },
+    {
+      "code": "handoff_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 5,
+      "hint": "Check handoff.status or session.status for active handoff IDs.",
+      "description": "Referenced handoff_id does not exist."
+    },
+    {
+      "code": "prompt_blocked",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "For WebAuthn/passkeys request a human handoff; for HTTP auth call input.fill_http_auth.",
+      "description": "Browser blocked a WebAuthn, HTTP auth, or permission prompt in an agent tab."
+    },
+    {
+      "code": "upload_root_missing",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Place the file inside the brand upload_root returned in error.data.upload_root.",
+      "description": "Brand upload_root directory is missing or inaccessible."
+    },
+    {
+      "code": "path_outside_root",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Move or copy the file inside error.data.upload_root; parent traversal is forbidden.",
+      "description": "Requested file path escapes the brand upload_root."
+    },
+    {
+      "code": "symlink_rejected",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Use a regular file inside upload_root rather than a symlink.",
+      "description": "Upload staging rejected a symbolic link."
+    },
+    {
+      "code": "not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Verify the file exists inside upload_root or that the requested resource ID is valid.",
+      "description": "Requested file, download, or resource was not found."
+    },
+    {
+      "code": "too_large",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Reduce file size or request a smaller max_bytes budget.",
+      "description": "File or payload exceeds the configured size cap."
+    },
+    {
+      "code": "stage_failed",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 4,
+      "hint": "Inspect error.data.stderr and error.data.upload_root for details.",
+      "description": "File staging helper exited with an error."
+    },
+    {
+      "code": "secret_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Configure the secret alias in ~/.config/stratacat/secrets.json and verify brand access.",
+      "description": "Requested secret_ref alias is unknown or not permitted for this brand."
+    },
+    {
+      "code": "secret_origin_mismatch",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Target element origin does not match the allowed origins configured for this secret alias.",
+      "description": "Refused to inject secret into an unauthorized or navigated origin."
+    },
+    {
+      "code": "secret_target_invalid",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Re-snapshot and retry; the target nonce expired or the target input changed.",
+      "description": "Two-phase secret fill target nonce was invalid, expired, or mismatched."
+    },
+    {
+      "code": "eval_disabled",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Enable agent.allow_eval on this brand via management brand.update if JS evaluation is intended.",
+      "description": "Scoped JS evaluation is disabled for this brand profile."
+    },
+    {
+      "code": "eval_timeout",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 6,
+      "hint": "Shorten the evaluated expression or increase timeout_ms.",
+      "description": "Scoped JS evaluation exceeded timeout_ms."
+    },
+    {
+      "code": "vpn_blocked",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 4,
+      "hint": "Reconnect the brand's mandatory VPN route before navigating or importing cookies.",
+      "description": "Brand route is mandatory fail-closed and currently disconnected."
+    },
+    {
+      "code": "vpn_provenance_mismatch",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Supply explicit provenance_ack matching brand revision and name to acknowledge cross-provenance cookie import.",
+      "description": "Refused to mix direct/unprovenanced cookies with a VPN-bound brand without explicit acknowledgement."
+    },
+    {
+      "code": "queue_full",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Wait for queued actions on this tab to drain before dispatching more mutations.",
+      "description": "Per-tab mutation queue reached its maximum depth (32)."
+    },
+    {
+      "code": "timeout",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 6,
+      "hint": "Increase timeout_ms or verify page readiness/network state.",
+      "description": "Operation did not finish before its deadline."
+    },
+    {
+      "code": "actor_unavailable",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Wait briefly for the tab document to initialize and retry.",
+      "description": "Content-process BrandAgent actor is not yet attached to this tab."
+    },
+    {
+      "code": "window_unavailable",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Ensure at least one non-private Stratacat window is available.",
+      "description": "No eligible browser window is available to host an agent tab."
+    },
+    {
+      "code": "tab_unavailable",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Re-open or re-claim a live tab.",
+      "description": "Tab has no connected browser element."
+    },
+    {
+      "code": "agent_lease_unavailable",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Verify this Stratacat binary was built with the BrowsingContext agent lease patch.",
+      "description": "BrowsingContext agent lease hooks are unavailable in this build."
+    },
+    {
+      "code": "screenshot_unavailable",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Wait for the document to render and retry screenshot capture.",
+      "description": "Unable to capture screenshot bitmap for this tab."
+    },
+    {
+      "code": "job_owner_exhausted",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Restart Stratacat to reset job owner identifiers.",
+      "description": "No safe job owner identifiers remain."
+    },
+    {
+      "code": "template_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Create the template JSON under ~/.config/stratacat/brand-templates/<name>.json.",
+      "description": "Requested brand template file was not found."
+    },
+    {
+      "code": "internal_error",
+      "rpc_code": -32603,
+      "retryable": true,
+      "cli_exit": 1,
+      "hint": "Check browser stderr logs for the underlying error.",
+      "description": "Unexpected internal error while executing the RPC."
+    }
+  ]
+}

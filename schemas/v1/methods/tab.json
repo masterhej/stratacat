@@ -1,0 +1,183 @@
+{
+  "domain": "tab",
+  "methods": [
+    {
+      "method": "tab.open",
+      "mcp_tool": "open_tab",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Open a new background tab inside the session's brand profile, optionally waiting for load completion and returning HTTP status and redirect/block attribution.",
+      "properties": {
+        "url": { "type": "string", "description": "Initial URL to load (must be allowed by navigate_allow)." },
+        "viewport": {
+          "type": "object",
+          "description": "Optional per-tab viewport size in CSS pixels.",
+          "properties": {
+            "width": { "type": "integer", "description": "Viewport width in CSS pixels." },
+            "height": { "type": "integer", "description": "Viewport height in CSS pixels." }
+          },
+          "required": ["width", "height"]
+        },
+        "block_media": { "type": "boolean", "default": false, "description": "Block images and media loads on this tab to save bandwidth." },
+        "wait_until": { "type": "string", "enum": ["none", "commit", "domcontentloaded", "load", "networkidle"], "default": "load", "description": "Load lifecycle state to await before returning." },
+        "timeout_ms": { "type": "integer", "default": 30000, "description": "Maximum milliseconds to wait for wait_until." }
+      },
+      "required": ["url"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "tab_id": { "type": "string" },
+          "outcome": { "type": "string" },
+          "url": { "type": "string" },
+          "requested_url": { "type": "string" },
+          "title": { "type": "string" },
+          "http_status": { "type": "integer" },
+          "redirects": { "type": "array", "items": { "type": "string" } },
+          "blocked": { "type": "object" },
+          "net_error": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "tab.list",
+      "mcp_tool": "list_tabs",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "List all tabs owned by the session (and optionally unclaimed pool tabs in the brand), including opener_tab_id, lease state, and holder info.",
+      "properties": {
+        "include_pool": { "type": "boolean", "default": false, "description": "Also include unclaimed shared or released pool tabs in the same brand." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "tabs": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    {
+      "method": "tab.close",
+      "mcp_tool": "close_tab",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true },
+      "description": "Close an agent-owned tab (or release a user-shared tab without closing it).",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "method": "tab.claim",
+      "mcp_tool": "claim_tab",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Acquire exclusive lease ownership over a pool or shared tab in the same brand.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Tab identifier to claim." },
+        "if_busy": { "type": "string", "enum": ["error", "wait", "takeover"], "default": "error", "description": "Behavior if another session currently owns this tab." },
+        "wait_timeout_s": { "type": "integer", "default": 30, "description": "Maximum seconds to wait when if_busy='wait'." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "tab_id": { "type": "string" },
+          "lease_epoch": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "tab.release",
+      "mcp_tool": "release_tab",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
+      "description": "Release a tab back to the brand pool for another session to claim, or convert it to a normal visible human tab.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Tab identifier to release." },
+        "to": { "type": "string", "enum": ["brand", "human"], "default": "human", "description": "Destination after release: 'brand' returns to the hidden pool; 'human' surfaces as a user tab." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "released_to": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "tab.navigate",
+      "mcp_tool": "navigate",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Navigate a leased tab to a URL or move history, awaiting wait_until and reporting final URL, HTTP status, redirects, blocks, or beforeunload dialogs.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "url": { "type": "string", "description": "Destination URL when action='goto'." },
+        "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"], "default": "goto", "description": "Navigation operation to execute." },
+        "wait_until": { "type": "string", "enum": ["none", "commit", "domcontentloaded", "load", "networkidle"], "default": "load", "description": "Load lifecycle state to wait for before returning." },
+        "timeout_ms": { "type": "integer", "default": 30000, "description": "Maximum milliseconds to wait for navigation completion." },
+        "beforeunload": { "type": "string", "enum": ["accept", "report"], "description": "Override beforeunload dialog handling for this navigation." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "action": { "type": "string" },
+          "url": { "type": "string" },
+          "requested_url": { "type": "string" },
+          "title": { "type": "string" },
+          "http_status": { "type": "integer" },
+          "redirects": { "type": "array", "items": { "type": "string" } },
+          "blocked": { "type": "object" },
+          "net_error": { "type": "string" },
+          "dialog": { "type": "object" }
+        }
+      }
+    },
+    {
+      "method": "brand.lock",
+      "mcp_tool": "brand_lock",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Acquire, renew, or release a named in-memory advisory lock scoped to the session's brand profile.",
+      "properties": {
+        "name": { "type": "string", "description": "Logical lock name (e.g. 'gbp-edit')." },
+        "action": { "type": "string", "enum": ["acquire", "release", "renew"], "default": "acquire", "description": "Lock operation." },
+        "ttl_s": { "type": "integer", "default": 60, "description": "Lock TTL in seconds (1 to 300)." },
+        "wait_timeout_s": { "type": "integer", "default": 0, "description": "Optional seconds to wait if another session holds the lock." }
+      },
+      "required": ["name"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "name": { "type": "string" },
+          "expires_at": { "type": "integer" }
+        }
+      }
+    }
+  ]
+}

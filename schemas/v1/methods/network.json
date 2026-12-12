@@ -1,0 +1,107 @@
+{
+  "domain": "network",
+  "methods": [
+    {
+      "method": "network.log",
+      "mcp_tool": "network_log",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Inspect recent HTTP/XHR/fetch/document requests from the tab's 500-entry ring buffer with Authorization and Cookie headers redacted.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "since_gen": { "type": "integer", "default": 0, "description": "Return entries recorded after this generation counter." },
+        "filter": {
+          "type": "object",
+          "description": "Optional filter predicates.",
+          "properties": {
+            "url_glob": { "type": "string", "description": "Glob pattern matched against request URLs (e.g. '*/api/*')." },
+            "method": { "type": "string", "description": "HTTP method filter (e.g. GET, POST)." },
+            "types": { "type": "array", "items": { "type": "string", "enum": ["document", "subdocument", "xhr", "fetch", "other"] }, "description": "Resource type filters." }
+          }
+        },
+        "include_bodies": { "type": "boolean", "default": false, "description": "Include captured response bodies if network_capture matched the entry." },
+        "max_entries": { "type": "integer", "default": 50, "description": "Maximum entries to return." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "entries": { "type": "array", "items": { "type": "object" } },
+          "gen": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "network.capture",
+      "mcp_tool": "network_capture",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
+      "description": "Enable or clear opt-in response body capture for requests matching url_glob on a tab (capped at 2 MiB per tab).",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "url_glob": { "type": "string", "description": "Glob pattern of URLs whose response bodies should be buffered." },
+        "max_body_bytes": { "type": "integer", "default": 65536, "description": "Maximum bytes buffered per matching response." },
+        "clear": { "type": "boolean", "default": false, "description": "Clear active body capture rules and buffered bodies on this tab." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "rules": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    {
+      "method": "network.body",
+      "mcp_tool": "network_body",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Read a captured response body by network entry ID.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "id": { "type": "string", "description": "Network entry ID from network_log." },
+        "max_bytes": { "type": "integer", "default": 20000, "description": "Maximum bytes to return." }
+      },
+      "required": ["tab_id", "id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "mime": { "type": "string" },
+          "body": { "type": "string" },
+          "truncated": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "method": "console.log",
+      "mcp_tool": "console_log",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Read console messages and uncaught page errors from the tab's 200-entry ring buffer.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "since_gen": { "type": "integer", "default": 0, "description": "Return messages after this generation counter." },
+        "levels": { "type": "array", "items": { "type": "string", "enum": ["log", "info", "warn", "error", "debug"] }, "description": "Optional log level filter." },
+        "max_entries": { "type": "integer", "default": 50, "description": "Maximum entries to return." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "entries": { "type": "array", "items": { "type": "object" } },
+          "gen": { "type": "integer" }
+        }
+      }
+    }
+  ]
+}

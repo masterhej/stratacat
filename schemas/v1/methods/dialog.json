@@ -1,0 +1,28 @@
+{
+  "domain": "dialog",
+  "methods": [
+    {
+      "method": "dialog.handle",
+      "mcp_tool": "handle_dialog",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Accept or dismiss a pending alert, confirm, prompt, or beforeunload modal dialog on the lock-free control lane.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "dialog_id": { "type": "string", "description": "Dialog identifier from dialog_opened or session_status." },
+        "accept": { "type": "boolean", "default": true, "description": "Accept (true) or dismiss/cancel (false) the dialog." },
+        "prompt_text": { "type": "string", "default": "", "description": "Response string when accepting a window.prompt dialog." }
+      },
+      "required": ["tab_id", "dialog_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "dialog_id": { "type": "string" }
+        }
+      }
+    }
+  ]
+}

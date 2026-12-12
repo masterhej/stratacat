@@ -1,0 +1,98 @@
+{
+  "domain": "handoff",
+  "methods": [
+    {
+      "method": "handoff.request",
+      "mcp_tool": "request_handoff",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Request human operator intervention on a tab (captcha, 2FA, passkey, login, payment, review), surfacing the tab and emitting desktop/webhook notifications.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "reason": { "type": "string", "enum": ["captcha", "2fa_sms", "2fa_app", "passkey", "login", "payment", "review", "other"], "default": "other", "description": "Structured category for the requested human intervention." },
+        "message": { "type": "string", "description": "Optional concise instructions displayed to the human operator." },
+        "notify": { "type": "array", "items": { "type": "string", "enum": ["desktop", "webhook"] }, "description": "Notification channels to fire when requesting handoff." },
+        "wait": { "type": "boolean", "default": false, "description": "Legacy blocking wait flag; prefer non-blocking request_handoff followed by handoff_wait." },
+        "timeout_s": { "type": "integer", "default": 300, "description": "Handoff timeout in seconds." },
+        "timeout_ms": { "type": "integer", "description": "Legacy timeout in milliseconds." }
+      },
+      "required": ["tab_id", "reason"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "handoff_id": { "type": "string" },
+          "status": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "handoff.status",
+      "mcp_tool": "handoff_status",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Inspect the current state of a human handoff request.",
+      "properties": {
+        "handoff_id": { "type": "string", "description": "Handoff identifier returned by request_handoff." }
+      },
+      "required": ["handoff_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "handoff_id": { "type": "string" },
+          "tab_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["pending", "returned", "cancelled", "timed_out", "taken_over"] },
+          "reason": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "handoff.wait",
+      "mcp_tool": "handoff_wait",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Long-poll until the human clicks Return to bot, cancels, or the handoff times out.",
+      "properties": {
+        "handoff_id": { "type": "string", "description": "Handoff identifier returned by request_handoff." },
+        "timeout_s": { "type": "integer", "default": 300, "description": "Maximum seconds to wait for human hand-back." }
+      },
+      "required": ["handoff_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "handoff_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["returned", "cancelled", "timed_out", "taken_over"] },
+          "lease_epoch": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "handoff.complete",
+      "mcp_tool": "handoff_complete",
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
+      "description": "Return or cancel a pending human handoff programmatically (management scope only).",
+      "properties": {
+        "handoff_id": { "type": "string", "description": "Handoff identifier to resolve." },
+        "outcome": { "type": "string", "enum": ["returned", "cancelled"], "default": "returned", "description": "Final resolution state for the handoff." }
+      },
+      "required": ["handoff_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "status": { "type": "string" }
+        }
+      }
+    }
+  ]
+}

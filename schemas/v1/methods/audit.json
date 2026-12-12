@@ -1,0 +1,27 @@
+{
+  "domain": "audit",
+  "methods": [
+    {
+      "method": "audit.query",
+      "mcp_tool": null,
+      "lane": "observer",
+      "auth_tier": "management",
+      "session": false,
+      "description": "Query redacted per-action JSONL audit log records filtered by brand, client, or timestamp (management scope only).",
+      "properties": {
+        "brand": { "type": "string", "description": "Optional brand UUID or display name filter." },
+        "client": { "type": "string", "description": "Optional client_name or client_id filter." },
+        "since": { "type": "string", "description": "Optional ISO-8601 timestamp or YYYY-MM-DD date lower bound." },
+        "limit": { "type": "integer", "default": 100, "description": "Maximum number of audit records to return (max 1000)." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "entries": { "type": "array", "items": { "type": "object" } },
+          "truncated": { "type": "boolean" }
+        }
+      }
+    }
+  ]
+}

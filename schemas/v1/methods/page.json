@@ -1,0 +1,236 @@
+{
+  "domain": "page",
+  "methods": [
+    {
+      "method": "page.snapshot",
+      "mcp_tool": "snapshot",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Capture an accessibility and interactive DOM snapshot with stable WeakMap refs, optional incremental diffs, viewport filtering, and byte budgets.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "scope_ref": { "type": "string", "description": "Optional element ref to restrict snapshot traversal to a subtree." },
+        "interactive_only": { "type": "boolean", "default": false, "description": "Emit only interactive elements and prune empty ancestor groups." },
+        "viewport_only": { "type": "boolean", "default": false, "description": "Include only elements intersecting the current viewport." },
+        "roles": { "type": "array", "items": { "type": "string" }, "description": "Optional list of ARIA roles to keep (e.g. textbox, button, link)." },
+        "fields": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of fields to include per node." },
+        "include_boxes": { "type": "boolean", "default": false, "description": "Include compact [x,y,w,h] bounding boxes on emitted nodes." },
+        "diff_from_gen": { "type": "integer", "description": "Return a keyed diff against a prior snapshot_gen (omits tree if unchanged)." },
+        "max_nodes": { "type": "integer", "default": 400, "description": "Maximum number of emitted nodes after compaction." },
+        "max_bytes": { "type": "integer", "default": 24576, "description": "Approximate byte budget for the serialized snapshot response." },
+        "format": { "type": "string", "enum": ["json", "compact"], "default": "json", "description": "Output format: structured JSON tree or compact indented text." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "snapshot_gen": { "type": "integer" },
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "unchanged": { "type": "boolean" },
+          "truncated": { "type": "boolean" },
+          "omitted": { "type": "integer" },
+          "refs_count": { "type": "integer" },
+          "changes": { "type": "array", "items": { "type": "object" } },
+          "challenge": { "type": "object" }
+        }
+      }
+    },
+    {
+      "method": "page.find",
+      "mcp_tool": "find",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Locate elements by text, role, accessible name, or CSS selector and return compact matching refs without building a full snapshot tree.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "text": { "type": "string", "description": "Case-insensitive visible text substring to match." },
+        "role": { "type": "string", "description": "ARIA role to match (e.g. button, textbox, link)." },
+        "name": { "type": "string", "description": "Accessible name substring to match." },
+        "selector": { "type": "string", "description": "CSS selector to evaluate across allowed same-origin frames and open shadow DOM." },
+        "limit": { "type": "integer", "default": 10, "description": "Maximum number of matched refs to return." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "matches": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    {
+      "method": "page.extract",
+      "mcp_tool": "extract",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Extract readable markdown, text, links, forms, tables, or structured data from the current document with exact max_chars truncation metadata.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "mode": { "type": "string", "enum": ["markdown", "text", "links", "forms", "tables", "structured", "all"], "default": "markdown", "description": "Extraction mode." },
+        "scope_ref": { "type": "string", "description": "Optional element ref limiting extraction to a subtree." },
+        "max_chars": { "type": "integer", "default": 20000, "description": "Exact character cap on extracted text output." },
+        "offset": { "type": "integer", "default": 0, "description": "Character offset for paging truncated output." },
+        "mode_budgets": { "type": "object", "description": "Optional per-mode character budgets when mode='all'." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "truncated": { "type": "boolean" },
+          "total_chars": { "type": "integer" },
+          "next_offset": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "page.fetch",
+      "mcp_tool": "fetch",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Fetch an allowlisted URL inside the brand's cookies and network route, returning raw text/JSON or extracted HTML without creating a visible tab.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier providing the brand execution context." },
+        "url": { "type": "string", "description": "Allowlisted HTTP(S) URL to fetch." },
+        "mode": { "type": "string", "enum": ["markdown", "text", "links", "forms", "tables", "structured", "all", "raw"], "default": "markdown", "description": "Extraction mode or 'raw' for unmodified body + content_type." },
+        "format": { "type": "string", "enum": ["extracted", "raw"], "default": "extracted", "description": "Set 'raw' to return response body and content_type directly (ideal for JSON APIs)." },
+        "max_chars": { "type": "integer", "default": 20000, "description": "Maximum response characters or bytes to return." },
+        "timeout_ms": { "type": "integer", "default": 20000, "description": "Request timeout in milliseconds." }
+      },
+      "required": ["tab_id", "url"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "url": { "type": "string" },
+          "status": { "type": "integer" },
+          "content_type": { "type": "string" },
+          "body": { "type": "string" },
+          "truncated": { "type": "boolean" },
+          "blocked": { "type": "object" }
+        }
+      }
+    },
+    {
+      "method": "page.screenshot",
+      "mcp_tool": "screenshot",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Capture a viewport, full-page, or element screenshot as PNG/WebP/JPEG, optionally annotated with refs or saved directly to download_root.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Optional element ref to crop around." },
+        "full_page": { "type": "boolean", "default": false, "description": "Capture the full scrollable document height." },
+        "annotate": { "type": "boolean", "default": false, "description": "Overlay interactive ref labels onto the image." },
+        "format": { "type": "string", "enum": ["png", "webp", "jpeg"], "default": "png", "description": "Encoded image format." },
+        "quality": { "type": "number", "default": 0.85, "description": "Compression quality (0.1 to 1.0) for jpeg/webp." },
+        "max_width": { "type": "integer", "description": "Optional maximum pixel width for downscaling to reduce token usage." },
+        "save_to": { "type": "string", "enum": ["inline", "download_root"], "default": "inline", "description": "Return base64 inline or save into the brand download_root." },
+        "filename": { "type": "string", "description": "Optional leaf filename when save_to='download_root'." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "mime_type": { "type": "string" },
+          "width": { "type": "integer" },
+          "height": { "type": "integer" },
+          "path": { "type": "string" },
+          "base64": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "page.save_pdf",
+      "mcp_tool": "save_pdf",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Render the leased tab to a PDF file saved inside the brand download_root.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "path_in_download_root": { "type": "string", "description": "Relative leaf path under the brand download_root (e.g. 'receipt.pdf')." },
+        "print_backgrounds": { "type": "boolean", "default": true, "description": "Include CSS background colors and images." }
+      },
+      "required": ["tab_id", "path_in_download_root"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "path": { "type": "string" },
+          "bytes": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "page.wait_for",
+      "mcp_tool": "wait_for",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Wait without holding the tab mutation lock until any specified condition matches (document state, ref state, selector, text, URL, network idle, dialog, new tab, or download).",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "state": { "type": "string", "enum": ["loading", "interactive", "complete", "load", "visible", "hidden", "attached", "detached", "enabled"], "description": "Single-condition wait state ('load' is an alias of 'complete')." },
+        "ref": { "type": "string", "description": "Optional existing element ref for ref-targeted waits." },
+        "selector": { "type": "string", "description": "CSS selector, text=..., or role=... matcher for elements not yet present." },
+        "text": { "type": "string", "description": "Text substring to wait for in the page or scoped ref." },
+        "url": { "type": "string", "description": "URL glob or regex pattern to wait for." },
+        "network_idle_ms": { "type": "integer", "description": "Milliseconds of zero in-flight HTTP/XHR/fetch requests." },
+        "any_of": { "type": "array", "items": { "type": "object" }, "description": "List of condition objects; resolves as soon as any condition matches." },
+        "timeout_ms": { "type": "integer", "default": 15000, "description": "Maximum milliseconds to wait." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "matched_index": { "type": "integer" },
+          "ref": { "type": "string" },
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "elapsed_ms": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "page.evaluate",
+      "mcp_tool": "evaluate",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Evaluate a scoped JavaScript expression inside an Xray Sandbox (or read-only page world) when agent.allow_eval is enabled on the brand.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "expression": { "type": "string", "description": "JavaScript expression returning JSON-serializable data." },
+        "frame_ref": { "type": "string", "description": "Optional subframe ref inside allowlisted origins." },
+        "args": { "type": "object", "description": "Optional arguments passed to the expression (may include ref)." },
+        "world": { "type": "string", "enum": ["isolated", "page"], "default": "isolated", "description": "Execution world: 'isolated' uses Xray sandbox; 'page' reads page globals." },
+        "timeout_ms": { "type": "integer", "default": 5000, "description": "Maximum execution time in milliseconds." },
+        "max_result_bytes": { "type": "integer", "default": 20000, "description": "Maximum serialized result size in bytes." }
+      },
+      "required": ["tab_id", "expression"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "value": {},
+          "truncated": { "type": "boolean" }
+        }
+      }
+    }
+  ]
+}

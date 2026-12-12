@@ -1,0 +1,76 @@
+# Stratacat Agent Error Code Reference
+
+> Generated from `schemas/v1/errors.json` (protocol `1.2`). Do not edit manually.
+
+## CLI Exit Code Families
+
+| Exit Code | Meaning |
+| :---: | --- |
+| `2` | `usage_or_invalid_params` |
+| `3` | `auth_or_session` |
+| `4` | `policy_or_security` |
+| `5` | `stale_or_retryable` |
+| `6` | `timeout` |
+| `7` | `human_intervention_needed` |
+
+## Canonical Error Codes
+
+| Code | RPC Code | Retryable | CLI Exit | Guidance |
+| --- | :---: | :---: | :---: | --- |
+| `invalid_params` | `-32602` | no | `2` | Check parameter types, required fields, and enum values against the tool schema. |
+| `method_not_found` | `-32601` | no | `2` | Verify the RPC method name and Stratacat server protocol version. |
+| `invalid_format` | `-32602` | no | `2` | Format the value to match the input type (e.g. YYYY-MM-DD for date, HH:MM for time, #rrggbb for color). |
+| `not_authenticated` | `-32001` | no | `3` | Send an auth frame with a valid token before issuing RPC requests. |
+| `invalid_token` | `-32001` | no | `3` | Re-discover the active Stratacat socket and verify the token matches the target instance. |
+| `invalid_session_token` | `-32001` | no | `3` | Use the session_token issued by session.start or start a fresh session. |
+| `session_mismatch` | `-32001` | no | `3` | Use a connection authenticated for the target session_id or attach to it first. |
+| `unauthorized` | `-32001` | no | `3` | Authenticate with a token that holds the required scope for this method. |
+| `unauthorized_scope` | `-32001` | no | `3` | Session methods require a session token; brand management methods require the opt-in management token. |
+| `management_disabled` | `-32001` | no | `4` | Start Stratacat with --agent-management or enable stratacat.agent.management.enabled. |
+| `agent_disabled` | `-32001` | no | `3` | Enable Settings -> Tabs and browsing -> AI Agent Runtime, set pref stratacat.agent.enabled=true, pass --agent, or set STRATACAT_ENABLE_AGENT=1. |
+| `session_not_found` | `-32000` | no | `3` | Start a new session with session.start. |
+| `session_lost` | `-32000` | yes | `3` | Reconnect with session.attach or start a fresh session after browser restart. |
+| `session_exists` | `-32000` | yes | `3` | Pass if_busy='wait' or if_busy='takeover', or raise max_sessions_per_brand. |
+| `session_taken_over` | `-32000` | no | `3` | Another client or the human operator took over this session; start a new session when permitted. |
+| `session_paused` | `-32000` | yes | `7` | Wait for the human operator to resume or return the session. |
+| `brand_not_found` | `-32000` | no | `3` | Run brands.list to inspect available profile names and UUIDs. |
+| `brand_agent_denied` | `-32000` | no | `4` | Allow agent automation on this brand in profile settings or via management brand.update. |
+| `brand_exists` | `-32000` | no | `2` | Use brand.update or pick a distinct brand name. |
+| `tab_not_found` | `-32000` | no | `5` | Call tab.list to see live tab_ids or open a new tab. |
+| `tab_not_owned` | `-32000` | yes | `4` | Call tab.claim to acquire this tab or operate only on tabs owned by your session. |
+| `tab_busy` | `-32000` | yes | `5` | Retry with if_busy='wait' or wait for the current holder to release the tab. |
+| `lock_busy` | `-32000` | yes | `5` | Retry after the advisory brand lock TTL expires or wait for release. |
+| `origin_not_allowed` | `-32000` | no | `4` | Add the origin or wildcard pattern to the brand allowlist or pass extra_origins when permitted. |
+| `lease_revoked` | `-32000` | yes | `5` | Re-snapshot the tab or verify the document stayed inside the session allowlist. |
+| `stale_ref` | `-32000` | yes | `5` | Call page.snapshot or page.find to obtain a fresh ref for the current DOM. |
+| `not_editable` | `-32000` | no | `2` | Target an editable input, textarea, select, or contenteditable element. |
+| `not_visible` | `-32000` | yes | `5` | Scroll the element into view or wait for it to become visible. |
+| `value_mismatch` | `-32000` | yes | `5` | Re-read the field or use fill mode='type' for masked or custom widgets. |
+| `dialog_pending` | `-32000` | yes | `5` | Call dialog.handle for the pending dialog in session.status before mutating this tab. |
+| `dialog_not_found` | `-32000` | no | `5` | Inspect session.status.pending_dialogs for active dialog IDs. |
+| `handoff_pending` | `-32000` | yes | `7` | Wait on handoff.wait until the human clicks Return to bot; read-only screenshot/status remain allowed. |
+| `handoff_not_found` | `-32000` | no | `5` | Check handoff.status or session.status for active handoff IDs. |
+| `prompt_blocked` | `-32000` | yes | `7` | For WebAuthn/passkeys request a human handoff; for HTTP auth call input.fill_http_auth. |
+| `upload_root_missing` | `-32000` | no | `4` | Place the file inside the brand upload_root returned in error.data.upload_root. |
+| `path_outside_root` | `-32000` | no | `4` | Move or copy the file inside error.data.upload_root; parent traversal is forbidden. |
+| `symlink_rejected` | `-32000` | no | `4` | Use a regular file inside upload_root rather than a symlink. |
+| `not_found` | `-32000` | no | `2` | Verify the file exists inside upload_root or that the requested resource ID is valid. |
+| `too_large` | `-32000` | no | `2` | Reduce file size or request a smaller max_bytes budget. |
+| `stage_failed` | `-32000` | yes | `4` | Inspect error.data.stderr and error.data.upload_root for details. |
+| `secret_not_found` | `-32000` | no | `4` | Configure the secret alias in ~/.config/stratacat/secrets.json and verify brand access. |
+| `secret_origin_mismatch` | `-32000` | no | `4` | Target element origin does not match the allowed origins configured for this secret alias. |
+| `secret_target_invalid` | `-32000` | yes | `5` | Re-snapshot and retry; the target nonce expired or the target input changed. |
+| `eval_disabled` | `-32000` | no | `4` | Enable agent.allow_eval on this brand via management brand.update if JS evaluation is intended. |
+| `eval_timeout` | `-32000` | yes | `6` | Shorten the evaluated expression or increase timeout_ms. |
+| `vpn_blocked` | `-32000` | yes | `4` | Reconnect the brand's mandatory VPN route before navigating or importing cookies. |
+| `vpn_provenance_mismatch` | `-32000` | no | `4` | Supply explicit provenance_ack matching brand revision and name to acknowledge cross-provenance cookie import. |
+| `queue_full` | `-32000` | yes | `5` | Wait for queued actions on this tab to drain before dispatching more mutations. |
+| `timeout` | `-32000` | yes | `6` | Increase timeout_ms or verify page readiness/network state. |
+| `actor_unavailable` | `-32000` | yes | `5` | Wait briefly for the tab document to initialize and retry. |
+| `window_unavailable` | `-32000` | yes | `5` | Ensure at least one non-private Stratacat window is available. |
+| `tab_unavailable` | `-32000` | yes | `5` | Re-open or re-claim a live tab. |
+| `agent_lease_unavailable` | `-32000` | no | `3` | Verify this Stratacat binary was built with the BrowsingContext agent lease patch. |
+| `screenshot_unavailable` | `-32000` | yes | `5` | Wait for the document to render and retry screenshot capture. |
+| `job_owner_exhausted` | `-32000` | no | `3` | Restart Stratacat to reset job owner identifiers. |
+| `template_not_found` | `-32000` | no | `2` | Create the template JSON under ~/.config/stratacat/brand-templates/<name>.json. |
+| `internal_error` | `-32603` | yes | `1` | Check browser stderr logs for the underlying error. |

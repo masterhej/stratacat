@@ -1,0 +1,315 @@
+{
+  "domain": "session",
+  "methods": [
+    {
+      "method": "auth",
+      "mcp_tool": null,
+      "lane": "control",
+      "auth_tier": "pre_auth",
+      "session": false,
+      "sensitive_fields": ["token"],
+      "description": "Authenticate a local IPC connection with a bootstrap, client ACL, session, or management token.",
+      "properties": {
+        "token": { "type": "string", "description": "Bearer token for bootstrap, client ACL, session, or management scope." },
+        "client_name": { "type": "string", "description": "Optional human-readable client or bot name." },
+        "client_id": { "type": "string", "description": "Optional stable client identifier for holder tracking and ACLs." },
+        "protocol_version": { "type": "string", "description": "Optional requested agent protocol version." }
+      },
+      "required": ["token"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "scope": { "type": "string", "enum": ["bootstrap", "client_acl", "session", "management"] },
+          "server_version": { "type": "string" },
+          "capabilities": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    {
+      "method": "agent.info",
+      "mcp_tool": "agent_info",
+      "lane": "control",
+      "auth_tier": "bootstrap",
+      "session": false,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Return browser version, protocol version, capabilities, and socket instance metadata.",
+      "properties": {},
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "browser_version": { "type": "string" },
+          "protocol_version": { "type": "string" },
+          "instance_name": { "type": "string" },
+          "pid": { "type": "integer" },
+          "management_enabled": { "type": "boolean" },
+          "capabilities": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    {
+      "method": "agent.health",
+      "mcp_tool": "agent_health",
+      "lane": "control",
+      "auth_tier": "pre_auth",
+      "session": false,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Check agent daemon health. Unauthenticated callers receive ok=true only; authenticated callers receive uptime, session/tab counts, and last error.",
+      "properties": {},
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "version": { "type": "string" },
+          "uptime_ms": { "type": "integer" },
+          "sessions": { "type": "integer" },
+          "tabs": { "type": "integer" },
+          "last_error": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "brands.list",
+      "mcp_tool": "list_brands",
+      "lane": "observer",
+      "auth_tier": "bootstrap",
+      "session": false,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "List browser brand profiles, their agent policies, upload/download roots, and active holder summaries (never exposes session tokens).",
+      "properties": {},
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "brands": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    {
+      "method": "session.start",
+      "mcp_tool": "session_start",
+      "lane": "control",
+      "auth_tier": "bootstrap",
+      "session": false,
+      "sensitive_fields": ["session_token"],
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Start an agent session inside an allowed brand profile, with optional concurrency policy, per-session extra origins, dialog policy, overrides, and tracing.",
+      "properties": {
+        "brand": { "type": "string", "description": "Brand profile name or UUID." },
+        "allowed_origins": { "type": "array", "items": { "type": "string" }, "description": "Optional narrower subset of origin patterns to permit for this session." },
+        "extra_origins": { "type": "array", "items": { "type": "string" }, "description": "Session-only origin patterns added if the brand enables allow_session_origins." },
+        "extra_ttl": { "type": "integer", "description": "Optional TTL in seconds for session-only extra_origins." },
+        "ttl_ms": { "type": "integer", "description": "Session lifetime in milliseconds (legacy alias for idle_ttl_s)." },
+        "idle_ttl_s": { "type": "integer", "description": "Sliding idle TTL in seconds (default 600)." },
+        "hard_ttl_s": { "type": "integer", "description": "Absolute maximum session TTL in seconds (default 28800, max 28800)." },
+        "orphan_grace_s": { "type": "integer", "description": "Seconds to keep session alive after owning socket disconnects (default 60, max 300)." },
+        "if_busy": { "type": "string", "enum": ["error", "wait", "takeover"], "default": "error", "description": "Behavior when the brand has reached max_sessions_per_brand." },
+        "wait_timeout_s": { "type": "integer", "description": "Maximum seconds to wait when if_busy='wait' (default 30)." },
+        "force": { "type": "boolean", "description": "Force takeover when if_busy='takeover' even if current holder is recently active." },
+        "client_name": { "type": "string", "description": "Human-readable name of the calling bot or client." },
+        "client_id": { "type": "string", "description": "Stable client identifier shown in holder metadata and audit logs." },
+        "purpose": { "type": "string", "description": "Short task description displayed in UI tooltips and about:stratacat-agents." },
+        "claim_shared_tabs": { "type": "boolean", "description": "Auto-claim unclaimed user-shared tabs in the brand on session start." },
+        "dialog_policy": {
+          "type": "object",
+          "description": "Optional automatic modal dialog policy for this session.",
+          "properties": {
+            "alert": { "type": "string", "enum": ["accept", "report"], "description": "Policy for window.alert dialogs." },
+            "confirm": { "type": "string", "enum": ["accept", "dismiss", "report"], "description": "Policy for window.confirm dialogs." },
+            "beforeunload": { "type": "string", "enum": ["accept", "report"], "description": "Policy for beforeunload prompts." },
+            "prompt": { "type": "string", "enum": ["report"], "description": "Policy for window.prompt dialogs." }
+          }
+        },
+        "geo": {
+          "type": "object",
+          "description": "Per-session geolocation override coordinates.",
+          "properties": {
+            "lat": { "type": "number", "description": "Latitude in degrees (-90 to 90)." },
+            "lon": { "type": "number", "description": "Longitude in degrees (-180 to 180)." },
+            "accuracy": { "type": "number", "description": "Accuracy radius in meters (default 25)." }
+          }
+        },
+        "timezone": { "type": "string", "description": "Optional IANA timezone override for this session." },
+        "accept_language": { "type": "string", "description": "Optional Accept-Language header override for this session." },
+        "viewport": {
+          "type": "object",
+          "description": "Default viewport dimensions for new tabs in this session.",
+          "properties": {
+            "width": { "type": "integer", "description": "Viewport width in CSS pixels." },
+            "height": { "type": "integer", "description": "Viewport height in CSS pixels." }
+          },
+          "required": ["width", "height"]
+        },
+        "device": { "type": "string", "enum": ["desktop", "mobile"], "description": "Optional viewport and user-agent preset." },
+        "trace": { "type": "boolean", "description": "Record action trace, compact snapshots, and error screenshots to download_root/traces/." },
+        "on_error_screenshot": { "type": "boolean", "description": "Attach a compact JPEG screenshot path whenever an action fails." }
+      },
+      "required": ["brand"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": { "type": "string" },
+          "brand_uuid": { "type": "string" },
+          "brand_name": { "type": "string" },
+          "upload_root": { "type": "string" },
+          "download_root": { "type": "string" },
+          "expires_at": { "type": "integer" },
+          "holder": { "type": "object" }
+        }
+      }
+    },
+    {
+      "method": "session.attach",
+      "mcp_tool": "session_attach",
+      "lane": "control",
+      "auth_tier": "bootstrap",
+      "session": false,
+      "sensitive_fields": ["session_token"],
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
+      "description": "Reattach an existing socket connection to a live or crash-recovered session using its session_id and session_token.",
+      "properties": {
+        "session_id": { "type": "string", "description": "Existing session identifier to reattach." },
+        "session_token": { "type": "string", "description": "Per-session bearer token originally issued by session.start." }
+      },
+      "required": ["session_id", "session_token"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "session_id": { "type": "string" },
+          "recovered": { "type": "boolean" },
+          "tabs": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    {
+      "method": "session.status",
+      "mcp_tool": "session_status",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Return session status, holder metadata, owned tabs, pending dialogs, blocked prompts, active handoffs, and staged assets.",
+      "properties": {},
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": { "type": "string" },
+          "status": { "type": "string" },
+          "brand_uuid": { "type": "string" },
+          "brand_name": { "type": "string" },
+          "holder": { "type": "object" },
+          "tabs": { "type": "array", "items": { "type": "object" } },
+          "pending_dialogs": { "type": "array", "items": { "type": "object" } },
+          "blocked_prompts": { "type": "array", "items": { "type": "object" } },
+          "expires_at": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "session.heartbeat",
+      "mcp_tool": "session_heartbeat",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
+      "description": "Refresh session activity timestamp and extend sliding idle expiry without changing hard max TTL.",
+      "properties": {},
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "expires_at": { "type": "integer" },
+          "hard_expires_at": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "session.renew",
+      "mcp_tool": "session_renew",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
+      "description": "Extend the session idle TTL by ttl_s seconds (capped by hard_expires_at).",
+      "properties": {
+        "ttl_s": { "type": "integer", "description": "Additional idle lifetime in seconds (1 to 28800)." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "expires_at": { "type": "integer" },
+          "hard_expires_at": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "session.stop",
+      "mcp_tool": "session_stop",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true },
+      "description": "Stop the agent session and close agent-opened tabs according to keep_tabs policy.",
+      "properties": {
+        "keep_tabs": { "type": "string", "enum": ["none", "handed_off", "all"], "default": "handed_off", "description": "Controls whether handed-off or all opened tabs convert to user tabs instead of closing." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "closed_tabs": { "type": "integer" },
+          "kept_tabs": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "session.force_stop",
+      "mcp_tool": "session_force_stop",
+      "lane": "control",
+      "auth_tier": "management",
+      "session": false,
+      "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true },
+      "description": "Forcibly terminate any live agent session by session_id (management scope only).",
+      "properties": {
+        "target_session_id": { "type": "string", "description": "ID of the session to forcibly stop." },
+        "keep_tabs": { "type": "string", "enum": ["none", "handed_off", "all"], "default": "handed_off", "description": "Tab retention mode during forced termination." }
+      },
+      "required": ["target_session_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "method": "events.poll",
+      "mcp_tool": "events_poll",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Poll buffered browser events (dialogs, downloads, handoff transitions, tab open/close, session expiry) since a sequence number.",
+      "properties": {
+        "since": { "type": "integer", "default": 0, "description": "Return events strictly newer than this event sequence number." },
+        "max_events": { "type": "integer", "default": 50, "description": "Maximum number of events to return." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "events": { "type": "array", "items": { "type": "object" } },
+          "next_seq": { "type": "integer" }
+        }
+      }
+    }
+  ]
+}

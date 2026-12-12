@@ -1,0 +1,97 @@
+{
+  "domain": "file",
+  "methods": [
+    {
+      "method": "file.stage",
+      "mcp_tool": "stage_file",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Stage a regular file from the brand's upload_root using confined openat2/O_NOFOLLOW_ANY validation.",
+      "properties": {
+        "path": { "type": "string", "description": "Path relative to the brand upload_root, or an absolute path inside it." }
+      },
+      "required": ["path"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "asset_id": { "type": "string" },
+          "name": { "type": "string" },
+          "size": { "type": "integer" },
+          "sha256": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "file.upload",
+      "mcp_tool": "upload_file",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Attach staged or upload_root-confined files to a <input type=file> ref, or dispatch a synthetic DataTransfer drop event onto a dropzone ref.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Target file input or dropzone ref." },
+        "path": { "type": "string", "description": "Single file path inside upload_root." },
+        "paths": { "type": "array", "items": { "type": "string" }, "description": "Multiple file paths inside upload_root." },
+        "asset_ids": { "type": "array", "items": { "type": "string" }, "description": "Pre-staged asset IDs from file.stage." },
+        "drop": { "type": "boolean", "default": false, "description": "Synthesize a DataTransfer drag-and-drop sequence on non-input dropzones." }
+      },
+      "required": ["tab_id", "ref"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "files": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    {
+      "method": "downloads.list",
+      "mcp_tool": "downloads_list",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "List agent downloads saved to the brand download_root/<session_id>/ with byte size, MIME type, state, and SHA-256 hash.",
+      "properties": {
+        "since_gen": { "type": "integer", "default": 0, "description": "Return downloads updated after this generation counter." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "downloads": { "type": "array", "items": { "type": "object" } },
+          "gen": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "downloads.read",
+      "mcp_tool": "downloads_read",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Read a small downloaded text/CSV/JSON file from the session's brand download directory up to max_bytes.",
+      "properties": {
+        "id": { "type": "string", "description": "Download identifier from downloads_list." },
+        "max_bytes": { "type": "integer", "default": 65536, "description": "Maximum bytes to read (capped at 524288)." }
+      },
+      "required": ["id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "filename": { "type": "string" },
+          "mime": { "type": "string" },
+          "text": { "type": "string" },
+          "truncated": { "type": "boolean" },
+          "bytes": { "type": "integer" }
+        }
+      }
+    }
+  ]
+}

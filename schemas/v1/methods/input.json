@@ -1,0 +1,250 @@
+{
+  "domain": "input",
+  "methods": [
+    {
+      "method": "input.click",
+      "mcp_tool": "click",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Click an element by ref or viewport coordinates without stealing OS focus; returns dialog_opened immediately if the click opens a modal dialog.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Target element ref from snapshot or find." },
+        "x": { "type": "number", "description": "Viewport X coordinate in CSS pixels (alternative to ref)." },
+        "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels (alternative to ref)." },
+        "button": { "type": "string", "enum": ["left", "middle", "right"], "default": "left", "description": "Mouse button to click." },
+        "click_count": { "type": "integer", "default": 1, "description": "Number of consecutive clicks (e.g. 2 for double-click)." },
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during click." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.hover",
+      "mcp_tool": "hover",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
+      "description": "Move the tab's virtual pointer over a ref or viewport coordinates.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Target element ref." },
+        "x": { "type": "number", "description": "Viewport X coordinate in CSS pixels." },
+        "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.drag",
+      "mcp_tool": "drag",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Drag from a source ref or coordinates to a destination ref or coordinates.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "from_ref": { "type": "string", "description": "Source element ref." },
+        "to_ref": { "type": "string", "description": "Destination element ref." },
+        "from_x": { "type": "number", "description": "Source viewport X coordinate." },
+        "from_y": { "type": "number", "description": "Source viewport Y coordinate." },
+        "to_x": { "type": "number", "description": "Destination viewport X coordinate." },
+        "to_y": { "type": "number", "description": "Destination viewport Y coordinate." },
+        "steps": { "type": "integer", "default": 8, "description": "Intermediate pointer move steps." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.scroll",
+      "mcp_tool": "scroll",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Scroll the viewport or an element ref by pixel deltas.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Optional scrollable container ref." },
+        "delta_x": { "type": "number", "default": 0, "description": "Horizontal scroll delta in pixels." },
+        "delta_y": { "type": "number", "default": 400, "description": "Vertical scroll delta in pixels." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.fill",
+      "mcp_tool": "fill",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "sensitive_fields": ["text"],
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Fill a text, textarea, contenteditable, date, time, color, or range input; supports per-keystroke typing mode.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Target input element ref." },
+        "text": { "type": "string", "description": "Value to set or type into the input." },
+        "clear": { "type": "boolean", "default": true, "description": "Clear existing content before entering text." },
+        "mode": { "type": "string", "enum": ["auto", "composition", "type", "setter"], "default": "auto", "description": "Input dispatch strategy: 'type' emits per-key keydown/keyup events; 'setter' handles date/time/color/range." },
+        "delay_ms": { "type": "integer", "default": 0, "description": "Delay between keystrokes in milliseconds when mode='type'." },
+        "press_sequentially": { "type": "boolean", "default": false, "description": "Alias enabling per-keystroke typing events." }
+      },
+      "required": ["tab_id", "ref", "text"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.insert_text",
+      "mcp_tool": "insert_text",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "sensitive_fields": ["text"],
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Insert text into the focused element or a specified ref without clearing existing content.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Optional target element ref." },
+        "text": { "type": "string", "description": "Text to insert." }
+      },
+      "required": ["tab_id", "text"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.press_key",
+      "mcp_tool": "press_key",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Press a keyboard key or shortcut combo (e.g. Enter, Tab, Escape, Control+A, Shift+Tab).",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Optional element ref to focus before pressing." },
+        "key": { "type": "string", "description": "Key name or combo string (e.g. 'Enter', 'ArrowDown', 'Control+A')." },
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Optional modifier keys held during press." }
+      },
+      "required": ["tab_id", "key"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.select_option",
+      "mcp_tool": "select_option",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Select one or more options in a <select> element by value, label, or index.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Target <select> element ref." },
+        "value": { "type": "string", "description": "Option value attribute to select." },
+        "label": { "type": "string", "description": "Option visible label text to select." },
+        "index": { "type": "integer", "description": "Zero-based option index to select." },
+        "values": { "type": "array", "items": { "type": "string" }, "description": "Multiple option values for multi-select elements." }
+      },
+      "required": ["tab_id", "ref"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.batch",
+      "mcp_tool": "input_batch",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Execute a sequence of input and wait_for steps on a tab in a single RPC round-trip.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "steps": { "type": "array", "items": { "type": "object" }, "description": "Ordered list of { action, ...params } steps." },
+        "continue_on_error": { "type": "boolean", "default": false, "description": "Continue remaining steps if one step fails." },
+        "snapshot_after": { "type": "boolean", "default": false, "description": "Capture a snapshot after completing the batch." },
+        "interactive_only": { "type": "boolean", "default": true, "description": "Filter post-batch snapshot to interactive controls." },
+        "timeout_ms": { "type": "integer", "default": 60000, "description": "Overall batch deadline in milliseconds." }
+      },
+      "required": ["tab_id", "steps"],
+      "outputSchema": { "type": "object" }
+    },
+    {
+      "method": "input.inspect_secret_target",
+      "mcp_tool": null,
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "description": "Internal phase-1 check for fill_secret: returns target origin, input sensitivity, and a one-shot 128-bit target_nonce bound to (tab_id, ref, innerWindowId, origin).",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Target input ref." }
+      },
+      "required": ["tab_id", "ref"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "origin": { "type": "string" },
+          "url": { "type": "string" },
+          "input_type": { "type": "string" },
+          "is_sensitive": { "type": "boolean" },
+          "target_nonce": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "input.fill_secret",
+      "mcp_tool": "fill_secret",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "sensitive_fields": ["secret_value"],
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Fill an input from an operator-configured secret alias (env, confined file, KeePassXC, or TOTP) without exposing the credential value to the model or logs.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "ref": { "type": "string", "description": "Target input ref." },
+        "secret_ref": { "type": "string", "description": "Operator-configured secret alias from ~/.config/stratacat/secrets.json (e.g. 'acme/yelp')." },
+        "field": { "type": "string", "enum": ["password", "username", "totp"], "default": "password", "description": "Secret field to resolve and fill." },
+        "submit": { "type": "boolean", "default": false, "description": "Press Enter after filling the secret." },
+        "target_nonce": { "type": "string", "description": "Internal one-shot nonce verified by Gecko before filling." },
+        "expected_origin": { "type": "string", "description": "Internal origin assertion verified atomically before filling." },
+        "secret_value": { "type": "string", "description": "Internal resolved credential value supplied only by the local secret broker (redacted everywhere)." }
+      },
+      "required": ["tab_id", "ref"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "length": { "type": "integer" },
+          "field_type": { "type": "string" }
+        }
+      }
+    },
+    {
+      "method": "input.fill_http_auth",
+      "mcp_tool": "fill_http_auth",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "sensitive_fields": ["username", "password"],
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Resolve a pending HTTP Basic/Digest auth challenge on an agent tab using a configured secret alias without exposing credentials in logs.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "secret_ref": { "type": "string", "description": "Operator-configured secret alias providing username and password." },
+        "username": { "type": "string", "description": "Internal broker-resolved username (redacted)." },
+        "password": { "type": "string", "description": "Internal broker-resolved password (redacted)." },
+        "cancel": { "type": "boolean", "default": false, "description": "Cancel the HTTP auth prompt instead of submitting credentials." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "outcome": { "type": "string" }
+        }
+      }
+    }
+  ]
+}
