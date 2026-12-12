@@ -1,4 +1,5 @@
 import { isOriginAllowed } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+import { formatBlockAttribution } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 
 let contentPolicyRegistered = false;
@@ -523,13 +524,166 @@ export class BrandAgentChild extends JSWindowActorChild {
     super();
     this._refs = new Map();
     this._elementIds = new WeakMap();
+    this._usedElementIndices = new Set();
+    this._nextLocalElementIndex = 1;
     this._heldMouseButtons = 0;
     this._heldModifierKeys = new Set();
+    this._consoleCaptureActive = false;
+    this._consoleObserver = null;
+    this._onWindowError = null;
+    this._onUnhandledRejection = null;
   }
 
-  handleEvent() {
+  handleEvent(event) {
     // A live document may be adopted without another DOMWindowCreated event.
     registerContentPolicy();
+    this._ensureConsoleCapture();
+    if (
+      event?.type === "DOMContentLoaded" &&
+      this.browsingContext &&
+      this.browsingContext === this.browsingContext.top &&
+      numberOrZero(this.browsingContext.agentJobOwnerId) > 0
+    ) {
+      try {
+        this.sendAsyncMessage("BrandAgent:DOMContentLoaded", {
+          url: this.win?.document?.location?.href ?? "",
+          title: this.win?.document?.title ?? "",
+        });
+      } catch {}
+    }
+  }
+
+  _ensureConsoleCapture() {
+    if (this._consoleCaptureActive) {
+      return;
+    }
+    const owner = numberOrZero(this.browsingContext?.top?.agentJobOwnerId);
+    if (!owner) {
+      return;
+    }
+    const win = this.win;
+    const innerId = this.innerWindowId;
+    if (!win || !innerId) {
+      return;
+    }
+    this._consoleCaptureActive = true;
+    const formatArg = arg => {
+      if (typeof arg === "string") {
+        return arg;
+      }
+      if (arg === null || arg === undefined || typeof arg !== "object") {
+        return String(arg);
+      }
+      try {
+        return JSON.stringify(arg);
+      } catch {
+        try {
+          return String(arg);
+        } catch {
+          return "[object]";
+        }
+      }
+    };
+    const emitConsole = payload => {
+      try {
+        this.sendAsyncMessage("BrandAgent:ConsoleEvent", payload);
+      } catch {}
+    };
+    this._consoleObserver = subject => {
+      try {
+        if (!numberOrZero(this.browsingContext?.top?.agentJobOwnerId)) {
+          this._teardownConsoleCapture();
+          return;
+        }
+        const msg = subject?.wrappedJSObject ?? subject;
+        if (!msg || numberOrZero(msg.innerID) !== this.innerWindowId) {
+          return;
+        }
+        const args = Array.isArray(msg.arguments)
+          ? msg.arguments
+          : msg.arguments
+            ? Array.from(msg.arguments)
+            : [];
+        const text = args.map(formatArg).join(" ");
+        emitConsole({
+          level: String(msg.level ?? "log"),
+          text,
+          source: String(msg.filename ?? ""),
+          line: numberOrZero(msg.lineNumber),
+          column: numberOrZero(msg.columnNumber),
+          timestamp: Number(msg.timeStamp) || Date.now(),
+        });
+      } catch {}
+    };
+    try {
+      Services.obs.addObserver(this._consoleObserver, "console-api-log-event");
+    } catch {}
+    this._onWindowError = event => {
+      try {
+        if (!numberOrZero(this.browsingContext?.top?.agentJobOwnerId)) {
+          this._teardownConsoleCapture();
+          return;
+        }
+        emitConsole({
+          level: "error",
+          text: String(event?.message ?? event?.error?.message ?? "Uncaught error"),
+          source: String(event?.filename ?? ""),
+          line: numberOrZero(event?.lineno),
+          column: numberOrZero(event?.colno),
+          timestamp: Date.now(),
+          stack: String(event?.error?.stack ?? ""),
+        });
+      } catch {}
+    };
+    this._onUnhandledRejection = event => {
+      try {
+        if (!numberOrZero(this.browsingContext?.top?.agentJobOwnerId)) {
+          this._teardownConsoleCapture();
+          return;
+        }
+        const reason = event?.reason;
+        const text = typeof reason?.message === "string"
+          ? reason.message
+          : formatArg(reason ?? "Unhandled promise rejection");
+        emitConsole({
+          level: "error",
+          text: `UnhandledRejection: ${text}`,
+          source: String(win?.document?.location?.href ?? ""),
+          line: 0,
+          column: 0,
+          timestamp: Date.now(),
+          stack: String(reason?.stack ?? ""),
+        });
+      } catch {}
+    };
+    try {
+      win.addEventListener("error", this._onWindowError, true);
+      win.addEventListener("unhandledrejection", this._onUnhandledRejection, true);
+    } catch {}
+  }
+
+  _teardownConsoleCapture() {
+    if (!this._consoleCaptureActive) {
+      return;
+    }
+    this._consoleCaptureActive = false;
+    if (this._consoleObserver) {
+      try {
+        Services.obs.removeObserver(this._consoleObserver, "console-api-log-event");
+      } catch {}
+      this._consoleObserver = null;
+    }
+    try {
+      const win = this.win;
+      if (win && this._onWindowError) {
+        win.removeEventListener("error", this._onWindowError, true);
+      }
+      if (win && this._onUnhandledRejection) {
+        win.removeEventListener("unhandledrejection", this._onUnhandledRejection, true);
+      }
+    } catch {}
+    this._onWindowError = null;
+    this._onUnhandledRejection = null;
   }
 
   get win() {
@@ -558,6 +712,7 @@ export class BrandAgentChild extends JSWindowActorChild {
       return { outcome: "lease_revoked" };
     }
     registerContentPolicy();
+    this._ensureConsoleCapture();
     switch (message.name) {
       case "BrandAgent:CaptureSnapshot":
         return this.captureSnapshot(args);
@@ -603,6 +758,10 @@ export class BrandAgentChild extends JSWindowActorChild {
         return this.inspectRef(args);
       case "BrandAgent:PageState":
         return this.pageState(args);
+      case "BrandAgent:MatchSelector":
+        return this.matchSelector(args);
+      case "BrandAgent:BindFrameElement":
+        return this.bindFrameElement(args);
       case "BrandAgent:ReleaseInput":
         return this.releaseInput(args);
       default:
@@ -733,9 +892,11 @@ export class BrandAgentChild extends JSWindowActorChild {
   }
 
   async fetchPage({ url, method = "GET", headers = {}, body, cache = "default",
-    response_type = "text", max_bytes = 262144, allowedOrigins, expiresAt, userContextId }) {
+    response_type = "text", format = "extracted", mode = null, max_bytes = 262144,
+    timeout_ms = null, allowedOrigins, expiresAt, userContextId }) {
     if (!isOriginAllowed(url, allowedOrigins) || !/^https?:\/\//iu.test(url)) {
-      return { outcome: "origin_not_allowed" };
+      const blocked = formatBlockAttribution({ url, stage: "fetch" });
+      return { outcome: "blocked", ...blocked, blocked };
     }
     const win = this.win;
     const attrs = win?.document?.nodePrincipal?.originAttributes;
@@ -743,7 +904,11 @@ export class BrandAgentChild extends JSWindowActorChild {
       return { outcome: "lease_revoked" };
     }
     const controller = this._fetchController = new win.AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1, expiresAt - Date.now()));
+    const maxBudget = Math.max(1, expiresAt - Date.now());
+    const effectiveTimeout = timeout_ms != null
+      ? Math.max(1, Math.min(maxBudget, Number(timeout_ms) || maxBudget))
+      : maxBudget;
+    const timer = setTimeout(() => controller.abort(), effectiveTimeout);
     try {
       // Construct the request in this content global. Gecko supplies its principal,
       // origin attributes, cache partition, and cookie jar.
@@ -754,11 +919,30 @@ export class BrandAgentChild extends JSWindowActorChild {
       if (response.type === "opaqueredirect" || response.redirected ||
           [301, 302, 303, 307, 308].includes(response.status) ||
           !isOriginAllowed(response.url, allowedOrigins) || !/^https?:\/\//iu.test(response.url)) {
-        return { outcome: "origin_not_allowed" };
+        let targetUrl = response.url || url;
+        const loc = response.headers?.get?.("location");
+        if (loc) {
+          try {
+            targetUrl = new URL(loc, url).href;
+          } catch {
+            targetUrl = loc;
+          }
+        }
+        const isRedirect = response.type === "opaqueredirect" || response.redirected ||
+          [301, 302, 303, 307, 308].includes(response.status);
+        const stage = isRedirect ? "redirect" : "fetch";
+        const reason = response.type === "opaqueredirect" && !loc ? "redirect_blocked" : null;
+        const blocked = formatBlockAttribution({ url: targetUrl, reason, stage });
+        return { outcome: "blocked", ...blocked, blocked };
       }
+      const headerList = response.headers ? [...response.headers] : [];
+      const contentType = response.headers?.get?.("content-type") ??
+        headerList.find(([name]) => /^content-type$/iu.test(name))?.[1] ?? "";
+      const isRaw = format === "raw" || mode === "raw";
       const result = {
         outcome: "done", status: response.status, status_text: response.statusText, ok: response.ok,
-        url: response.url, headers: Object.fromEntries([...response.headers].filter(([name]) =>
+        url: response.url, content_type: contentType,
+        headers: Object.fromEntries(headerList.filter(([name]) =>
           !/^set-cookie2?$/iu.test(name))), body: null, json: null, truncated: false,
       };
       if (response_type === "headers_only" || !response.body) {
@@ -782,11 +966,13 @@ export class BrandAgentChild extends JSWindowActorChild {
       }
       chunks.push(decoder.decode());
       result.body = chunks.join("");
-      if (response_type === "json" && !result.truncated) {
+      if ((response_type === "json" || (isRaw && /\bjson\b/iu.test(contentType))) && !result.truncated) {
         try {
           result.json = JSON.parse(result.body);
         } catch {
-          result.outcome = "invalid_json";
+          if (response_type === "json") {
+            result.outcome = "invalid_json";
+          }
         }
       }
       return result;
@@ -977,10 +1163,17 @@ export class BrandAgentChild extends JSWindowActorChild {
 
     let elementIndex = this._elementIds.get(element);
     if (elementIndex === undefined) {
+      while (this._usedElementIndices.has(state.nextElementIndex)) {
+        state.nextElementIndex++;
+      }
       elementIndex = state.nextElementIndex++;
       if (state.refs) {
         this._elementIds.set(element, elementIndex);
+        this._usedElementIndices.add(elementIndex);
+        this._nextLocalElementIndex = Math.max(this._nextLocalElementIndex, elementIndex + 1);
       }
+    } else if (state.refs) {
+      this._usedElementIndices.add(elementIndex);
     }
     const ref = this._refFor(element, frameIndex, elementIndex, snapshotGen, state.refs);
     const type = tag == "input" ? (element.getAttribute("type") ?? "text").toLowerCase() : "";
@@ -1311,6 +1504,7 @@ export class BrandAgentChild extends JSWindowActorChild {
   didDestroy() {
     this._fetchController?.abort();
     this.clearPickerObserver();
+    this._teardownConsoleCapture();
   }
 
   async click({ ref = null, x = null, y = null, button = "left", click_count = 1, clickCount = click_count, modifiers = 0, verifiedStart, expectedSnapshotGen = 0 } = {}) {
@@ -1340,9 +1534,12 @@ export class BrandAgentChild extends JSWindowActorChild {
       }
       for (let iteration = 1; iteration <= count; iteration++) {
         this._heldMouseButtons |= buttons;
-        this._synthesizeMouse("mousedown", target.x, target.y, this._mouseData({ button, clickCount: iteration, modifiers, buttons }));
-        this._synthesizeMouse("mouseup", target.x, target.y, this._mouseData({ button, clickCount: iteration, modifiers, buttons: 0 }));
-        this._heldMouseButtons &= ~buttons;
+        try {
+          this._synthesizeMouse("mousedown", target.x, target.y, this._mouseData({ button, clickCount: iteration, modifiers, buttons }));
+          this._synthesizeMouse("mouseup", target.x, target.y, this._mouseData({ button, clickCount: iteration, modifiers, buttons: 0 }));
+        } finally {
+          this._heldMouseButtons &= ~buttons;
+        }
       }
       await this._nextFrame(this.win);
       return { outcome: "done", detail: "", x: target.x, y: target.y };
@@ -1411,6 +1608,8 @@ export class BrandAgentChild extends JSWindowActorChild {
     } catch (ex) {
       await this.releaseInput();
       return { outcome: "input_failed", detail: ex?.message ?? String(ex) };
+    } finally {
+      this._heldMouseButtons &= ~buttons;
     }
   }
 
@@ -1767,6 +1966,229 @@ export class BrandAgentChild extends JSWindowActorChild {
     return state;
   }
 
+  _walkElements(root, visit) {
+    if (!root) {
+      return false;
+    }
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) {
+        continue;
+      }
+      if (node.nodeType === 1 && visit(node) === true) {
+        return true;
+      }
+      const children = node.children ? Array.from(node.children) : [];
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+      if (node.shadowRoot?.mode === "open") {
+        const shadowChildren = Array.from(node.shadowRoot.children ?? []);
+        for (let i = shadowChildren.length - 1; i >= 0; i--) {
+          stack.push(shadowChildren[i]);
+        }
+      }
+    }
+    return false;
+  }
+
+  _mintOnDemandRef(element, frameIndex = 0, expectedSnapshotGen = 0, firstElementIndex = 0) {
+    let elementIndex = this._elementIds.get(element);
+    if (elementIndex === undefined) {
+      let candidate = Math.max(this._nextLocalElementIndex, Number(firstElementIndex) || 1);
+      const genMap = this._refs.get(expectedSnapshotGen);
+      while (this._usedElementIndices.has(candidate) || genMap?.has(`@f${frameIndex}e${candidate}`)) {
+        candidate++;
+      }
+      elementIndex = candidate;
+      this._nextLocalElementIndex = candidate + 1;
+      this._elementIds.set(element, elementIndex);
+    }
+    this._usedElementIndices.add(elementIndex);
+    let genMap = this._refs.get(expectedSnapshotGen);
+    if (!genMap) {
+      genMap = new Map();
+      this._refs.set(expectedSnapshotGen, genMap);
+    }
+    const ref = this._refFor(element, frameIndex, elementIndex, expectedSnapshotGen, genMap);
+    return ref;
+  }
+
+  bindFrameElement({ browsingContextId = 0, frameIndex = 0, expectedSnapshotGen = 0, firstElementIndex = 0 } = {}) {
+    const doc = this.win?.document;
+    const targetId = numberOrZero(browsingContextId);
+    if (!doc || !targetId) {
+      return { outcome: "not_found" };
+    }
+    let found = null;
+    this._walkElements(doc.documentElement ?? doc.body, el => {
+      const tag = el.localName?.toLowerCase();
+      if (tag !== "iframe" && tag !== "frame") {
+        return false;
+      }
+      let bcId = 0;
+      try {
+        bcId = numberOrZero(el.frameLoader?.browsingContext?.id ?? el.browsingContext?.id);
+      } catch {}
+      if (bcId === targetId) {
+        found = el;
+        return true;
+      }
+      return false;
+    });
+    if (!found) {
+      return { outcome: "not_found" };
+    }
+    const hostRef = this._mintOnDemandRef(found, frameIndex, expectedSnapshotGen, firstElementIndex);
+    return {
+      outcome: "ready",
+      hostRef,
+      box: elementBox(found),
+      inner_window_id: this.innerWindowId,
+      principal_origin: this.principalOrigin,
+    };
+  }
+
+  matchSelector({
+    selector = null,
+    text = null,
+    in_ref = null,
+    state = null,
+    value = null,
+    frameIndex = 0,
+    expectedSnapshotGen = 0,
+    firstElementIndex = 0,
+  } = {}) {
+    const doc = this.win?.document;
+    if (!doc) {
+      return { outcome: "navigated", matched: false };
+    }
+    let scopeRoot = doc.documentElement ?? doc.body;
+    if (in_ref && in_ref !== "body") {
+      const resolved = this.resolveRef(in_ref, { expectedSnapshotGen });
+      if (!resolved.element) {
+        return { outcome: "stale_ref", matched: false };
+      }
+      scopeRoot = resolved.element;
+    } else if (in_ref === "body" && doc.body) {
+      scopeRoot = doc.body;
+    }
+
+    const baseResult = {
+      outcome: "ready",
+      url: doc.location?.href ?? "",
+      title: doc.title ?? "",
+      ready_state: doc.readyState ?? "uninitialized",
+    };
+
+    if (!selector && text != null) {
+      const needle = String(text);
+      const haystack = String(scopeRoot?.innerText ?? scopeRoot?.textContent ?? "");
+      if (haystack.includes(needle)) {
+        return { ...baseResult, matched: true, ref: in_ref && in_ref !== "body" ? in_ref : null };
+      }
+      return { ...baseResult, matched: false };
+    }
+
+    const raw = String(selector ?? "").trim();
+    if (!raw) {
+      return { ...baseResult, matched: false };
+    }
+
+    let matcher;
+    if (/^text=/iu.test(raw)) {
+      const needle = raw.slice(5).trim().replace(/^["']|["']$/gu, "").toLowerCase();
+      matcher = el => {
+        const ownText = String(el.innerText ?? el.textContent ?? "").toLowerCase();
+        const accName = String(accessibleName(el) ?? "").toLowerCase();
+        if (!ownText.includes(needle) && !accName.includes(needle)) {
+          return false;
+        }
+        // Prefer the deepest matching element across light DOM and open shadow DOM.
+        const subChildren = [
+          ...Array.from(el.children ?? []),
+          ...(el.shadowRoot?.mode === "open" ? Array.from(el.shadowRoot.children ?? []) : []),
+        ];
+        for (const child of subChildren) {
+          const childText = String(child.innerText ?? child.textContent ?? "").toLowerCase();
+          if (childText.includes(needle) && isElementVisible(child)) {
+            return false;
+          }
+        }
+        return true;
+      };
+    } else if (/^role=/iu.test(raw)) {
+      const roleSpec = raw.slice(5).trim();
+      const roleMatch = /^([a-z0-9_-]+)(?:\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*))\s*\])?$/iu.exec(roleSpec);
+      if (!roleMatch) {
+        return { ...baseResult, matched: false, detail: "invalid role selector" };
+      }
+      const wantedRole = roleMatch[1].toLowerCase();
+      const wantedName = (roleMatch[2] ?? roleMatch[3] ?? roleMatch[4] ?? "").trim().toLowerCase();
+      matcher = el => {
+        if (inferredRole(el) !== wantedRole) {
+          return false;
+        }
+        if (!wantedName) {
+          return true;
+        }
+        const acc = String(accessibleName(el) ?? "").toLowerCase();
+        const txt = String(el.innerText ?? el.textContent ?? "").toLowerCase();
+        return acc.includes(wantedName) || txt.includes(wantedName);
+      };
+    } else {
+      matcher = el => {
+        try {
+          return typeof el.matches === "function" && el.matches(raw);
+        } catch {
+          return false;
+        }
+      };
+    }
+
+    const matches = [];
+    this._walkElements(scopeRoot, el => {
+      if (matcher(el)) {
+        matches.push(el);
+      }
+      return false;
+    });
+
+    const desiredState = state || "visible";
+    if (desiredState === "detached") {
+      return { ...baseResult, matched: matches.length === 0 };
+    }
+    if (desiredState === "hidden") {
+      const anyVisible = matches.some(el => isElementVisible(el));
+      return { ...baseResult, matched: !anyVisible };
+    }
+
+    for (const el of matches) {
+      if (desiredState === "visible" && !isElementVisible(el)) {
+        continue;
+      }
+      if (desiredState === "enabled" && (el.disabled || el.getAttribute?.("aria-disabled") === "true")) {
+        continue;
+      }
+      if (desiredState === "disabled" && !(el.disabled || el.getAttribute?.("aria-disabled") === "true")) {
+        continue;
+      }
+      if (desiredState === "checked" && !el.checked) {
+        continue;
+      }
+      if (desiredState === "editable" && !isEditableElement(el)) {
+        continue;
+      }
+      if (value != null && inputValue(el) !== String(value)) {
+        continue;
+      }
+      const ref = this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, firstElementIndex);
+      return { ...baseResult, matched: true, ref };
+    }
+    return { ...baseResult, matched: false };
+  }
+
   _releaseModifiers(tip) {
     let failure;
     for (const modifier of Array.from(this._heldModifierKeys).reverse()) {
@@ -1784,6 +2206,7 @@ export class BrandAgentChild extends JSWindowActorChild {
 
   async releaseInput() {
     this.clearPickerObserver();
+    this._teardownConsoleCapture();
     const win = this.win;
     const result = { outcome: "done" };
     try {

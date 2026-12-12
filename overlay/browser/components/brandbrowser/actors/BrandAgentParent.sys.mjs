@@ -199,6 +199,14 @@ export class BrandAgentParent extends JSWindowActorParent {
         innerWindowId: this.manager.innerWindowId,
         principalOrigin: this.manager.documentPrincipal.origin,
       });
+      return;
+    }
+    if (name === "BrandAgent:ConsoleEvent" && BrandAgentManager.isWindowAuthorized(this.manager)) {
+      BrandAgentManager.noteConsoleEvent?.(this.browsingContext, data);
+      return;
+    }
+    if (name === "BrandAgent:DOMContentLoaded" && BrandAgentManager.isWindowAuthorized(this.manager)) {
+      BrandAgentManager.noteDomContentLoaded?.(this.browsingContext, data);
     }
   }
 
@@ -727,6 +735,128 @@ export class BrandAgentParent extends JSWindowActorParent {
       ...params,
       expectedSnapshotGen: context.snapshotGen ?? 0,
     });
+  }
+
+  async matchSelector(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch (ex) {
+      return { outcome: "lease_revoked", matched: false, detail: ex?.message ?? String(ex) };
+    }
+    const snapshotGen = context.snapshotGen ?? 0;
+    // If in_ref targets a specific frame, evaluate directly in that frame.
+    if (params.in_ref && params.in_ref !== "body") {
+      const frameInfo = this._frameForRef(params.in_ref);
+      if (!frameInfo?.actor) {
+        return { outcome: "stale_ref", matched: false };
+      }
+      return frameInfo.actor._query("MatchSelector", {
+        ...params,
+        frameIndex: frameInfo.frameIndex,
+        expectedSnapshotGen: snapshotGen,
+      });
+    }
+
+    // Ensure top frame is registered at index 0.
+    if (!this._frames.has(0)) {
+      this._frames.set(0, {
+        frameIndex: 0,
+        actor: this,
+        browsingContext: this.browsingContext,
+        browsingContextId: this.browsingContext?.id ?? 0,
+        snapshotGen,
+        hostRef: null,
+        rootOffset: { x: 0, y: 0 },
+        parentFrameIndex: null,
+      });
+    }
+
+    const candidates = [{ frameIndex: 0, actor: this }];
+    const seenContexts = new Set([this.browsingContext]);
+    let nextFrameIndex = Math.max(1, ...Array.from(this._frames.keys()).map(k => Number(k) + 1));
+
+    const enqueueChildren = async (bc, parentIdx, parentActor) => {
+      for (const child of Array.from(bc?.children ?? [])) {
+        if (!child || seenContexts.has(child)) {
+          continue;
+        }
+        seenContexts.add(child);
+        let childActor = null;
+        try {
+          childActor = child.currentWindowGlobal?.getActor?.("BrandAgent") ?? null;
+        } catch {}
+        if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
+          continue;
+        }
+        let existingIdx = null;
+        for (const [idx, info] of this._frames.entries()) {
+          if (info.browsingContext === child && info.actor === childActor && info.hostRef) {
+            existingIdx = idx;
+            break;
+          }
+        }
+        let idx = existingIdx;
+        if (idx == null) {
+          const parentInfo = this._frames.get(parentIdx);
+          const bound = await parentActor._query("BindFrameElement", {
+            browsingContextId: child.id ?? 0,
+            frameIndex: parentIdx,
+            expectedSnapshotGen: parentInfo?.snapshotGen ?? snapshotGen,
+            firstElementIndex: nextElementIndex++,
+          });
+          if (bound?.outcome !== "ready" || !bound.hostRef) {
+            continue;
+          }
+          idx = nextFrameIndex++;
+          const parentOffset = parentInfo?.rootOffset ?? { x: 0, y: 0 };
+          const localOffset = {
+            x: parentOffset.x + numberOrZero(bound.box?.x ?? bound.box?.left),
+            y: parentOffset.y + numberOrZero(bound.box?.y ?? bound.box?.top),
+          };
+          this._frames.set(idx, {
+            frameIndex: idx,
+            actor: childActor,
+            browsingContext: child,
+            browsingContextId: child.id ?? 0,
+            parentFrameIndex: parentIdx,
+            snapshotGen,
+            hostRef: bound.hostRef,
+            rootOffset: localOffset,
+            innerWindowId: numberOrZero(child.currentWindowGlobal?.innerWindowId),
+            principalOrigin: String(child.currentWindowGlobal?.documentPrincipal?.origin ?? ""),
+          });
+        }
+        childActor._frames = this._frames;
+        candidates.push({ frameIndex: idx, actor: childActor });
+        await enqueueChildren(child, idx, childActor);
+      }
+    };
+    await enqueueChildren(this.browsingContext, 0, this);
+
+    const negState = params.state === "hidden" || params.state === "detached";
+    let lastMeta = { outcome: "ready", matched: false, url: "", title: "", ready_state: "" };
+    for (const candidate of candidates) {
+      const res = await candidate.actor._query("MatchSelector", {
+        ...params,
+        frameIndex: candidate.frameIndex,
+        expectedSnapshotGen: snapshotGen,
+        firstElementIndex: nextElementIndex++,
+      });
+      if (candidate.frameIndex === 0 && res?.outcome === "ready") {
+        lastMeta = res;
+      }
+      if (res?.outcome !== "ready") {
+        continue;
+      }
+      if (negState) {
+        if (!res.matched) {
+          return { ...lastMeta, matched: false };
+        }
+      } else if (res.matched) {
+        return res;
+      }
+    }
+    return negState ? { ...lastMeta, matched: true } : lastMeta;
   }
 
   async directUpload(params = {}, context = {}) {

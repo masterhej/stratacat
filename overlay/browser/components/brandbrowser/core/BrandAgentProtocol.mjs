@@ -529,9 +529,10 @@ function validateBatchStep(step, target, errors) {
 function validateWaitCriteria(params, errors, label = "", depth = 0) {
   const {
     ref, state, text, url, url_pattern, value, selector, network_idle_ms, any_of,
+    load, dialog, new_tab, download, match,
   } = params;
-  if ([ref, state, text, url, url_pattern, value, selector, network_idle_ms, any_of]
-    .every(criterion => criterion == null)) {
+  if ([ref, state, text, url, url_pattern, value, selector, network_idle_ms, any_of,
+    load, dialog, new_tab, download].every(criterion => criterion == null)) {
     errors.push(`${label}wait_for requires a wait criterion`);
   }
   for (const key of ["text", "url", "url_pattern", "selector"]) {
@@ -540,6 +541,14 @@ function validateWaitCriteria(params, errors, label = "", depth = 0) {
     }
   }
   optionalString(params, "value", errors);
+  optionalChoice(params, "match", ["glob", "regex"], errors);
+  optionalChoice(params, "load", ["load", "domcontentloaded", "complete", "interactive"], errors);
+  optionalBoolean(params, "dialog", errors);
+  optionalBoolean(params, "new_tab", errors);
+  optionalBoolean(params, "download", errors);
+  if (params.in != null && params.in !== "body" && !parseFrameRef(params.in)) {
+    errors.push("in must be 'body' or a frame-qualified element reference");
+  }
   if (state != null && !DOCUMENT_WAIT_STATES.includes(state) && !ELEMENT_WAIT_STATES.includes(state)) {
     errors.push("unknown wait state");
   }
@@ -619,6 +628,16 @@ export function validateRpcParams(method, params = {}) {
       optionalString(params, "purpose", errors);
       optionalChoice(params, "if_busy", ["error", "wait", "takeover"], errors);
       optionalBoolean(params, "force", errors);
+      if (params.dialog_policy != null) {
+        if (!isObject(params.dialog_policy)) {
+          errors.push("dialog_policy must be an object");
+        } else {
+          optionalChoice(params.dialog_policy, "alert", ["accept", "report"], errors);
+          optionalChoice(params.dialog_policy, "confirm", ["accept", "dismiss", "report"], errors);
+          optionalChoice(params.dialog_policy, "beforeunload", ["accept", "report"], errors);
+          optionalChoice(params.dialog_policy, "prompt", ["report"], errors);
+        }
+      }
       break;
     case "session.status":
       requireString(params, "session_id", errors);
@@ -635,6 +654,8 @@ export function validateRpcParams(method, params = {}) {
       requireString(params, "session_id", errors);
       requireString(params, "url", errors);
       optionalBoolean(params, "block_media", errors);
+      optionalChoice(params, "wait_until", ["none", "commit", "domcontentloaded", "load", "networkidle"], errors);
+      optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
       if (params.viewport != null) {
         if (!isObject(params.viewport)) {
           errors.push("viewport must be an object");
@@ -672,6 +693,9 @@ export function validateRpcParams(method, params = {}) {
       if (action === "goto") {
         requireString(params, "url", errors);
       }
+      optionalChoice(params, "wait_until", ["none", "commit", "domcontentloaded", "load", "networkidle"], errors);
+      optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
+      optionalChoice(params, "beforeunload", ["accept", "report"], errors);
       break;
     }
     case "page.screenshot":
@@ -806,6 +830,42 @@ export function validateRpcParams(method, params = {}) {
       validateSessionAndTab(params, errors, { tab: true });
       if (typeof params.accept !== "boolean") {
         errors.push("accept must be a boolean");
+      }
+      break;
+    case "input.fill_http_auth":
+      validateSessionAndTab(params, errors, { tab: true });
+      optionalBoolean(params, "cancel", errors);
+      optionalString(params, "username", errors);
+      optionalString(params, "password", errors);
+      optionalString(params, "secret_ref", errors);
+      break;
+    case "network.log":
+      validateSessionAndTab(params, errors, { tab: true });
+      optionalNumber(params, "since_gen", errors, { min: 0, integer: true });
+      optionalNumber(params, "max_entries", errors, { min: 1, integer: true });
+      optionalBoolean(params, "include_bodies", errors);
+      if (params.filter != null && !isObject(params.filter)) {
+        errors.push("filter must be an object");
+      }
+      break;
+    case "network.capture":
+      validateSessionAndTab(params, errors, { tab: true });
+      optionalString(params, "url_glob", errors);
+      optionalNumber(params, "max_body_bytes", errors, { min: 1, integer: true });
+      optionalBoolean(params, "clear", errors);
+      break;
+    case "network.body":
+      validateSessionAndTab(params, errors, { tab: true });
+      requireString(params, "id", errors);
+      optionalNumber(params, "max_bytes", errors, { min: 1, integer: true });
+      break;
+    case "console.log":
+      validateSessionAndTab(params, errors, { tab: true });
+      optionalNumber(params, "since_gen", errors, { min: 0, integer: true });
+      optionalNumber(params, "max_entries", errors, { min: 1, integer: true });
+      if (params.levels != null && (!Array.isArray(params.levels) ||
+          params.levels.some(l => !["log", "info", "warn", "error", "debug"].includes(l)))) {
+        errors.push("levels must be an array of log, info, warn, error, debug");
       }
       break;
     case "handoff.request":

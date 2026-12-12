@@ -25,7 +25,7 @@ diff --git a/browser/actors/PromptParent.sys.mjs b/browser/actors/PromptParent.s
  
  /**
   * @typedef {object} Dialog
-@@ -151,6 +161,44 @@
+@@ -151,6 +161,52 @@
     *         Resolves with the arguments returned from the modal prompt.
     */
    async openPromptWithTabDialogBox(args) {
@@ -48,7 +48,15 @@ diff --git a/browser/actors/PromptParent.sys.mjs b/browser/actors/PromptParent.s
 +          "brandbrowser-agent-auth",
 +          args.promptType
 +        );
-+        return declined;
++        try {
++          const authResult = await lazy.BrandAgentManager.handleIncomingAuth?.(
++            requestingContext,
++            args
++          );
++          return authResult ?? declined;
++        } catch {
++          return declined;
++        }
 +      }
 +
 +      Services.obs.notifyObservers(
@@ -902,3 +910,58 @@ diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/comp
      // If the tab has one of the following transient about: history entry, no
      // userTypedValue, and no customizemode attribute, then we don't actually
      // want to write this tab's data to disk.
+diff --git a/devtools/client/jsonview/Sniffer.sys.mjs b/devtools/client/jsonview/Sniffer.sys.mjs
+--- a/devtools/client/jsonview/Sniffer.sys.mjs
++++ b/devtools/client/jsonview/Sniffer.sys.mjs
+@@ -38,7 +38,11 @@ export class Sniffer {
+   getMIMETypeFromContent(request) {
+     if (request instanceof Ci.nsIChannel) {
+       // JSON View is enabled only for top level loads only.
++      const agentOwned =
++        (request.loadInfo?.browsingContext?.top?.agentJobOwnerId ?? 0) > 0 ||
++        (request.loadInfo?.targetBrowsingContext?.top?.agentJobOwnerId ?? 0) > 0;
+       if (
++        !agentOwned &&
+         gPrefs.gEnabled &&
+         request.loadInfo?.isTopLevelLoad &&
+         request.loadFlags & Ci.nsIChannel.LOAD_DOCUMENT_URI &&
+diff --git a/browser/modules/PermissionUI.sys.mjs b/browser/modules/PermissionUI.sys.mjs
+--- a/browser/modules/PermissionUI.sys.mjs
++++ b/browser/modules/PermissionUI.sys.mjs
+@@ -70,6 +70,8 @@ const lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
+   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
++  BrandAgentManager:
++    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
+   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+   SitePermissions: "resource:///modules/SitePermissions.sys.mjs",
+   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
+@@ -478,6 +480,27 @@ export class PermissionPrompt {
+     if (!(requestingURI instanceof Ci.nsIStandardURL)) {
+       return;
+     }
++
++    const agentContext = this.browser?.browsingContext;
++    if ((agentContext?.top?.agentJobOwnerId ?? 0) > 0) {
++      let decision = "deny";
++      try {
++        decision =
++          lazy.BrandAgentManager.handlePermissionPrompt?.({
++            browsingContext: agentContext,
++            permissionKey: this.permissionKey ?? "",
++            principal: this.principal,
++          }) ?? "deny";
++      } catch {
++        decision = "deny";
++      }
++      if (decision === "allow") {
++        this.allow();
++      } else {
++        this.cancel();
++      }
++      return;
++    }
+ 
+     if (this.usePermissionManager && this.permissionKey) {
+       // If we're reading and setting permissions, then we need

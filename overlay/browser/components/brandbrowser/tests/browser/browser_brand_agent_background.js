@@ -544,7 +544,9 @@ add_task(async function test_shared_tab_optimal_browsing_and_chrome_defaults() {
       url: "https://example.org/",
       response_type: "text",
     });
-    is(blocked.outcome, "origin_not_allowed", "Fetch denied an origin outside the Brand's allowlist");
+    is(blocked.outcome, "blocked", "Fetch denied an origin outside the Brand's allowlist");
+    is(blocked.reason, "origin_not_allowed", "Blocked fetch reported origin_not_allowed reason");
+    is(blocked.url, "https://example.org/", "Blocked fetch included the blocked URL");
 
     const snapshot = await manager.dispatch("page.snapshot", tabParams);
     const displayNameRef = findRefByName(snapshot.tree, /Display Name/i);

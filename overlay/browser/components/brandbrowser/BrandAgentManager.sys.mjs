@@ -31,6 +31,19 @@ import {
   summarizeHolder,
 } from "resource:///modules/brandbrowser/core/BrandAgentLifecycle.mjs";
 import {
+  TabConsoleRing,
+  TabNavigationTracker,
+  TabNetworkRing,
+  classifyResourceType,
+  extractUrlOrigin,
+  formatBlockAttribution,
+  matchUrlPattern,
+  normalizeDialogPolicy,
+  nsResultName,
+  parseWwwAuthenticate,
+  resolveDialogPolicyDecision,
+} from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
+import {
   DOCUMENT_WAIT_STATES,
   isControlLaneMethod,
   isObserverLaneMethod,
@@ -45,7 +58,94 @@ const RELEASE_INPUT_TIMEOUT_MS = 500;
 const MAX_DIRECT_UPLOAD_BYTES = 64 * 1024 * 1024;
 const MAX_STAGED_FILES = 64;
 const MAX_STAGED_BYTES = 512 * 1024 * 1024;
-const WAIT_POLL_MS = 100;
+const WAIT_POLL_MS = 50;
+const DIALOG_UNWIND_TIMEOUT_MS = 500;
+const NETWORK_IDLE_DEFAULT_MS = 500;
+const MAX_BLOCKED_PROMPTS = 50;
+const AUTH_PROMPT_TIMEOUT_MS = 60000;
+
+function extractBrowsingContextFromSubject(subject) {
+  if (!subject) {
+    return null;
+  }
+  try {
+    if (typeof Ci !== "undefined" && Ci.nsIPropertyBag2 && typeof subject.QueryInterface === "function") {
+      try {
+        const bag = subject.QueryInterface(Ci.nsIPropertyBag2);
+        const bc = bag.getProperty("browsingContext");
+        if (bc) {
+          return bc;
+        }
+      } catch {}
+    }
+  } catch {}
+  const unwrapped = subject.wrappedJSObject ?? subject;
+  if (unwrapped?.browsingContext) {
+    return unwrapped.browsingContext;
+  }
+  if (unwrapped && "top" in unwrapped && "agentJobOwnerId" in unwrapped) {
+    return unwrapped;
+  }
+  return null;
+}
+
+function readPropertyBagBool(subject, name, fallback = false) {
+  try {
+    if (typeof Ci !== "undefined" && Ci.nsIPropertyBag2 && typeof subject?.QueryInterface === "function") {
+      return Boolean(subject.QueryInterface(Ci.nsIPropertyBag2).getPropertyAsBool(name));
+    }
+  } catch {}
+  const unwrapped = subject?.wrappedJSObject ?? subject;
+  return unwrapped && name in unwrapped ? Boolean(unwrapped[name]) : fallback;
+}
+
+function collectChannelHeaders(channel, kind = "request") {
+  const list = [];
+  const fn = kind === "response" ? "visitResponseHeaders" : "visitRequestHeaders";
+  if (typeof channel?.[fn] !== "function") {
+    return list;
+  }
+  try {
+    channel[fn]({
+      visitHeader(name, value) {
+        list.push([name, value]);
+      },
+    });
+  } catch {
+    try {
+      channel[fn]((name, value) => list.push([name, value]));
+    } catch {}
+  }
+  return list;
+}
+
+function channelCorrelationKey(channel) {
+  if (!channel) {
+    return null;
+  }
+  try {
+    if (typeof Ci !== "undefined" && Ci.nsIIdentChannel && channel instanceof Ci.nsIIdentChannel) {
+      return channel.channelId;
+    }
+  } catch {}
+  if (channel.channelId != null) {
+    return channel.channelId;
+  }
+  return channel;
+}
+
+function isSuccessNsResult(status) {
+  const num = Number(status ?? 0) >>> 0;
+  if (num === 0) {
+    return true;
+  }
+  try {
+    if (typeof Components !== "undefined" && typeof Components.isSuccessCode === "function") {
+      return Components.isSuccessCode(num);
+    }
+  } catch {}
+  return (num & 0x80000000) === 0;
+}
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -258,6 +358,9 @@ export const BrandAgentManager = {
       this._observerRegistered = true;
       Services.obs.addObserver(this, "domwindowopened");
       Services.obs.addObserver(this, "http-on-modify-request");
+      Services.obs.addObserver(this, "http-on-examine-response");
+      Services.obs.addObserver(this, "http-on-examine-cached-response");
+      Services.obs.addObserver(this, "http-on-stop-request");
       Services.obs.addObserver(this, "brandbrowser-agent-prompt");
       Services.obs.addObserver(this, "brandbrowser-agent-webauthn");
       Services.obs.addObserver(this, "brandbrowser-agent-auth");
@@ -328,7 +431,10 @@ export const BrandAgentManager = {
         },
         child: {
           esModuleURI: "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs",
-          events: { DOMWindowCreated: { capture: true } },
+          events: {
+            DOMWindowCreated: { capture: true },
+            DOMContentLoaded: { capture: true },
+          },
         },
         allFrames: true,
         includeChrome: false,
@@ -393,7 +499,15 @@ export const BrandAgentManager = {
       return;
     }
     if (topic == "http-on-modify-request") {
-      this._validateChannelNavigation(subject);
+      this._onHttpModifyRequest(subject);
+      return;
+    }
+    if (topic == "http-on-examine-response" || topic == "http-on-examine-cached-response") {
+      this._onHttpExamineResponse(subject);
+      return;
+    }
+    if (topic == "http-on-stop-request") {
+      this._onHttpStopRequest(subject);
       return;
     }
     if (topic == "brandbrowser-agent-prompt") {
@@ -414,9 +528,13 @@ export const BrandAgentManager = {
       }
       return;
     }
-    if (["brandbrowser-agent-webauthn", "brandbrowser-agent-auth", "brandbrowser-agent-blocked-action"].includes(topic)) {
+    if (topic == "brandbrowser-agent-webauthn" || topic == "brandbrowser-agent-auth") {
+      this._handleBlockedPromptObserver(topic, subject, data);
+      return;
+    }
+    if (topic == "brandbrowser-agent-blocked-action") {
       this.noteBlockedAction({
-        kind: topic.replace(/^brandbrowser-agent-/u, ""),
+        kind: "blocked-action",
         subject,
         data,
       });
@@ -472,10 +590,39 @@ export const BrandAgentManager = {
   asyncOnChannelRedirect(oldChannel, newChannel, flags, callback) {
     let result = Cr.NS_ERROR_ABORT;
     try {
+      const found = this._findTabForChannel(oldChannel) ?? this._findTabForChannel(newChannel);
+      const oldKey = channelCorrelationKey(oldChannel);
+      const newUrl = newChannel?.URI?.spec ?? "";
+      const isDoc = oldChannel?.loadInfo?.externalContentPolicyType === Ci.nsIContentPolicy.TYPE_DOCUMENT;
+      const isSubdoc = oldChannel?.loadInfo?.externalContentPolicyType === Ci.nsIContentPolicy.TYPE_SUBDOCUMENT;
       if (this._mayLoadDocument(newChannel.URI, oldChannel.loadInfo) &&
           this._mayLoadDocument(newChannel.URI, newChannel.loadInfo)) {
         result = Cr.NS_OK;
+        if (found) {
+          let redirectStatus = null;
+          try {
+            redirectStatus = oldChannel.QueryInterface?.(Ci.nsIHttpChannel)?.responseStatus ?? null;
+          } catch {}
+          found.record.network?.recordFinished({ key: oldKey, status: redirectStatus });
+          if (isDoc) {
+            found.record.activeNavigation?.noteRedirect(newUrl);
+          }
+        }
       } else {
+        if (found) {
+          const stage = isSubdoc ? "subframe" : "redirect";
+          const attribution = formatBlockAttribution({ url: newUrl, stage });
+          found.record.network?.recordBlocked({
+            key: oldKey,
+            url: newUrl,
+            reason: attribution.reason,
+            stage,
+            type: isSubdoc ? "subdocument" : "document",
+          });
+          if (isDoc) {
+            found.record.activeNavigation?.noteBlocked(attribution);
+          }
+        }
         oldChannel.cancel(result);
       }
     } catch (ex) {
@@ -607,7 +754,21 @@ export const BrandAgentManager = {
   },
 
   _cancelTabObservers(record, reason = "tab_closed") {
-    if (!record?.activeObservers) {
+    if (!record) {
+      return;
+    }
+    if (record.pendingAuthPrompt) {
+      const pending = record.pendingAuthPrompt;
+      record.pendingAuthPrompt = null;
+      pending.resolve?.({ ok: false, username: "", password: "" });
+    }
+    record.pendingAuthChallenge = null;
+    if (record.beforeUnloadOverrideTimer != null) {
+      clearTimeout(record.beforeUnloadOverrideTimer);
+      record.beforeUnloadOverrideTimer = null;
+    }
+    record.beforeUnloadOverride = null;
+    if (!record.activeObservers) {
       return;
     }
     for (const cancel of Array.from(record.activeObservers)) {
@@ -815,6 +976,16 @@ export const BrandAgentManager = {
       }
       case "dialog.handle":
         return this.handleDialog(params);
+      case "input.fill_http_auth":
+        return this.fillHttpAuth(params);
+      case "network.log":
+        return this.networkLog(params);
+      case "network.capture":
+        return this.networkCapture(params);
+      case "network.body":
+        return this.networkBody(params);
+      case "console.log":
+        return this.consoleLog(params);
       case "handoff.request": {
         // Serialize entry into handoff. Waiting for the operator must happen
         // outside the queue that takeover itself drains.
@@ -915,13 +1086,126 @@ export const BrandAgentManager = {
       state: "active",
       actionQueue: new TabActionQueue(),
       activeObservers: new Set(),
+      network: new TabNetworkRing(),
+      console: new TabConsoleRing(),
+      dialogWaiters: new Set(),
+      promptBlockedWaiters: new Set(),
+      suspendedAction: null,
+      activeNavigation: null,
+      beforeUnloadOverride: null,
+      beforeUnloadOverrideTimer: null,
+      lastAutoHandledDialog: null,
+      autoDialogSeq: 0,
+      pendingAuthChallenge: null,
+      pendingAuthPrompt: null,
+      _progressListener: null,
+      _onDomContentLoaded: null,
     };
     session.tabs.set(id, record);
     this._tabsById.set(id, record);
     if (tab) {
       this._tabByElement.set(tab, record);
     }
+    this._attachTabListeners(record);
     return record;
+  },
+
+  _attachTabListeners(record) {
+    const browser = record?.browser;
+    if (!browser || record._progressListener) {
+      return;
+    }
+    if (typeof browser.addProgressListener === "function") {
+      const listener = {
+        QueryInterface: ChromeUtils.generateQI(["nsIWebProgressListener", "nsISupportsWeakReference"]),
+        onLocationChange(webProgress, request, location) {
+          if (!webProgress?.isTopLevel) {
+            return;
+          }
+          const spec = location?.spec ?? browser.currentURI?.spec ?? "";
+          record.url = spec || record.url;
+          record.activeNavigation?.noteCommit(spec);
+        },
+        onStateChange(webProgress, request, stateFlags, status) {
+          if (!webProgress?.isTopLevel) {
+            return;
+          }
+          const STATE_START = Ci?.nsIWebProgressListener?.STATE_START ?? 0x1;
+          const STATE_STOP = Ci?.nsIWebProgressListener?.STATE_STOP ?? 0x10;
+          const STATE_IS_WINDOW = Ci?.nsIWebProgressListener?.STATE_IS_WINDOW ?? 0x80000;
+          const STATE_IS_NETWORK = Ci?.nsIWebProgressListener?.STATE_IS_NETWORK ?? 0x40000;
+          if ((stateFlags & STATE_START) && ((stateFlags & STATE_IS_WINDOW) || (stateFlags & STATE_IS_NETWORK))) {
+            record.activeNavigation?.noteStart();
+            return;
+          }
+          if (!(stateFlags & STATE_STOP) || !((stateFlags & STATE_IS_WINDOW) || (stateFlags & STATE_IS_NETWORK))) {
+            return;
+          }
+          const currentUrl = browser.currentURI?.spec ?? "";
+          const currentTitle = browser.contentTitle ?? record.tab?.label ?? "";
+          if (!isSuccessNsResult(status)) {
+            const errName = nsResultName(status);
+            // Ignore aborts caused by explicit allowlist block (already attributed) or superseding loads.
+            if (errName && errName !== "NS_BINDING_ABORTED" && !record.activeNavigation?.blocked) {
+              record.activeNavigation?.noteNetError(errName);
+            }
+            return;
+          }
+          if (record.activeNavigation?.requestedUrl && record.activeNavigation.requestedUrl !== "about:blank" && currentUrl === "about:blank") {
+            return;
+          }
+          record.url = currentUrl || record.url;
+          record.activeNavigation?.noteLoad(currentUrl, currentTitle);
+        },
+        onProgressChange() {},
+        onStatusChange() {},
+        onSecurityChange() {},
+        onContentBlockingEvent() {},
+      };
+      try {
+        const mask = Ci?.nsIWebProgress?.NOTIFY_STATE_WINDOW
+          ? (Ci.nsIWebProgress.NOTIFY_STATE_WINDOW | Ci.nsIWebProgress.NOTIFY_STATE_NETWORK | Ci.nsIWebProgress.NOTIFY_LOCATION)
+          : 0xff;
+        browser.addProgressListener(listener, mask);
+        record._progressListener = listener;
+      } catch {}
+    }
+    if (typeof browser.addEventListener === "function") {
+      const onDcl = () => {
+        const currentUrl = browser.currentURI?.spec ?? "";
+        const currentTitle = browser.contentTitle ?? record.tab?.label ?? "";
+        record.activeNavigation?.noteDomContentLoaded(currentUrl, currentTitle);
+      };
+      try {
+        browser.addEventListener("DOMContentLoaded", onDcl, true);
+        record._onDomContentLoaded = onDcl;
+      } catch {}
+    }
+  },
+
+  _detachTabListeners(record) {
+    if (!record) {
+      return;
+    }
+    const browser = record.browser;
+    if (record._progressListener && typeof browser?.removeProgressListener === "function") {
+      try {
+        browser.removeProgressListener(record._progressListener);
+      } catch {}
+    }
+    record._progressListener = null;
+    if (record._onDomContentLoaded && typeof browser?.removeEventListener === "function") {
+      try {
+        browser.removeEventListener("DOMContentLoaded", record._onDomContentLoaded, true);
+      } catch {}
+    }
+    record._onDomContentLoaded = null;
+    if (record.pendingAuthPrompt) {
+      const pending = record.pendingAuthPrompt;
+      record.pendingAuthPrompt = null;
+      pending.resolve?.({ ok: false, username: "", password: "" });
+    }
+    record.network?.clearInFlight();
   },
 
   _attachSharedTab(session, tab) {
@@ -1125,6 +1409,7 @@ export const BrandAgentManager = {
     if_busy = "error",
     wait_timeout_s = 30,
     force = false,
+    dialog_policy = null,
   }, meta = {}) {
     await BrandCatalog.init();
     if (meta.stillConnected && !meta.stillConnected()) {
@@ -1249,6 +1534,8 @@ export const BrandAgentManager = {
       stagedAssets: new Map(),
       pendingDialogs: new Map(),
       blockedPrompts: [],
+      dialogPolicy: normalizeDialogPolicy(dialog_policy),
+      permissions: { ...(record.agentPermissions ?? {}) },
       events: new SessionEventRing(),
       _unbindEventListener: null,
       sessionQueue: new TabActionQueue(),
@@ -1421,6 +1708,7 @@ export const BrandAgentManager = {
         record.state = "active";
         session.tabs.set(record.id, record);
         this._leaseBrowser(session, record.browser, record.sharedByUser ? null : record.viewport);
+        this._attachTabListeners(record);
         if (!record.sharedByUser) {
           markAgentTabAttributes(record.tab, { owned: true, ephemeral: true });
         }
@@ -1548,6 +1836,9 @@ export const BrandAgentManager = {
       if (record) {
         if (record.ownerSessionId !== session.id) {
           throw agentError("tab_not_owned", `Tab ${record.id} is no longer owned by this session`);
+        }
+        if (record.suspendedAction) {
+          await this._drainSuspendedAction(record);
         }
         record.pendingAction = result;
         try {
@@ -1732,7 +2023,10 @@ export const BrandAgentManager = {
 
   _validateNavigation(session, url, record = null) {
     if (!isOriginAllowed(url, originsForTab(session, record))) {
-      throw agentError("origin_not_allowed", `Navigation is outside the session allowlist: ${url}`);
+      const blocked = formatBlockAttribution({ url, stage: "document" });
+      throw agentError("origin_not_allowed", `Navigation is outside the session allowlist: ${url}`, {
+        agentData: blocked,
+      });
     }
   },
 
@@ -1746,7 +2040,222 @@ export const BrandAgentManager = {
     return null;
   },
 
-  async openTab(session, { url, viewport, block_media = false } = {}) {
+  async _drainSuspendedAction(record) {
+    const suspended = record?.suspendedAction;
+    if (!suspended) {
+      return;
+    }
+    let settled = false;
+    let timer;
+    try {
+      await Promise.race([
+        suspended.then(() => { settled = true; }, () => { settled = true; }),
+        new Promise(resolve => {
+          timer = setTimeout(resolve, DIALOG_UNWIND_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (settled && record.suspendedAction === suspended) {
+        record.suspendedAction = null;
+      }
+    }
+  },
+
+  async _raceWithTabSignals(session, record, actionOrFactory, { allowSuspended = true } = {}) {
+    const autoBefore = record.autoDialogSeq ?? 0;
+    let cleanup = () => {};
+    let earlySignal = null;
+    const signalPromise = new Promise((resolve, reject) => {
+      const onDialog = dialog => {
+        cleanup();
+        earlySignal = { _signal: "dialog_opened", dialog };
+        resolve(earlySignal);
+      };
+      const onPromptBlocked = prompt => {
+        cleanup();
+        earlySignal = { _signal: "prompt_blocked", prompt };
+        resolve(earlySignal);
+      };
+      const onCancel = reason => {
+        cleanup();
+        reject(agentError("lease_revoked", `Action interrupted: ${reason || "tab_closed"}`));
+      };
+      record.dialogWaiters.add(onDialog);
+      record.promptBlockedWaiters.add(onPromptBlocked);
+      record.activeObservers.add(onCancel);
+      cleanup = () => {
+        record.dialogWaiters.delete(onDialog);
+        record.promptBlockedWaiters.delete(onPromptBlocked);
+        record.activeObservers.delete(onCancel);
+      };
+    });
+    signalPromise.catch(() => {});
+
+    let actionPromise;
+    try {
+      actionPromise = typeof actionOrFactory === "function"
+        ? Promise.resolve(actionOrFactory())
+        : Promise.resolve(actionOrFactory);
+    } catch (ex) {
+      cleanup();
+      throw ex;
+    }
+
+    try {
+      const winner = earlySignal ?? await Promise.race([
+        actionPromise.then(value => ({ _signal: "action", value })),
+        signalPromise,
+      ]);
+      cleanup();
+      if (winner._signal === "dialog_opened") {
+        const tracked = actionPromise.catch(() => {});
+        if (allowSuspended) {
+          record.suspendedAction = tracked;
+          tracked.finally(() => {
+            if (record.suspendedAction === tracked) {
+              record.suspendedAction = null;
+            }
+          });
+        }
+        return { outcome: "dialog_opened", dialog: winner.dialog };
+      }
+      if (winner._signal === "prompt_blocked") {
+        const tracked = actionPromise.catch(() => {});
+        if (allowSuspended) {
+          record.suspendedAction = tracked;
+          tracked.finally(() => {
+            if (record.suspendedAction === tracked) {
+              record.suspendedAction = null;
+            }
+          });
+        }
+        return { outcome: "prompt_blocked", prompt: winner.prompt };
+      }
+      const value = winner.value;
+      if (value && typeof value === "object" && record.lastAutoHandledDialog && (record.autoDialogSeq ?? 0) > autoBefore) {
+        value.dialog_auto_handled = {
+          type: record.lastAutoHandledDialog.type,
+          message: record.lastAutoHandledDialog.message,
+          action: record.lastAutoHandledDialog.action,
+        };
+      }
+      return value;
+    } catch (ex) {
+      cleanup();
+      actionPromise?.catch(() => {});
+      throw ex;
+    }
+  },
+
+  async _awaitNavigation(session, record, tracker, { timeoutMs = 30000 } = {}) {
+    const browser = record.browser;
+    const autoBefore = record.autoDialogSeq ?? 0;
+    const attachAutoDialog = res => {
+      if (record.lastAutoHandledDialog && (record.autoDialogSeq ?? 0) > autoBefore) {
+        res.dialog_auto_handled = {
+          type: record.lastAutoHandledDialog.type,
+          message: record.lastAutoHandledDialog.message,
+          action: record.lastAutoHandledDialog.action,
+        };
+      }
+      return res;
+    };
+    if (tracker.waitUntil === "none" || typeof browser?.addProgressListener !== "function") {
+      return attachAutoDialog(tracker.buildResult({
+        fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+        fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+      }));
+    }
+    const deadline = Date.now() + Math.max(1, Math.min(120000, Number(timeoutMs) || 30000));
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeoutTimer = null;
+      let idleTimer = null;
+      let unsubTracker = () => {};
+      let unsubNet = () => {};
+      const cleanup = () => {
+        clearTimeout(timeoutTimer);
+        clearTimeout(idleTimer);
+        unsubTracker();
+        unsubNet();
+        record.dialogWaiters.delete(onDialog);
+        record.promptBlockedWaiters.delete(onPromptBlocked);
+        record.activeObservers.delete(onCancel);
+        if (record.activeNavigation === tracker) {
+          record.activeNavigation = null;
+        }
+      };
+      const finish = result => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(attachAutoDialog(result));
+      };
+      const check = () => {
+        if (settled) {
+          return;
+        }
+        clearTimeout(idleTimer);
+        if (tracker.isMilestoneReached(record.network, Date.now(), NETWORK_IDLE_DEFAULT_MS)) {
+          finish(tracker.buildResult({
+            fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+            fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+          }));
+          return;
+        }
+        if (tracker.waitUntil === "networkidle" && tracker.loaded && record.network?.inFlightCount === 0) {
+          const waitMore = Math.max(1, NETWORK_IDLE_DEFAULT_MS - record.network.idleDurationMs(Date.now()));
+          idleTimer = setTimeout(check, waitMore);
+        }
+      };
+      const onDialog = dialog => {
+        finish({
+          ...tracker.buildResult({
+            fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+            fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+          }),
+          outcome: "dialog_opened",
+          dialog,
+        });
+      };
+      const onPromptBlocked = prompt => {
+        finish({
+          ...tracker.buildResult({
+            fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+            fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+          }),
+          outcome: "prompt_blocked",
+          prompt,
+        });
+      };
+      const onCancel = reason => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(agentError("lease_revoked", `Navigation cancelled: ${reason || "tab_closed"}`));
+      };
+      record.dialogWaiters.add(onDialog);
+      record.promptBlockedWaiters.add(onPromptBlocked);
+      record.activeObservers.add(onCancel);
+      unsubTracker = tracker.onUpdate(check);
+      unsubNet = record.network ? record.network.onActivityChange(check) : () => {};
+      timeoutTimer = setTimeout(() => {
+        finish(tracker.buildResult({
+          fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+          fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+          timedOut: true,
+        }));
+      }, Math.max(1, deadline - Date.now()));
+      check();
+    });
+  },
+
+  async openTab(session, { url, viewport, block_media = false, wait_until = "load", timeout_ms = 30000 } = {}) {
     this._assertSessionMutable(session);
     const brand = BrandCatalog.getCachedBrand(session.brandUuid);
     if (!brand?.agentAllowed || BrandCatalog.isDeletionPendingCached(session.brandUuid)) {
@@ -1788,21 +2297,36 @@ export const BrandAgentManager = {
       blockMedia: block_media,
       url,
     });
+    const tracker = new TabNavigationTracker({
+      requestedUrl: url,
+      action: "open",
+      waitUntil: url === "about:blank" ? "none" : wait_until,
+    });
+    record.activeNavigation = tracker;
+    let waitPromise = null;
     try {
       this._leaseBrowser(session, browser, size);
       if (block_media) {
         this._publishContentPolicies();
       }
+      waitPromise = this._awaitNavigation(session, record, tracker, { timeoutMs: timeout_ms });
       if (url !== "about:blank") {
         browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
       }
     } catch (ex) {
+      record.activeNavigation = null;
+      this._detachTabListeners(record);
       this._removeSessionTab(session, record);
       this._safeCloseAgentTab(tab);
+      waitPromise?.catch(() => {});
       throw ex;
     }
     BrandCatalog.notifyListeners("status");
-    return this._summarizeTab(record);
+    const navResult = await waitPromise;
+    return {
+      ...this._summarizeTab(record),
+      ...navResult,
+    };
   },
 
   _leaseBrowser(session, browser, viewport = DEFAULT_VIEWPORT) {
@@ -1895,6 +2419,7 @@ export const BrandAgentManager = {
   },
 
   _clearAgentTabLease(record) {
+    this._detachTabListeners(record);
     const browser = record?.browser;
     if (!browser) {
       return;
@@ -1965,17 +2490,14 @@ export const BrandAgentManager = {
     return { ok: true };
   },
 
-  async navigateTab(session, { tab_id, url, action = "goto" } = {}) {
+  async navigateTab(session, { tab_id, url, action = "goto", wait_until = "load", timeout_ms = 30000, beforeunload = null } = {}) {
     const record = this._tab(session, tab_id);
     const browser = record.browser;
     const operation = action ?? "goto";
     this._verifyRouteReady(BrandCatalog.getCachedBrand(session.brandUuid));
+    let requestedUrl = url ?? browser?.currentURI?.spec ?? "";
     if (operation == "goto") {
       this._validateNavigation(session, url, record);
-      const principal = Services.scriptSecurityManager.createNullPrincipal({
-        userContextId: session.userContextId,
-      });
-      browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
     } else if (operation == "back" || operation == "forward") {
       const history = browser.browsingContext.sessionHistory;
       const index = history && history.index + (operation === "back" ? -1 : 1);
@@ -1983,29 +2505,655 @@ export const BrandAgentManager = {
         return { ...this._summarizeTab(record), action: operation, outcome: "history_boundary" };
       }
       const entry = history.getEntryAtIndex(index);
-      this._validateNavigation(session, entry?.URI?.spec, record);
-      if (operation === "back") {
-        browser.goBack();
-      } else {
-        browser.goForward();
-      }
+      requestedUrl = entry?.URI?.spec ?? "";
+      this._validateNavigation(session, requestedUrl, record);
     } else if (operation == "reload") {
-      this._validateNavigation(session, browser.currentURI?.spec, record);
-      browser.reload();
+      requestedUrl = browser.currentURI?.spec ?? "";
+      this._validateNavigation(session, requestedUrl, record);
     } else {
       throw agentError("invalid_params", `Unsupported navigation action: ${operation}`, { rpcCode: -32602 });
     }
-    return {
-      ...this._summarizeTab(record),
+
+    const tracker = new TabNavigationTracker({
+      requestedUrl,
       action: operation,
-    };
+      waitUntil: wait_until,
+    });
+    record.activeNavigation = tracker;
+    if (record.beforeUnloadOverrideTimer != null) {
+      clearTimeout(record.beforeUnloadOverrideTimer);
+      record.beforeUnloadOverrideTimer = null;
+    }
+    const prevOverride = record.beforeUnloadOverride;
+    record.beforeUnloadOverride = beforeunload ?? null;
+    try {
+      const waitPromise = this._awaitNavigation(session, record, tracker, { timeoutMs: timeout_ms });
+      if (operation == "goto") {
+        const principal = Services.scriptSecurityManager.createNullPrincipal({
+          userContextId: session.userContextId,
+        });
+        browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
+      } else if (operation == "back") {
+        browser.goBack();
+      } else if (operation == "forward") {
+        browser.goForward();
+      } else if (operation == "reload") {
+        browser.reload();
+      }
+      const navResult = await waitPromise;
+      return {
+        ...this._summarizeTab(record),
+        ...navResult,
+      };
+    } finally {
+      if (wait_until === "none" && beforeunload != null) {
+        const expectedOverride = record.beforeUnloadOverride;
+        record.beforeUnloadOverrideTimer = setTimeout(() => {
+          record.beforeUnloadOverrideTimer = null;
+          if (record.beforeUnloadOverride === expectedOverride) {
+            record.beforeUnloadOverride = null;
+          }
+        }, 2000);
+      } else {
+        record.beforeUnloadOverride = prevOverride;
+      }
+      if (record.activeNavigation === tracker) {
+        record.activeNavigation = null;
+      }
+    }
+  },
+
+  _findTabForChannel(channel) {
+    try {
+      const info = channel?.loadInfo;
+      const context = info?.targetBrowsingContext ?? info?.frameBrowsingContext ?? info?.browsingContext;
+      const top = context?.top ?? context;
+      const owner = numberOrZero(top?.agentJobOwnerId);
+      if (!owner) {
+        return null;
+      }
+      const session = this._jobOwnerIds.get(owner);
+      if (!session) {
+        return null;
+      }
+      const record = [...session.tabs.values()].find(tab =>
+        tab.browser?.browsingContext === top ||
+        numberOrZero(tab.browser?.browsingContext?.id) === numberOrZero(top?.id),
+      );
+      return record ? { session, record, info, top } : null;
+    } catch {
+      return null;
+    }
+  },
+
+  _onHttpModifyRequest(subject) {
+    let channel;
+    try {
+      channel = typeof subject?.QueryInterface === "function"
+        ? subject.QueryInterface(Ci.nsIChannel)
+        : subject;
+    } catch {
+      return;
+    }
+    const found = this._findTabForChannel(channel);
+    const info = channel?.loadInfo;
+    const policyType = info?.externalContentPolicyType;
+    const isDoc = policyType === Ci.nsIContentPolicy.TYPE_DOCUMENT;
+    const isSubdoc = policyType === Ci.nsIContentPolicy.TYPE_SUBDOCUMENT;
+    const url = channel?.URI?.spec ?? "";
+    const key = channelCorrelationKey(channel);
+    if (!this._mayLoadDocument(channel.URI, info)) {
+      if (found) {
+        const stage = isSubdoc ? "subframe" : "document";
+        const attribution = formatBlockAttribution({ url, stage });
+        found.record.network?.recordBlocked({
+          key,
+          url,
+          reason: attribution.reason,
+          stage,
+          method: channel.requestMethod ?? "GET",
+          type: classifyResourceType(policyType),
+        });
+        if (isDoc) {
+          found.record.activeNavigation?.noteBlocked(attribution);
+        }
+      }
+      try {
+        channel.cancel(Cr.NS_ERROR_ABORT);
+      } catch {}
+      return;
+    }
+    if (!found) {
+      return;
+    }
+    let httpChan = channel;
+    try {
+      if (typeof Ci !== "undefined" && Ci.nsIHttpChannel && typeof channel.QueryInterface === "function") {
+        httpChan = channel.QueryInterface(Ci.nsIHttpChannel);
+      }
+    } catch {}
+    found.record.network?.recordRequestStart({
+      key,
+      method: httpChan?.requestMethod ?? "GET",
+      url,
+      type: classifyResourceType(policyType),
+      requestHeaders: collectChannelHeaders(httpChan, "request"),
+    });
+  },
+
+  _installResponseBodyTee(channel, record, entryId, maxBodyBytes, mime) {
+    if (!channel || typeof channel.setNewListener !== "function") {
+      return;
+    }
+    try {
+      let traceable = channel;
+      if (typeof Ci !== "undefined" && Ci.nsITraceableChannel && typeof channel.QueryInterface === "function") {
+        traceable = channel.QueryInterface(Ci.nsITraceableChannel);
+      }
+      const chunks = [];
+      let total = 0;
+      let truncated = false;
+      const listener = {
+        originalListener: null,
+        onStartRequest(request) {
+          this.originalListener?.onStartRequest(request);
+        },
+        onDataAvailable(request, inputStream, offset, count) {
+          let outStream = inputStream;
+          let outLen = count;
+          let readConsumed = false;
+          try {
+            const binaryIn = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+            binaryIn.setInputStream(inputStream);
+            const data = binaryIn.readByteArray(count);
+            readConsumed = true;
+            outLen = data.length;
+            const storage = Cc["@mozilla.org/storagestream;1"].createInstance(Ci.nsIStorageStream);
+            storage.init(8192, Math.max(1, outLen), null);
+            const binaryOut = Cc["@mozilla.org/binaryoutputstream;1"].createInstance(Ci.nsIBinaryOutputStream);
+            binaryOut.setOutputStream(storage.getOutputStream(0));
+            if (outLen > 0) {
+              binaryOut.writeByteArray(data);
+              const bytes = new Uint8Array(data);
+              const remaining = Math.max(0, maxBodyBytes - total);
+              if (remaining > 0) {
+                const slice = bytes.byteLength > remaining ? bytes.subarray(0, remaining) : bytes;
+                chunks.push(slice);
+                total += slice.byteLength;
+              }
+              if (bytes.byteLength > remaining) {
+                truncated = true;
+              }
+            }
+            binaryOut.close();
+            outStream = storage.newInputStream(0);
+          } catch (copyError) {
+            if (readConsumed) {
+              throw copyError;
+            }
+          }
+          if (outLen > 0 || !readConsumed) {
+            this.originalListener?.onDataAvailable(request, outStream, offset, outLen);
+          }
+        },
+        onStopRequest(request, statusCode) {
+          try {
+            if (chunks.length) {
+              const merged = new Uint8Array(total);
+              let pos = 0;
+              for (const chunk of chunks) {
+                merged.set(chunk, pos);
+                pos += chunk.byteLength;
+              }
+              const text = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+              record.network?.recordResponseBody(entryId, text, { mime, truncated });
+            }
+          } catch {}
+          this.originalListener?.onStopRequest(request, statusCode);
+        },
+        QueryInterface: ChromeUtils.generateQI(["nsIStreamListener", "nsIRequestObserver"]),
+      };
+      listener.originalListener = traceable.setNewListener(listener);
+    } catch {}
+  },
+
+  _onHttpExamineResponse(subject) {
+    let httpChan = subject;
+    try {
+      if (typeof Ci !== "undefined" && Ci.nsIHttpChannel && typeof subject?.QueryInterface === "function") {
+        httpChan = subject.QueryInterface(Ci.nsIHttpChannel);
+      }
+    } catch {
+      return;
+    }
+    const found = this._findTabForChannel(httpChan);
+    if (!found) {
+      return;
+    }
+    const { record, info } = found;
+    const key = channelCorrelationKey(httpChan);
+    let status = 0;
+    let mime = "";
+    let bytes = 0;
+    try { status = httpChan.responseStatus; } catch {}
+    try { mime = httpChan.contentType ?? ""; } catch {}
+    try { bytes = Math.max(0, Number(httpChan.contentLength) || 0); } catch {}
+    const responseHeaders = collectChannelHeaders(httpChan, "response");
+    const entry = record.network?.recordResponse({
+      key,
+      status,
+      mime,
+      responseHeaders,
+      bytes,
+    });
+    const isDoc = info?.externalContentPolicyType === Ci.nsIContentPolicy.TYPE_DOCUMENT;
+    if (isDoc && status > 0) {
+      record.activeNavigation?.noteResponseStatus(status);
+    }
+    if (isDoc && status === 401) {
+      let wwwAuth = "";
+      try {
+        wwwAuth = httpChan.getResponseHeader("WWW-Authenticate") ?? "";
+      } catch {
+        const hdr = responseHeaders.find(([k]) => /^www-authenticate$/iu.test(k));
+        wwwAuth = hdr ? hdr[1] : "";
+      }
+      const parsed = parseWwwAuthenticate(wwwAuth);
+      const urlStr = httpChan.URI?.spec ?? "";
+      try {
+        const parsedUrl = new URL(urlStr);
+        record.pendingAuthChallenge = {
+          url: urlStr,
+          origin: parsedUrl.origin,
+          scheme: parsedUrl.protocol.replace(/:$/u, ""),
+          host: parsedUrl.hostname,
+          port: parsedUrl.port ? Number(parsedUrl.port) : (parsedUrl.protocol === "https:" ? 443 : 80),
+          path: parsedUrl.pathname || "/",
+          authType: parsed.authType,
+          realm: parsed.realm,
+          proxy: false,
+          createdAt: Date.now(),
+        };
+      } catch {}
+    }
+    if (entry) {
+      const rule = record.network?.shouldCapture(entry.url);
+      const contentEncoding = (
+        responseHeaders.find(([k]) => /^content-encoding$/iu.test(k))?.[1] ?? ""
+      ).trim().toLowerCase();
+      if (rule && (!contentEncoding || contentEncoding === "identity")) {
+        this._installResponseBodyTee(httpChan, record, entry.id, rule.maxBodyBytes, mime);
+      }
+    }
+  },
+
+  _onHttpStopRequest(subject) {
+    let channel = subject;
+    try {
+      if (typeof Ci !== "undefined" && Ci.nsIChannel && typeof subject?.QueryInterface === "function") {
+        channel = subject.QueryInterface(Ci.nsIChannel);
+      }
+    } catch {
+      return;
+    }
+    const found = this._findTabForChannel(channel);
+    if (!found) {
+      return;
+    }
+    const { record, info } = found;
+    const key = channelCorrelationKey(channel);
+    let status = null;
+    let bytes = null;
+    try { status = channel.responseStatus; } catch {}
+    try {
+      const sz = Number(channel.decodedBodySize ?? channel.transferSize ?? channel.contentLength);
+      if (Number.isFinite(sz) && sz >= 0) {
+        bytes = sz;
+      }
+    } catch {}
+    const nsStatus = channel?.status ?? 0;
+    const netError = !isSuccessNsResult(nsStatus) ? nsResultName(nsStatus) : null;
+    record.network?.recordFinished({ key, status, bytes, netError });
+    if (
+      info?.externalContentPolicyType === Ci.nsIContentPolicy.TYPE_DOCUMENT &&
+      netError &&
+      netError !== "NS_BINDING_ABORTED" &&
+      netError !== "NS_ERROR_ABORT" &&
+      !record.activeNavigation?.blocked
+    ) {
+      record.activeNavigation?.noteNetError(netError);
+    }
   },
 
   _validateChannelNavigation(channel) {
-    channel = channel.QueryInterface(Ci.nsIChannel);
-    if (!this._mayLoadDocument(channel.URI, channel.loadInfo)) {
-      channel.cancel(Cr.NS_ERROR_ABORT);
+    this._onHttpModifyRequest(channel);
+  },
+
+  noteDomContentLoaded(browsingContext, { url = "", title = "" } = {}) {
+    const top = browsingContext?.top ?? browsingContext;
+    const owner = numberOrZero(top?.agentJobOwnerId);
+    if (!owner) {
+      return;
     }
+    const session = this._jobOwnerIds.get(owner);
+    if (!session || !this.isLeaseCurrent(owner)) {
+      return;
+    }
+    const record = [...session.tabs.values()].find(tab =>
+      tab.browser?.browsingContext === top ||
+      numberOrZero(tab.browser?.browsingContext?.id) === numberOrZero(top?.id),
+    );
+    if (!record) {
+      return;
+    }
+    record.activeNavigation?.noteDomContentLoaded(
+      url || record.browser?.currentURI?.spec || "",
+      title || record.browser?.contentTitle || "",
+    );
+  },
+
+  noteConsoleEvent(browsingContext, entry = {}) {
+    const top = browsingContext?.top ?? browsingContext;
+    const owner = numberOrZero(top?.agentJobOwnerId);
+    if (!owner) {
+      return null;
+    }
+    const session = this._jobOwnerIds.get(owner);
+    if (!session || !this.isLeaseCurrent(owner)) {
+      return null;
+    }
+    const record = [...session.tabs.values()].find(tab =>
+      tab.browser?.browsingContext === top ||
+      numberOrZero(tab.browser?.browsingContext?.id) === numberOrZero(top?.id),
+    );
+    if (!record) {
+      return null;
+    }
+    return record.console.push(entry);
+  },
+
+  _recordBlockedPrompt(session, record, { type, origin = "", detail = "" }) {
+    const prompt = {
+      type: String(type || "permission"),
+      tab_id: record.id,
+      origin: String(origin || extractUrlOrigin(record.browser?.currentURI?.spec ?? record.url ?? "")),
+      detail: String(detail || ""),
+      created_at: Date.now(),
+    };
+    session.blockedPrompts.push(prompt);
+    while (session.blockedPrompts.length > MAX_BLOCKED_PROMPTS) {
+      session.blockedPrompts.shift();
+    }
+    session.events?.emit("prompt_blocked", prompt);
+    for (const waiter of Array.from(record.promptBlockedWaiters)) {
+      record.promptBlockedWaiters.delete(waiter);
+      try {
+        waiter(prompt);
+      } catch {}
+    }
+    BrandCatalog.notifyListeners("status");
+    return prompt;
+  },
+
+  _handleBlockedPromptObserver(topic, subject, data) {
+    const bc = extractBrowsingContextFromSubject(subject);
+    const top = bc?.top ?? bc;
+    const owner = numberOrZero(top?.agentJobOwnerId);
+    if (!owner) {
+      this.noteBlockedAction({ kind: topic.replace(/^brandbrowser-agent-/u, ""), subject, data });
+      return;
+    }
+    const session = this._jobOwnerIds.get(owner);
+    const record = session && [...session.tabs.values()].find(tab =>
+      tab.browser?.browsingContext === top ||
+      numberOrZero(tab.browser?.browsingContext?.id) === numberOrZero(top?.id),
+    );
+    if (!session || !record || !this.isLeaseCurrent(owner)) {
+      return;
+    }
+    const currentUrl = record.browser?.currentURI?.spec ?? record.url ?? "";
+    const origin = extractUrlOrigin(currentUrl);
+    if (topic === "brandbrowser-agent-webauthn") {
+      this._recordBlockedPrompt(session, record, {
+        type: "webauthn",
+        origin,
+        detail: String(data || "passkey"),
+      });
+      return;
+    }
+    if (topic === "brandbrowser-agent-auth") {
+      // PromptParent emits this topic right before calling handleIncomingAuth, which records the prompt.
+      if (data === "promptUserAndPass" || data === "promptPassword") {
+        return;
+      }
+      const proxy = readPropertyBagBool(subject, "proxy", false);
+      if (!proxy && !record.pendingAuthChallenge && /^https?:\/\//iu.test(currentUrl)) {
+        try {
+          const parsedUrl = new URL(currentUrl);
+          record.pendingAuthChallenge = {
+            url: currentUrl,
+            origin: parsedUrl.origin,
+            scheme: parsedUrl.protocol.replace(/:$/u, ""),
+            host: parsedUrl.hostname,
+            port: parsedUrl.port ? Number(parsedUrl.port) : (parsedUrl.protocol === "https:" ? 443 : 80),
+            path: parsedUrl.pathname || "/",
+            authType: "basic",
+            realm: "",
+            proxy: false,
+            createdAt: Date.now(),
+          };
+        } catch {}
+      }
+      this._recordBlockedPrompt(session, record, {
+        type: "http_auth",
+        origin: record.pendingAuthChallenge?.origin || origin,
+        detail: String(data || (proxy ? "proxy_auth" : "http_auth")),
+      });
+    }
+  },
+
+  handlePermissionPrompt({ browsingContext, permissionKey = "", principal = null } = {}) {
+    const top = browsingContext?.top ?? browsingContext;
+    const owner = numberOrZero(top?.agentJobOwnerId);
+    if (!owner) {
+      return "deny";
+    }
+    const session = this._jobOwnerIds.get(owner);
+    const record = session && [...session.tabs.values()].find(tab =>
+      tab.browser?.browsingContext === top ||
+      numberOrZero(tab.browser?.browsingContext?.id) === numberOrZero(top?.id),
+    );
+    if (!session || !record || !this.isLeaseCurrent(owner)) {
+      return "deny";
+    }
+    const key = String(permissionKey || "").toLowerCase();
+    const normalizedKey = key === "desktop-notification" ? "notifications" : key === "geo" ? "geolocation" : key;
+    const perms = session.permissions ?? {};
+    const decision = perms[normalizedKey] ?? perms[key] ?? "deny";
+    if (decision === "allow") {
+      return "allow";
+    }
+    const origin = principal?.originNoSuffix ?? extractUrlOrigin(principal?.URI?.spec ?? record.browser?.currentURI?.spec ?? "");
+    this._recordBlockedPrompt(session, record, {
+      type: "permission",
+      origin,
+      detail: normalizedKey || "permission",
+    });
+    return "deny";
+  },
+
+  handleIncomingAuth(browsingContext, promptArgs = {}) {
+    const top = browsingContext?.top ?? browsingContext;
+    const owner = numberOrZero(top?.agentJobOwnerId);
+    if (!owner) {
+      return null;
+    }
+    const session = this._jobOwnerIds.get(owner);
+    const record = session && [...session.tabs.values()].find(tab =>
+      tab.browser?.browsingContext === top ||
+      numberOrZero(tab.browser?.browsingContext?.id) === numberOrZero(top?.id),
+    );
+    if (!session || !record || !this.isLeaseCurrent(owner)) {
+      return null;
+    }
+    if (record.pendingAuthPrompt) {
+      const prev = record.pendingAuthPrompt;
+      record.pendingAuthPrompt = null;
+      prev.resolve?.({ ok: false, username: "", password: "" });
+    }
+    const origin = extractUrlOrigin(record.browser?.currentURI?.spec ?? record.url ?? "");
+    this._recordBlockedPrompt(session, record, {
+      type: "http_auth",
+      origin,
+      detail: String(promptArgs?.text || promptArgs?.promptType || "http_auth"),
+    });
+    const timeoutMs = Math.max(1, Math.min(AUTH_PROMPT_TIMEOUT_MS, session.expiresAt - Date.now()));
+    return new Promise(resolve => {
+      let settled = false;
+      const done = ({ ok = false, username = "", password = "" } = {}) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        if (record.pendingAuthPrompt?.resolve === done) {
+          record.pendingAuthPrompt = null;
+        }
+        resolve({
+          ...promptArgs,
+          ok: Boolean(ok),
+          user: ok ? String(username ?? "") : promptArgs.user,
+          pass: ok ? String(password ?? "") : promptArgs.pass,
+          buttonNumClicked: ok ? 0 : 1,
+          promptAborted: false,
+        });
+      };
+      const timer = setTimeout(() => done({ ok: false }), timeoutMs);
+      record.pendingAuthPrompt = { resolve: done, createdAt: Date.now() };
+    });
+  },
+
+  async fillHttpAuth({ session_id, tab_id, username = "", password = "", cancel = false } = {}) {
+    const session = this._session(session_id);
+    this._touchSession(session);
+    this._assertSessionMutable(session);
+    const record = this._tab(session, tab_id);
+    if (record.pendingAuthPrompt) {
+      const pending = record.pendingAuthPrompt;
+      record.pendingAuthPrompt = null;
+      pending.resolve({ ok: !cancel, username: String(username ?? ""), password: String(password ?? "") });
+      session.blockedPrompts = session.blockedPrompts.filter(
+        p => !(p.tab_id === record.id && p.type === "http_auth"),
+      );
+      BrandCatalog.notifyListeners("status");
+      return { ok: true, outcome: cancel ? "cancelled" : "done" };
+    }
+    const challenge = record.pendingAuthChallenge;
+    if (!challenge) {
+      throw agentError("auth_prompt_not_found", "No pending or blocked HTTP auth prompt on this tab");
+    }
+    record.pendingAuthChallenge = null;
+    session.blockedPrompts = session.blockedPrompts.filter(
+      p => !(p.tab_id === record.id && p.type === "http_auth"),
+    );
+    BrandCatalog.notifyListeners("status");
+    if (cancel) {
+      return { ok: true, outcome: "cancelled" };
+    }
+    if (challenge.proxy) {
+      throw agentError("auth_unsupported", "Proxy authentication cannot be seeded via tab HTTP auth");
+    }
+    this._validateNavigation(session, challenge.url, record);
+    const authManager = Cc?.["@mozilla.org/network/http-auth-manager;1"]?.getService?.(Ci.nsIHttpAuthManager);
+    if (!authManager?.setAuthIdentity) {
+      throw agentError("auth_unavailable", "HTTP auth manager is unavailable in this runtime");
+    }
+    const uri = Services.io.newURI(challenge.url);
+    const principal = Services.scriptSecurityManager.createContentPrincipal(uri, {
+      userContextId: session.userContextId,
+    });
+    authManager.setAuthIdentity(
+      challenge.scheme,
+      challenge.host,
+      challenge.port,
+      challenge.authType || "basic",
+      challenge.realm || "",
+      challenge.path || "/",
+      "",
+      String(username ?? ""),
+      String(password ?? ""),
+      false,
+      principal,
+    );
+    const nav = await this._withSessionMutation(
+      session.id,
+      false,
+      s => this.navigateTab(s, {
+        tab_id: record.id,
+        url: challenge.url,
+        action: "goto",
+        wait_until: "load",
+        timeout_ms: 15000,
+      }),
+      record.id,
+    );
+    return {
+      ok: nav.outcome === "loaded",
+      outcome: nav.outcome === "loaded" ? "done" : nav.outcome,
+      url: nav.url,
+      http_status: nav.http_status,
+    };
+  },
+
+  networkLog({ session_id, tab_id, since_gen = 0, filter = null, include_bodies = false, max_entries = 50 } = {}) {
+    const session = this._session(session_id);
+    this._touchSession(session);
+    const record = this._tab(session, tab_id);
+    return record.network.query({
+      sinceGen: since_gen,
+      filter,
+      includeBodies: Boolean(include_bodies),
+      maxEntries: max_entries,
+    });
+  },
+
+  networkCapture({ session_id, tab_id, url_glob = null, max_body_bytes = 65536, clear = false } = {}) {
+    const session = this._session(session_id);
+    this._touchSession(session);
+    this._assertSessionMutable(session);
+    const record = this._tab(session, tab_id);
+    if (clear) {
+      return { ok: true, rules: record.network.clearCaptureRules() };
+    }
+    if (url_glob) {
+      return {
+        ok: true,
+        rules: record.network.addCaptureRule({ urlGlob: url_glob, maxBodyBytes: max_body_bytes }),
+      };
+    }
+    return { ok: true, rules: record.network.listCaptureRules() };
+  },
+
+  networkBody({ session_id, tab_id, id, max_bytes = 20000 } = {}) {
+    const session = this._session(session_id);
+    this._touchSession(session);
+    const record = this._tab(session, tab_id);
+    const body = record.network.getBody(id, { maxBytes: max_bytes });
+    if (!body) {
+      throw agentError("not_found", `No captured response body for network entry ${id}`);
+    }
+    return body;
+  },
+
+  consoleLog({ session_id, tab_id, since_gen = 0, levels = null, max_entries = 50 } = {}) {
+    const session = this._session(session_id);
+    this._touchSession(session);
+    const record = this._tab(session, tab_id);
+    return record.console.query({
+      sinceGen: since_gen,
+      levels,
+      maxEntries: max_entries,
+    });
   },
 
   _actorForTab(record) {
@@ -2028,7 +3176,8 @@ export const BrandAgentManager = {
     const context = this._actorContext(session);
     if (method === "page.fetch") {
       if (!isOriginAllowed(params.url, originsForTab(session, record))) {
-        return { outcome: "origin_not_allowed" };
+        const blocked = formatBlockAttribution({ url: params.url, stage: "fetch" });
+        return { outcome: "blocked", ...blocked, blocked };
       }
       this._verifyRouteReady(BrandCatalog.getCachedBrand(session.brandUuid));
     }
@@ -2053,11 +3202,16 @@ export const BrandAgentManager = {
       return { outcome: "lease_revoked" };
     }
     if (!isOriginAllowed(params.url, originsForTab(session, record))) {
-      return { outcome: "origin_not_allowed" };
+      const blocked = formatBlockAttribution({ url: params.url, stage: "fetch" });
+      return { outcome: "blocked", ...blocked, blocked };
+    }
+    if (result?.outcome === "blocked") {
+      return result;
     }
     if ((result.outcome === "done" || result.url != null) &&
         (!/^https?:\/\//iu.test(result.url) || !isOriginAllowed(result.url, originsForTab(session, record)))) {
-      return { outcome: "origin_not_allowed" };
+      const blocked = formatBlockAttribution({ url: result.url ?? params.url, stage: "redirect" });
+      return { outcome: "blocked", ...blocked, blocked };
     }
     return result;
   },
@@ -2066,6 +3220,8 @@ export const BrandAgentManager = {
     const results = [];
     const deadline = params.deadline_ms ?? Date.now() + (params.timeout_ms ?? 60000);
     let failure;
+    let openedDialog = null;
+    let blockedPrompt = null;
     for (const { action, ...fields } of params.steps) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -2083,8 +3239,17 @@ export const BrandAgentManager = {
         ? await this.waitFor(session, args)
         : await this.performInput(session, action, args);
       results.push(result);
-      if (result.outcome !== "done") {
+      const succeeded = result.outcome === "done" || result.outcome === "matched";
+      if (!succeeded) {
         failure ??= result.outcome;
+        if (result.outcome === "dialog_opened") {
+          openedDialog = result.dialog ?? null;
+          break;
+        }
+        if (result.outcome === "prompt_blocked") {
+          blockedPrompt = result.prompt ?? null;
+          break;
+        }
         if (!params.continue_on_error) {
           break;
         }
@@ -2092,10 +3257,12 @@ export const BrandAgentManager = {
     }
     const response = {
       outcome: failure ?? "done",
-      completed_steps: results.filter(result => result.outcome === "done").length,
+      completed_steps: results.filter(result => result.outcome === "done" || result.outcome === "matched").length,
       total_steps: params.steps.length, results,
+      ...(openedDialog ? { dialog: openedDialog } : {}),
+      ...(blockedPrompt ? { prompt: blockedPrompt } : {}),
     };
-    if (params.snapshot_after) {
+    if (params.snapshot_after && !openedDialog && !blockedPrompt) {
       if (Date.now() >= deadline) {
         response.outcome = failure ?? "timeout";
         return response;
@@ -2244,11 +3411,16 @@ export const BrandAgentManager = {
       url: record.browser?.currentURI?.spec ?? "",
       title: record.browser?.contentTitle ?? "",
     };
-    const result = await actor.performInput(action, params, {
-      chooserGrant,
-      ...this._actorContext(session),
-      snapshotGen: record.snapshotGen,
-    });
+    const result = await this._raceWithTabSignals(
+      session,
+      record,
+      () => actor.performInput(action, params, {
+        chooserGrant,
+        ...this._actorContext(session),
+        snapshotGen: record.snapshotGen,
+      }),
+      { allowSuspended: true },
+    );
     if (result?.outcome == "done") {
       const after = {
         url: record.browser?.currentURI?.spec ?? "",
@@ -2376,12 +3548,17 @@ export const BrandAgentManager = {
       const payloads = await Promise.all(assets.map(asset => this._assetPayload(asset)));
       this._assertSessionMutable(session);
       this._tab(session, params.tab_id);
-      const direct = await actor.directUpload({ ref: params.ref, assets: payloads }, {
-        ...this._actorContext(session),
-        snapshotGen: record.snapshotGen,
-      });
-      if (direct.outcome !== "unsupported") {
-        return direct.outcome === "done" ? { outcome: "done", files } : direct;
+      const direct = await this._raceWithTabSignals(
+        session,
+        record,
+        () => actor.directUpload({ ref: params.ref, assets: payloads }, {
+          ...this._actorContext(session),
+          snapshotGen: record.snapshotGen,
+        }),
+        { allowSuspended: true },
+      );
+      if (direct?.outcome !== "unsupported") {
+        return direct?.outcome === "done" ? { outcome: "done", files } : direct;
       }
     }
     this._assertSessionMutable(session);
@@ -2409,84 +3586,360 @@ export const BrandAgentManager = {
   async waitFor(session, {
     tab_id,
     ref = null,
+    selector = null,
     text = null,
+    in: inScope = null,
+    url = null,
     url_pattern = null,
+    match = "glob",
     state = null,
+    load = null,
     value = null,
+    network_idle_ms = null,
+    dialog = null,
+    new_tab = null,
+    download = null,
+    any_of = null,
     timeout_ms = 10000,
   }) {
+    const startTime = Date.now();
     const timeout = Math.max(1, Math.min(120000, Number(timeout_ms) || 10000));
-    const deadline = Date.now() + timeout;
-    const normalizedState = state === "load" ? "complete" : state;
+    const deadline = startTime + timeout;
     const initialRecord = this._tab(session, tab_id);
+    const seqStart = session.events?.seq ?? 0;
+    const isModernWait = Boolean(
+      Array.isArray(any_of) ||
+      selector != null ||
+      url != null ||
+      network_idle_ms != null ||
+      load != null ||
+      dialog != null ||
+      new_tab != null ||
+      download != null,
+    );
+    const flattenCriteria = (list, depth = 0) => {
+      const out = [];
+      for (const item of list) {
+        if (!item || typeof item !== "object") {
+          continue;
+        }
+        if (Array.isArray(item.any_of) && item.any_of.length && depth < 4) {
+          out.push(...flattenCriteria(item.any_of, depth + 1));
+        } else {
+          out.push(item);
+        }
+      }
+      return out;
+    };
+    const criteria = Array.isArray(any_of) && any_of.length
+      ? flattenCriteria(any_of)
+      : [{
+          ref,
+          selector,
+          text,
+          in: inScope,
+          url,
+          url_pattern,
+          match,
+          state,
+          load,
+          value,
+          network_idle_ms,
+          dialog,
+          new_tab,
+          download,
+        }];
+    const expectsDialog = criteria.some(c => c && c.dialog === true);
+
+    if (!expectsDialog) {
+      const existingDialogs = this._pendingDialogsForTab(session, initialRecord.id);
+      if (existingDialogs.length) {
+        return {
+          outcome: "dialog_opened",
+          dialog: existingDialogs[0],
+          url: initialRecord.browser?.currentURI?.spec ?? "",
+          title: initialRecord.browser?.contentTitle ?? "",
+          elapsed_ms: 0,
+        };
+      }
+    }
+
     let abortedReason = null;
     let wakeSleep = null;
-    const cancelObserver = reason => {
-      abortedReason = reason || "tab_closed";
+    let interruptedDialog = null;
+    let interruptedPrompt = null;
+    const wakeNow = () => {
       wakeSleep?.();
     };
+    const cancelObserver = reason => {
+      abortedReason = reason || "tab_closed";
+      wakeNow();
+    };
+    const onDialog = d => {
+      if (!expectsDialog) {
+        interruptedDialog = d;
+      }
+      wakeNow();
+    };
+    const onPromptBlocked = p => {
+      interruptedPrompt = p;
+      wakeNow();
+    };
     initialRecord.activeObservers.add(cancelObserver);
+    initialRecord.dialogWaiters.add(onDialog);
+    initialRecord.promptBlockedWaiters.add(onPromptBlocked);
+    const unsubNet = initialRecord.network ? initialRecord.network.onActivityChange(wakeNow) : () => {};
+    const unsubEvents = session.events ? session.events.addListener(wakeNow) : () => {};
+
     let lastState = null;
+    const evaluateCriterion = async (criterion, record, actor, pageStateCache) => {
+      const currentUrl = record.browser?.currentURI?.spec ?? pageStateCache?.url ?? "";
+      const currentTitle = record.browser?.contentTitle ?? pageStateCache?.title ?? "";
+
+      if (criterion.dialog === true) {
+        const pending = this._pendingDialogsForTab(session, record.id);
+        if (pending.length) {
+          return { matched: true, dialog: pending[0], url: currentUrl, title: currentTitle };
+        }
+        return { matched: false };
+      }
+
+      if (criterion.new_tab === true) {
+        const delta = session.events?.tabDeltaSince?.(seqStart);
+        if (delta?.newTabs?.length) {
+          return { matched: true, new_tab: delta.newTabs[0], url: currentUrl, title: currentTitle };
+        }
+        return { matched: false };
+      }
+
+      if (criterion.download === true) {
+        const polled = session.events?.poll?.({ sinceSeq: seqStart, limit: 200 });
+        const dlEvent = polled?.events?.find(ev =>
+          (ev.type === "download_started" || ev.type === "download_completed" || ev.type === "download") &&
+          (!ev.tab_id || ev.tab_id === record.id),
+        );
+        if (dlEvent) {
+          return { matched: true, download: dlEvent, url: currentUrl, title: currentTitle };
+        }
+        return { matched: false };
+      }
+
+      if (criterion.network_idle_ms != null) {
+        const requiredMs = Math.max(1, Number(criterion.network_idle_ms) || 500);
+        if (record.network && record.network.inFlightCount === 0 && record.network.idleDurationMs(Date.now()) >= requiredMs) {
+          return { matched: true, url: currentUrl, title: currentTitle };
+        }
+        return { matched: false };
+      }
+
+      if (criterion.selector != null) {
+        if (!actor?.matchSelector) {
+          return { matched: false };
+        }
+        const res = await actor.matchSelector({
+          selector: criterion.selector,
+          state: criterion.state ?? null,
+          value: criterion.value ?? null,
+          in_ref: criterion.in ?? null,
+        }, {
+          ...this._actorContext(session),
+          snapshotGen: record.snapshotGen,
+        });
+        if (res?.outcome === "ready" && res.matched) {
+          return {
+            matched: true,
+            ref: res.ref ?? null,
+            url: res.url || currentUrl,
+            title: res.title || currentTitle,
+            ready_state: res.ready_state ?? "",
+          };
+        }
+        return { matched: false };
+      }
+
+      // Criteria that need document/element state.
+      let stateSnap = pageStateCache;
+      if (!stateSnap || (criterion.ref && stateSnap._ref !== criterion.ref)) {
+        stateSnap = actor
+          ? await actor.pageState({ ref: criterion.ref ?? null }, {
+              ...this._actorContext(session),
+              snapshotGen: record.snapshotGen,
+            })
+          : null;
+        if (stateSnap) {
+          stateSnap._ref = criterion.ref ?? null;
+        }
+      }
+      if (stateSnap) {
+        lastState = stateSnap;
+      }
+
+      const snapUrl = record.browser?.currentURI?.spec ?? stateSnap?.url ?? "";
+      const snapTitle = record.browser?.contentTitle ?? stateSnap?.title ?? "";
+      const readyState = stateSnap?.ready_state ?? "";
+
+      if (criterion.url != null && criterion.text == null && criterion.state == null &&
+          criterion.load == null && criterion.ref == null && criterion.value == null) {
+        const ok = matchUrlPattern(snapUrl, criterion.url, criterion.match ?? "glob");
+        return ok ? { matched: true, url: snapUrl, title: snapTitle, ready_state: readyState } : { matched: false };
+      }
+
+      if (criterion.load != null && criterion.text == null && criterion.url == null &&
+          criterion.url_pattern == null && criterion.ref == null && criterion.state == null) {
+        const targetLoad = String(criterion.load).toLowerCase();
+        const ok = targetLoad === "domcontentloaded" || targetLoad === "interactive"
+          ? (readyState === "interactive" || readyState === "complete")
+          : readyState === "complete";
+        return ok ? { matched: true, url: snapUrl, title: snapTitle, ready_state: readyState } : { matched: false };
+      }
+
+      if (criterion.text != null && criterion.in && criterion.in !== "body" && actor?.matchSelector) {
+        const res = await actor.matchSelector({
+          text: criterion.text,
+          in_ref: criterion.in,
+        }, {
+          ...this._actorContext(session),
+          snapshotGen: record.snapshotGen,
+        });
+        if (res?.outcome === "ready" && res.matched) {
+          return {
+            matched: true,
+            ref: res.ref ?? criterion.in,
+            url: res.url || snapUrl,
+            title: res.title || snapTitle,
+            ready_state: res.ready_state ?? readyState,
+          };
+        }
+        return { matched: false };
+      }
+
+      const normalizedState = criterion.state === "load" ? "complete" : criterion.state;
+      const element = stateSnap?.element;
+      const detached = (element?.outcome ?? stateSnap?.outcome) === "stale_ref";
+      let matched = stateSnap?.outcome === "ready" || detached;
+
+      if (criterion.url != null) {
+        matched &&= matchUrlPattern(snapUrl, criterion.url, criterion.match ?? "glob");
+      }
+      if (criterion.url_pattern != null) {
+        try {
+          matched &&= new RegExp(criterion.url_pattern).test(snapUrl);
+        } catch {
+          matched &&= snapUrl.includes(String(criterion.url_pattern));
+        }
+      }
+      if (criterion.text != null) {
+        matched &&= String(stateSnap?.text ?? "").includes(String(criterion.text));
+      }
+      if (criterion.load != null) {
+        const targetLoad = String(criterion.load).toLowerCase();
+        matched &&= targetLoad === "domcontentloaded" || targetLoad === "interactive"
+          ? (readyState === "interactive" || readyState === "complete")
+          : readyState === "complete";
+      }
+      if (DOCUMENT_WAIT_STATES.includes(normalizedState)) {
+        matched &&= readyState === normalizedState;
+      }
+      if (criterion.ref) {
+        if (normalizedState === "detached") {
+          matched &&= detached;
+        } else if (normalizedState === "hidden") {
+          matched &&= detached || (element?.outcome === "ready" && !element.visible);
+        } else {
+          matched &&= element?.outcome === "ready";
+          if (normalizedState === "enabled") {
+            matched &&= !element.disabled;
+          } else if (normalizedState && normalizedState !== "attached" && !DOCUMENT_WAIT_STATES.includes(normalizedState)) {
+            matched &&= element[normalizedState] === true;
+          }
+        }
+      }
+      if (criterion.value != null) {
+        matched &&= element?.value === criterion.value;
+      }
+      if (matched) {
+        return {
+          matched: true,
+          ...(criterion.ref ? { ref: criterion.ref } : {}),
+          url: snapUrl,
+          title: snapTitle,
+          ready_state: readyState,
+        };
+      }
+      return { matched: false };
+    };
+
     try {
       while (Date.now() <= deadline) {
         if (abortedReason) {
           throw agentError("lease_revoked", `Wait cancelled: ${abortedReason}`);
         }
+        if (interruptedDialog) {
+          return {
+            outcome: "dialog_opened",
+            dialog: interruptedDialog,
+            url: initialRecord.browser?.currentURI?.spec ?? lastState?.url ?? "",
+            title: initialRecord.browser?.contentTitle ?? lastState?.title ?? "",
+            elapsed_ms: Date.now() - startTime,
+          };
+        }
+        if (interruptedPrompt) {
+          return {
+            outcome: "prompt_blocked",
+            prompt: interruptedPrompt,
+            url: initialRecord.browser?.currentURI?.spec ?? lastState?.url ?? "",
+            title: initialRecord.browser?.contentTitle ?? lastState?.title ?? "",
+            elapsed_ms: Date.now() - startTime,
+          };
+        }
         this._assertSessionMutable(session);
         const record = this._tab(session, tab_id);
         const actor = this._actorForTab(record);
-        lastState = actor
-          ? await actor.pageState({ ref }, {
+        let sharedPageState = null;
+
+        for (let idx = 0; idx < criteria.length; idx++) {
+          const criterion = criteria[idx];
+          if (!criterion || typeof criterion !== "object") {
+            continue;
+          }
+          const needsDefaultState = !criterion.ref && !criterion.selector &&
+            criterion.dialog !== true && criterion.new_tab !== true &&
+            criterion.download !== true && criterion.network_idle_ms == null;
+          if (needsDefaultState && !sharedPageState && actor?.pageState) {
+            sharedPageState = await actor.pageState({ ref: null }, {
               ...this._actorContext(session),
               snapshotGen: record.snapshotGen,
-            })
-          : null;
-        if (abortedReason) {
-          throw agentError("lease_revoked", `Wait cancelled: ${abortedReason}`);
-        }
-        const currentUrl = record.browser?.currentURI?.spec ?? lastState?.url ?? "";
-        const element = lastState?.element;
-        const detached = (element?.outcome ?? lastState?.outcome) === "stale_ref";
-        let matched = lastState?.outcome === "ready" || detached;
-        if (url_pattern != null) {
-          try {
-            matched &&= new RegExp(url_pattern).test(currentUrl);
-          } catch (ex) {
-            matched &&= currentUrl.includes(String(url_pattern));
-          }
-        }
-        if (text != null) {
-          matched &&= String(lastState?.text ?? "").includes(String(text));
-        }
-        if (DOCUMENT_WAIT_STATES.includes(normalizedState)) {
-          matched &&= lastState?.ready_state === normalizedState;
-        }
-        if (ref) {
-          if (normalizedState === "detached") {
-            matched &&= detached;
-          } else if (normalizedState === "hidden") {
-            matched &&= detached || (element?.outcome === "ready" && !element.visible);
-          } else {
-            matched &&= element?.outcome === "ready";
-            if (normalizedState === "enabled") {
-              matched &&= !element.disabled;
-            } else if (normalizedState && normalizedState !== "attached" && !DOCUMENT_WAIT_STATES.includes(normalizedState)) {
-              matched &&= element[normalizedState] === true;
+            });
+            if (sharedPageState) {
+              lastState = sharedPageState;
             }
           }
+          if (abortedReason) {
+            throw agentError("lease_revoked", `Wait cancelled: ${abortedReason}`);
+          }
+          const check = await evaluateCriterion(criterion, record, actor, sharedPageState);
+          if (check.matched) {
+            const elapsed_ms = Date.now() - startTime;
+            return {
+              outcome: isModernWait ? "matched" : "done",
+              matched_index: idx,
+              ...(check.ref != null ? { ref: check.ref } : {}),
+              ...(check.dialog ? { dialog: check.dialog } : {}),
+              ...(check.new_tab ? { new_tab: check.new_tab } : {}),
+              ...(check.download ? { download: check.download } : {}),
+              url: check.url ?? record.browser?.currentURI?.spec ?? lastState?.url ?? "",
+              title: check.title ?? record.browser?.contentTitle ?? lastState?.title ?? "",
+              ready_state: check.ready_state ?? lastState?.ready_state ?? "",
+              elapsed_ms,
+            };
+          }
         }
-        if (value != null) {
-          matched &&= element?.value === value;
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          break;
         }
-        if (matched) {
-          return {
-            outcome: "done",
-            url: currentUrl,
-            title: record.browser?.contentTitle ?? lastState?.title ?? "",
-            ready_state: lastState?.ready_state ?? "",
-          };
-        }
-        const sleepMs = Math.min(WAIT_POLL_MS, Math.max(1, deadline - Date.now()));
+        const sleepMs = Math.min(WAIT_POLL_MS, remaining);
         await new Promise((resolve) => {
           const timer = setTimeout(() => {
             wakeSleep = null;
@@ -2501,12 +3954,17 @@ export const BrandAgentManager = {
       }
       return {
         outcome: "timeout",
-        url: lastState?.url ?? "",
-        title: lastState?.title ?? "",
+        url: initialRecord.browser?.currentURI?.spec ?? lastState?.url ?? "",
+        title: initialRecord.browser?.contentTitle ?? lastState?.title ?? "",
         ready_state: lastState?.ready_state ?? "",
+        elapsed_ms: Date.now() - startTime,
       };
     } finally {
       initialRecord.activeObservers.delete(cancelObserver);
+      initialRecord.dialogWaiters.delete(onDialog);
+      initialRecord.promptBlockedWaiters.delete(onPromptBlocked);
+      unsubNet();
+      unsubEvents();
     }
   },
 
@@ -2538,7 +3996,33 @@ export const BrandAgentManager = {
       return null;
     }
     const type = String(input.type ?? input.promptType ?? "alert").toLowerCase();
+    const message = String(input.message ?? input.text ?? "");
+    const defaultValue = String(input.defaultValue ?? input.default_value ?? "");
+    const url = String(input.url ?? tabRecord?.browser?.currentURI?.spec ?? "");
     const id = input.dialog_id ?? input.dialogId ?? "dialog-" + randomHexToken(6);
+
+    const decision = resolveDialogPolicyDecision(session.dialogPolicy, type, tabRecord.beforeUnloadOverride);
+    if (decision.auto) {
+      const autoAction = decision.accept ? "accept" : "dismiss";
+      tabRecord.autoDialogSeq = (tabRecord.autoDialogSeq ?? 0) + 1;
+      tabRecord.lastAutoHandledDialog = {
+        dialog_id: id,
+        tab_id: tabRecord.id,
+        type,
+        message,
+        action: autoAction,
+        url,
+        at: Date.now(),
+      };
+      session.events?.emit("dialog_auto_handled", tabRecord.lastAutoHandledDialog);
+      const response = Promise.resolve({
+        accept: decision.accept,
+        promptText: "",
+        prompt_text: "",
+      });
+      return { dialog_id: id, response, wait: response, auto_handled: true };
+    }
+
     let resolveResponse;
     const response = new Promise((resolve) => {
       resolveResponse = resolve;
@@ -2546,15 +4030,23 @@ export const BrandAgentManager = {
     const dialog = {
       id,
       type,
-      message: String(input.message ?? input.text ?? ""),
-      defaultValue: String(input.defaultValue ?? input.default_value ?? ""),
-      url: String(input.url ?? tabRecord?.browser?.currentURI?.spec ?? ""),
+      message,
+      defaultValue,
+      url,
       sessionId: session.id,
       tabId: tabRecord?.id ?? "",
       createdAt: Date.now(),
       respond: resolveResponse,
     };
     session.pendingDialogs.set(id, dialog);
+    const summary = summarizeDialog(dialog);
+    session.events?.emit("dialog_opened", summary);
+    for (const waiter of Array.from(tabRecord.dialogWaiters)) {
+      tabRecord.dialogWaiters.delete(waiter);
+      try {
+        waiter(summary);
+      } catch {}
+    }
     BrandCatalog.notifyListeners("status");
     return { dialog_id: id, response, wait: response };
   },
@@ -2613,8 +4105,9 @@ export const BrandAgentManager = {
     return true;
   },
 
-  handleDialog({ session_id, tab_id, dialog_id = null, accept, prompt_text = "" }) {
+  async handleDialog({ session_id, tab_id, dialog_id = null, accept, prompt_text = "" }) {
     const session = this._session(session_id);
+    this._touchSession(session);
     this._assertSessionMutable(session);
     let dialog = null;
     if (dialog_id) {
@@ -2626,6 +4119,16 @@ export const BrandAgentManager = {
       throw agentError("dialog_not_found", "No matching pending agent dialog");
     }
     this._resolveDialog(dialog, { accept, promptText: prompt_text });
+    session.events?.emit("dialog_handled", {
+      dialog_id: dialog.id,
+      tab_id: dialog.tabId,
+      type: dialog.type,
+      accept: Boolean(accept),
+    });
+    const record = session.tabs.get(dialog.tabId);
+    if (record?.suspendedAction) {
+      await this._drainSuspendedAction(record);
+    }
     return { ok: true, dialog_id: dialog.id };
   },
 
@@ -2773,6 +4276,7 @@ export const BrandAgentManager = {
       this._tabByElement.delete(tab);
       this._tabsById.delete(record.id);
       this._poolTabs.delete(record.id);
+      this._detachTabListeners(record);
       this._cancelTabObservers(record, "tab_closed");
       const session = record.ownerSessionId ? this._sessions.get(record.ownerSessionId) : null;
       if (session) {
@@ -3086,6 +4590,9 @@ export const BrandAgentManager = {
       for (const topic of [
         "domwindowopened",
         "http-on-modify-request",
+        "http-on-examine-response",
+        "http-on-examine-cached-response",
+        "http-on-stop-request",
         "brandbrowser-agent-prompt",
         "brandbrowser-agent-webauthn",
         "brandbrowser-agent-auth",

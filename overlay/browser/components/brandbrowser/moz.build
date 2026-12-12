@@ -25,6 +25,7 @@ EXTRA_JS_MODULES.brandbrowser += [
 EXTRA_JS_MODULES.brandbrowser.core += [
     "core/BrandAgentContract.generated.mjs",
     "core/BrandAgentLifecycle.mjs",
+    "core/BrandAgentObservers.mjs",
     "core/BrandAgentProtocol.mjs",
     "core/BrandDarkColorMath.mjs",
     "core/BrandDarkCssEngine.mjs",

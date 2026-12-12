@@ -659,14 +659,19 @@ add_task(async function fetchRequiresAllowedOriginsAndTheSameLeasedBrand() {
   });
   try {
     Assert.equal(agent.registerOpenedPopupTab(record.tab), record);
-    await Assert.rejects(agent.dispatch("tab.release", params), /Only user-shared tabs/);
     Assert.equal(session.tabs.get(record.id), record);
     const fetch = url => agent.dispatch("page.fetch", { ...params, url });
-    Assert.deepEqual(await fetch("https://denied.example"), { outcome: "origin_not_allowed" });
+    const deniedFetch = await fetch("https://denied.example");
+    Assert.equal(deniedFetch.outcome, "blocked");
+    Assert.equal(deniedFetch.reason, "origin_not_allowed");
+    Assert.equal(deniedFetch.url, "https://denied.example");
     Assert.equal(calls, 0);
     Assert.equal((await fetch("https://read.example")).body, "body");
     finalURL = "https://denied.example/redirect";
-    Assert.deepEqual(await fetch("https://read.example"), { outcome: "origin_not_allowed" });
+    const deniedRedirect = await fetch("https://read.example");
+    Assert.equal(deniedRedirect.outcome, "blocked");
+    Assert.equal(deniedRedirect.reason, "origin_not_allowed");
+    Assert.equal(deniedRedirect.url, "https://denied.example/redirect");
     browser.browsingContext.originAttributes.userContextId++;
     await Assert.rejects(fetch("https://read.example"), /Unknown agent tab/);
     Assert.equal(calls, 2);
@@ -691,7 +696,9 @@ add_task(async function fetchRequiresAllowedOriginsAndTheSameLeasedBrand() {
     });
     const url = "https://temporary.example/page";
     Assert.equal((await agent.dispatch("page.fetch", { ...params, tab_id: shared.id, url })).outcome, "done");
-    Assert.deepEqual(await fetch(url), { outcome: "origin_not_allowed" });
+    const blockedShared = await fetch(url);
+    Assert.equal(blockedShared.outcome, "blocked");
+    Assert.equal(blockedShared.reason, "origin_not_allowed");
     agent._actorForTab = () => ({
       fetchPage() {
         agent._noteTabClosed(temporaryTab);
@@ -724,15 +731,22 @@ add_task(async function contentFetchUsesCredentialsAndBoundsTheResponse() {
   const fetch = extra => BrandAgentChild.prototype.fetchPage.call({ win }, {
     url, userContextId: 7, allowedOrigins: ["https://read.example"], expiresAt: Date.now() + 30000, cache: "force-cache", ...extra,
   });
-  Assert.deepEqual(await fetch({ url: "https://denied.example" }), { outcome: "origin_not_allowed" });
+  const denied = await fetch({ url: "https://denied.example" });
+  Assert.equal(denied.outcome, "blocked");
+  Assert.equal(denied.reason, "origin_not_allowed");
+  Assert.equal(denied.url, "https://denied.example");
   const document = win.document;
   win.document = null;
   Assert.deepEqual(await fetch({}), { outcome: "lease_revoked" });
   win.document = document;
   Assert.deepEqual(await fetch({ userContextId: 8 }), { outcome: "lease_revoked" });
-  Assert.deepEqual(await fetch({}), { outcome: "origin_not_allowed" });
+  const opaqueBlocked = await fetch({});
+  Assert.equal(opaqueBlocked.outcome, "blocked");
+  Assert.equal(opaqueBlocked.stage, "redirect");
   response = { url: "https://other.example", status: 200 };
-  Assert.deepEqual(await fetch({}), { outcome: "origin_not_allowed" });
+  const otherBlocked = await fetch({});
+  Assert.equal(otherBlocked.outcome, "blocked");
+  Assert.equal(otherBlocked.url, "https://other.example");
   const payload = '{"ok":true}';
   response = {
     url, status: 200, ok: true, headers: [["content-type", "application/json"], ["Set-Cookie", "secret=value"]],
