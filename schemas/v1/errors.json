@@ -482,6 +482,174 @@
       "description": "Requested brand template file was not found."
     },
     {
+      "code": "agent_not_allowed",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Enable agent automation on this brand in profile settings or via management brand.update.",
+      "description": "Agent automation is disabled for this brand profile."
+    },
+    {
+      "code": "brand_unavailable",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 3,
+      "hint": "Ensure the target brand profile has an active container identity and retry.",
+      "description": "Brand profile container context is unavailable."
+    },
+    {
+      "code": "session_inactive",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Start a new session with session.start because the previous session is no longer active.",
+      "description": "Session is closed, stopped, or expired."
+    },
+    {
+      "code": "tab_closed",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 5,
+      "hint": "Open a new tab with tab.open or list live tabs with tab.list.",
+      "description": "Target tab was closed while an operation was pending."
+    },
+    {
+      "code": "connection_closed",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 3,
+      "hint": "Reconnect to the Stratacat socket and reattach with session.attach.",
+      "description": "IPC connection closed before the operation completed."
+    },
+    {
+      "code": "lease_epoch_exhausted",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Restart Stratacat to reset monotonic lease epochs.",
+      "description": "No safe lease epoch identifiers remain."
+    },
+    {
+      "code": "asset_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Stage the file inside error.data.upload_root using file.stage before uploading.",
+      "description": "Referenced staged upload asset_id was not found in this session."
+    },
+    {
+      "code": "asset_changed",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Re-stage the file inside error.data.upload_root because its contents or inode changed.",
+      "description": "Staged file changed or disappeared before upload completed."
+    },
+    {
+      "code": "auth_prompt_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 5,
+      "hint": "Wait for an auth_required event or inspect session.status.blocked_prompts before calling input.fill_http_auth.",
+      "description": "No pending HTTP authentication challenge exists on this tab."
+    },
+    {
+      "code": "auth_unavailable",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Verify Gecko HTTP authentication manager availability and retry.",
+      "description": "HTTP authentication service is unavailable."
+    },
+    {
+      "code": "auth_unsupported",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Only HTTP Basic and Digest challenges can be filled via input.fill_http_auth.",
+      "description": "Requested authentication challenge type is not supported."
+    },
+    {
+      "code": "handoff_failed",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "Check handoff.status and retry handoff.request on a live tab.",
+      "description": "Human handoff could not be surfaced or completed."
+    },
+    {
+      "code": "input_failed",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Re-snapshot the page and verify the target element is visible, enabled, and interactive.",
+      "description": "Synthetic input dispatch failed in the content process."
+    },
+    {
+      "code": "backup_failed",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 1,
+      "hint": "Verify profile disk space and permissions before retrying catalog backup or restore.",
+      "description": "Catalog backup could not be written safely."
+    },
+    {
+      "code": "secret_source_denied",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Allow the secret source via operator env configuration (STRATACAT_SECRET_ENV_ALLOW, STRATACAT_SECRET_DIRS, or STRATACAT_SECRETS_FILE).",
+      "description": "Requested inline secret source is blocked by operator policy."
+    },
+    {
+      "code": "secret_command_disabled",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Configure STRATACAT_SECRET_COMMAND_ALLOW to allowlisted executable basenames if command secret resolution is explicitly desired.",
+      "description": "Command-based secret resolution is disabled by default."
+    },
+    {
+      "code": "storage_unavailable",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Ensure the brand profile and origin storage backend are accessible and retry.",
+      "description": "Origin storage backend (localStorage or IndexedDB) is unavailable."
+    },
+    {
+      "code": "unsupported_override",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Check supported session override fields and value formats.",
+      "description": "Requested per-session browser override is not supported."
+    },
+    {
+      "code": "invalid_url",
+      "rpc_code": -32602,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Supply an absolute http://, https://, or about:blank URL without embedded credentials.",
+      "description": "Provided URL could not be parsed or uses a forbidden scheme."
+    },
+    {
+      "code": "eval_error",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 5,
+      "hint": "Fix the evaluated JavaScript expression or inspect the returned error message.",
+      "description": "Scoped JavaScript evaluation threw an exception."
+    },
+    {
+      "code": "download_failed",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Inspect downloads.list for download failure details and verify download_root permissions.",
+      "description": "Agent download failed or could not be saved inside download_root."
+    },
+    {
       "code": "internal_error",
       "rpc_code": -32603,
       "retryable": true,

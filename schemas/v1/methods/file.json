@@ -10,7 +10,7 @@
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
       "description": "Stage a regular file from the brand's upload_root using confined openat2/O_NOFOLLOW_ANY validation.",
       "properties": {
-        "path": { "type": "string", "description": "Path relative to the brand upload_root, or an absolute path inside it." }
+        "path": { "type": "string", "description": "Path relative to the brand upload_root, or an absolute path inside it.", "examples": ["logo.png"] }
       },
       "required": ["path"],
       "outputSchema": {
@@ -33,8 +33,8 @@
       "description": "Attach staged or upload_root-confined files to a <input type=file> ref, or dispatch a synthetic DataTransfer drop event onto a dropzone ref.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "ref": { "type": "string", "description": "Target file input or dropzone ref." },
-        "path": { "type": "string", "description": "Single file path inside upload_root." },
+        "ref": { "type": "string", "description": "Target file input or dropzone ref.", "examples": ["@e12"] },
+        "path": { "type": "string", "description": "Single file path inside upload_root.", "examples": ["photo.jpg"] },
         "paths": { "type": "array", "items": { "type": "string" }, "description": "Multiple file paths inside upload_root." },
         "asset_ids": { "type": "array", "items": { "type": "string" }, "description": "Pre-staged asset IDs from file.stage." },
         "drop": { "type": "boolean", "default": false, "description": "Synthesize a DataTransfer drag-and-drop sequence on non-input dropzones." }
@@ -57,7 +57,7 @@
       "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
       "description": "List agent downloads saved to the brand download_root/<session_id>/ with byte size, MIME type, state, and SHA-256 hash.",
       "properties": {
-        "since_gen": { "type": "integer", "default": 0, "description": "Return downloads updated after this generation counter." }
+        "since_gen": { "type": "integer", "default": 0, "minimum": 0, "description": "Return downloads updated after this generation counter." }
       },
       "required": [],
       "outputSchema": {
@@ -75,10 +75,11 @@
       "auth_tier": "session",
       "session": true,
       "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-      "description": "Read a small downloaded text/CSV/JSON file from the session's brand download directory up to max_bytes.",
+      "description": "Read a downloaded text, CSV, or JSON file from the session's brand download directory up to max_bytes, with cursor paging.",
       "properties": {
         "id": { "type": "string", "description": "Download identifier from downloads_list." },
-        "max_bytes": { "type": "integer", "default": 65536, "description": "Maximum bytes to read (capped at 524288)." }
+        "max_bytes": { "type": "integer", "default": 65536, "minimum": 1, "maximum": 524288, "description": "Maximum bytes to read (capped at 524288)." },
+        "cursor": { "type": "integer", "default": 0, "minimum": 0, "description": "Byte offset cursor for paging truncated downloads." }
       },
       "required": ["id"],
       "outputSchema": {
@@ -89,7 +90,9 @@
           "mime": { "type": "string" },
           "text": { "type": "string" },
           "truncated": { "type": "boolean" },
-          "bytes": { "type": "integer" }
+          "bytes": { "type": "integer" },
+          "total_bytes": { "type": "integer" },
+          "next_cursor": { "type": "integer" }
         }
       }
     }

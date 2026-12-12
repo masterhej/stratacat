@@ -76,4 +76,25 @@
 | `staging_quota` | `-32000` | no | `4` | Reduce total staged upload size or file count for this session. |
 | `job_owner_exhausted` | `-32000` | no | `3` | Restart Stratacat to reset job owner identifiers. |
 | `template_not_found` | `-32000` | no | `2` | Create the template JSON under ~/.config/stratacat/brand-templates/<name>.json. |
+| `agent_not_allowed` | `-32000` | no | `4` | Enable agent automation on this brand in profile settings or via management brand.update. |
+| `brand_unavailable` | `-32000` | yes | `3` | Ensure the target brand profile has an active container identity and retry. |
+| `session_inactive` | `-32000` | no | `3` | Start a new session with session.start because the previous session is no longer active. |
+| `tab_closed` | `-32000` | no | `5` | Open a new tab with tab.open or list live tabs with tab.list. |
+| `connection_closed` | `-32000` | yes | `3` | Reconnect to the Stratacat socket and reattach with session.attach. |
+| `lease_epoch_exhausted` | `-32000` | no | `3` | Restart Stratacat to reset monotonic lease epochs. |
+| `asset_not_found` | `-32000` | no | `2` | Stage the file inside error.data.upload_root using file.stage before uploading. |
+| `asset_changed` | `-32000` | yes | `5` | Re-stage the file inside error.data.upload_root because its contents or inode changed. |
+| `auth_prompt_not_found` | `-32000` | no | `5` | Wait for an auth_required event or inspect session.status.blocked_prompts before calling input.fill_http_auth. |
+| `auth_unavailable` | `-32000` | yes | `5` | Verify Gecko HTTP authentication manager availability and retry. |
+| `auth_unsupported` | `-32000` | no | `4` | Only HTTP Basic and Digest challenges can be filled via input.fill_http_auth. |
+| `handoff_failed` | `-32000` | yes | `7` | Check handoff.status and retry handoff.request on a live tab. |
+| `input_failed` | `-32000` | yes | `5` | Re-snapshot the page and verify the target element is visible, enabled, and interactive. |
+| `backup_failed` | `-32000` | yes | `1` | Verify profile disk space and permissions before retrying catalog backup or restore. |
+| `secret_source_denied` | `-32000` | no | `4` | Allow the secret source via operator env configuration (STRATACAT_SECRET_ENV_ALLOW, STRATACAT_SECRET_DIRS, or STRATACAT_SECRETS_FILE). |
+| `secret_command_disabled` | `-32000` | no | `4` | Configure STRATACAT_SECRET_COMMAND_ALLOW to allowlisted executable basenames if command secret resolution is explicitly desired. |
+| `storage_unavailable` | `-32000` | yes | `5` | Ensure the brand profile and origin storage backend are accessible and retry. |
+| `unsupported_override` | `-32000` | no | `2` | Check supported session override fields and value formats. |
+| `invalid_url` | `-32602` | no | `2` | Supply an absolute http://, https://, or about:blank URL without embedded credentials. |
+| `eval_error` | `-32000` | no | `5` | Fix the evaluated JavaScript expression or inspect the returned error message. |
+| `download_failed` | `-32000` | yes | `5` | Inspect downloads.list for download failure details and verify download_root permissions. |
 | `internal_error` | `-32603` | yes | `1` | Check browser stderr logs for the underlying error. |

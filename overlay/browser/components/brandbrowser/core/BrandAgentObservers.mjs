@@ -1,11 +1,21 @@
+import {
+  CONTRACT_SENSITIVE_FIELD_PATTERNS,
+  CONTRACT_SENSITIVE_HEADER_NAMES,
+} from "./BrandAgentContract.generated.mjs";
+
 export const DEFAULT_NETWORK_RING_SIZE = 500;
 export const DEFAULT_CONSOLE_RING_SIZE = 200;
 export const MAX_TAB_CAPTURE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_CAPTURE_BODY_BYTES = 65536;
 export const MAX_PATTERN_LENGTH = 512;
 
-const SENSITIVE_HEADER_RE = /^(?:authorization|proxy-authorization|cookie2?|set-cookie2?|x-api-key|x-auth-token)$/iu;
-const SENSITIVE_FIELD_RE = /(?:passw|pwd|secret|token|api[-_]?key|cvv|cvc|ssn|otp|2fa|auth)/iu;
+const SENSITIVE_HEADER_SET = new Set(CONTRACT_SENSITIVE_HEADER_NAMES.map(name => name.toLowerCase()));
+const SENSITIVE_HEADER_RE = new RegExp(
+  `^(?:${CONTRACT_SENSITIVE_HEADER_NAMES.map(n => n.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|")})$`,
+  "iu",
+);
+const SENSITIVE_FIELD_RE = new RegExp(CONTRACT_SENSITIVE_FIELD_PATTERNS.sensitive_name_regex, "iu");
+export { SENSITIVE_HEADER_SET };
 const VALID_CONSOLE_LEVELS = new Set(["log", "info", "warn", "error", "debug"]);
 
 export const DEFAULT_DIALOG_POLICY = Object.freeze({

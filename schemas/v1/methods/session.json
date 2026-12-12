@@ -55,7 +55,7 @@
       "auth_tier": "pre_auth",
       "session": false,
       "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-      "description": "Check agent daemon health. Unauthenticated callers receive ok=true only; authenticated callers receive uptime, session/tab counts, and last error.",
+      "description": "Check agent daemon health. Unauthenticated callers receive ok=true only; authenticated callers receive version, uptime, memory, process/session/tab counts, and last error.",
       "properties": {},
       "required": [],
       "outputSchema": {
@@ -63,9 +63,12 @@
         "properties": {
           "ok": { "type": "boolean" },
           "version": { "type": "string" },
+          "browser_version": { "type": "string" },
           "uptime_ms": { "type": "integer" },
           "sessions": { "type": "integer" },
           "tabs": { "type": "integer" },
+          "memory_bytes": { "type": "integer" },
+          "content_processes": { "type": "integer" },
           "last_error": { "type": "string" }
         }
       }
@@ -77,7 +80,7 @@
       "auth_tier": "bootstrap",
       "session": false,
       "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-      "description": "List browser brand profiles, their agent policies, upload/download roots, and active holder summaries (never exposes session tokens).",
+      "description": "List browser brand profiles, their agent policies, upload/download roots, and active holder summaries (never exposes session tokens or session IDs to bootstrap callers).",
       "properties": {},
       "required": [],
       "outputSchema": {
@@ -97,21 +100,22 @@
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
       "description": "Start an agent session inside an allowed brand profile, with optional concurrency policy, per-session extra origins, dialog policy, overrides, and tracing.",
       "properties": {
-        "brand": { "type": "string", "description": "Brand profile name or UUID." },
+        "brand": { "type": "string", "description": "Brand profile name, slug, or UUID.", "examples": ["acme-client"] },
         "allowed_origins": { "type": "array", "items": { "type": "string" }, "description": "Optional narrower subset of origin patterns to permit for this session." },
         "extra_origins": { "type": "array", "items": { "type": "string" }, "description": "Session-only origin patterns added if the brand enables allow_session_origins." },
-        "extra_ttl": { "type": "integer", "description": "Optional TTL in seconds for session-only extra_origins." },
-        "ttl_ms": { "type": "integer", "description": "Session lifetime in milliseconds (legacy alias for idle_ttl_s)." },
-        "idle_ttl_s": { "type": "integer", "description": "Sliding idle TTL in seconds (default 600)." },
-        "hard_ttl_s": { "type": "integer", "description": "Absolute maximum session TTL in seconds (default 28800, max 28800)." },
-        "orphan_grace_s": { "type": "integer", "description": "Seconds to keep session alive after owning socket disconnects (default 60, max 300)." },
+        "extra_ttl": { "type": "integer", "minimum": 1, "description": "Optional TTL in seconds for session-only extra_origins." },
+        "ttl_ms": { "type": "integer", "minimum": 1, "description": "Session lifetime in milliseconds (legacy alias for idle_ttl_s)." },
+        "ttl_s": { "type": "integer", "minimum": 1, "description": "Session idle lifetime in seconds (alias for idle_ttl_s)." },
+        "idle_ttl_s": { "type": "integer", "default": 600, "minimum": 1, "description": "Sliding idle TTL in seconds (default 600)." },
+        "hard_ttl_s": { "type": "integer", "default": 28800, "minimum": 1, "description": "Absolute maximum session TTL in seconds (default 28800, max 28800)." },
+        "orphan_grace_s": { "type": "integer", "default": 60, "minimum": 1, "description": "Seconds to keep session alive after owning socket disconnects (default 60, max 300)." },
         "if_busy": { "type": "string", "enum": ["error", "wait", "takeover"], "default": "error", "description": "Behavior when the brand has reached max_sessions_per_brand." },
-        "wait_timeout_s": { "type": "integer", "description": "Maximum seconds to wait when if_busy='wait' (default 30)." },
-        "force": { "type": "boolean", "description": "Force takeover when if_busy='takeover' even if current holder is recently active." },
-        "client_name": { "type": "string", "description": "Human-readable name of the calling bot or client." },
+        "wait_timeout_s": { "type": "integer", "default": 30, "minimum": 1, "description": "Maximum seconds to wait when if_busy='wait' (default 30)." },
+        "force": { "type": "boolean", "default": false, "description": "Force takeover when if_busy='takeover' even if current holder is recently active." },
+        "client_name": { "type": "string", "description": "Human-readable name of the calling bot or client.", "examples": ["gbp-bot"] },
         "client_id": { "type": "string", "description": "Stable client identifier shown in holder metadata and audit logs." },
         "purpose": { "type": "string", "description": "Short task description displayed in UI tooltips and about:stratacat-agents." },
-        "claim_shared_tabs": { "type": "boolean", "description": "Auto-claim unclaimed user-shared tabs in the brand on session start." },
+        "claim_shared_tabs": { "type": "boolean", "default": false, "description": "Auto-claim unclaimed user-shared tabs in the brand on session start." },
         "dialog_policy": {
           "type": "object",
           "description": "Optional automatic modal dialog policy for this session.",
@@ -126,26 +130,29 @@
           "type": "object",
           "description": "Per-session geolocation override coordinates.",
           "properties": {
-            "lat": { "type": "number", "description": "Latitude in degrees (-90 to 90)." },
-            "lon": { "type": "number", "description": "Longitude in degrees (-180 to 180)." },
-            "accuracy": { "type": "number", "description": "Accuracy radius in meters (default 25)." }
+            "lat": { "type": "number", "minimum": -90, "maximum": 90, "description": "Latitude in degrees (-90 to 90)." },
+            "lon": { "type": "number", "minimum": -180, "maximum": 180, "description": "Longitude in degrees (-180 to 180)." },
+            "latitude": { "type": "number", "minimum": -90, "maximum": 90, "description": "Alias for lat." },
+            "longitude": { "type": "number", "minimum": -180, "maximum": 180, "description": "Alias for lon." },
+            "accuracy": { "type": "number", "default": 25, "minimum": 1, "maximum": 100000, "description": "Accuracy radius in meters (default 25)." }
           }
         },
-        "timezone": { "type": "string", "description": "Optional IANA timezone override for this session." },
-        "accept_language": { "type": "string", "description": "Optional Accept-Language header override for this session." },
+        "timezone": { "type": "string", "description": "Optional IANA timezone override for this session.", "examples": ["America/Los_Angeles"] },
+        "accept_language": { "type": "string", "description": "Optional Accept-Language header override for this session.", "examples": ["en-US,en;q=0.9"] },
         "viewport": {
           "type": "object",
           "description": "Default viewport dimensions for new tabs in this session.",
           "properties": {
-            "width": { "type": "integer", "description": "Viewport width in CSS pixels." },
-            "height": { "type": "integer", "description": "Viewport height in CSS pixels." }
-          },
-          "required": ["width", "height"]
+            "width": { "type": "integer", "minimum": 100, "maximum": 16384, "description": "Viewport width in CSS pixels." },
+            "height": { "type": "integer", "minimum": 100, "maximum": 16384, "description": "Viewport height in CSS pixels." },
+            "w": { "type": "integer", "minimum": 100, "maximum": 16384, "description": "Alias for width." },
+            "h": { "type": "integer", "minimum": 100, "maximum": 16384, "description": "Alias for height." }
+          }
         },
         "device": { "type": "string", "enum": ["desktop", "mobile"], "description": "Optional viewport and user-agent preset." },
         "user_agent": { "type": "string", "description": "Optional User-Agent string override for this session." },
-        "trace": { "type": "boolean", "description": "Record action trace, compact snapshots, and error screenshots to download_root/traces/." },
-        "on_error_screenshot": { "type": "boolean", "description": "Attach a compact JPEG screenshot path whenever an action fails." }
+        "trace": { "type": "boolean", "default": false, "description": "Record action trace, compact snapshots, and error screenshots to download_root/traces/<session>.zip." },
+        "on_error_screenshot": { "type": "boolean", "default": false, "description": "Attach a compact JPEG screenshot path whenever an action fails." }
       },
       "required": ["brand"],
       "outputSchema": {
@@ -181,7 +188,8 @@
           "ok": { "type": "boolean" },
           "session_id": { "type": "string" },
           "recovered": { "type": "boolean" },
-          "tabs": { "type": "array", "items": { "type": "object" } }
+          "tabs": { "type": "array", "items": { "type": "object" } },
+          "lost_tabs": { "type": "array", "items": { "type": "object" } }
         }
       }
     },
@@ -238,7 +246,7 @@
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
       "description": "Extend the session idle TTL by ttl_s seconds (capped by hard_expires_at).",
       "properties": {
-        "ttl_s": { "type": "integer", "description": "Additional idle lifetime in seconds (1 to 28800)." }
+        "ttl_s": { "type": "integer", "minimum": 1, "maximum": 28800, "description": "Additional idle lifetime in seconds (1 to 28800)." }
       },
       "required": [],
       "outputSchema": {
@@ -300,8 +308,10 @@
       "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
       "description": "Poll buffered browser events (dialogs, downloads, handoff transitions, tab open/close, session expiry) since a sequence number.",
       "properties": {
-        "since": { "type": "integer", "default": 0, "description": "Return events strictly newer than this event sequence number." },
-        "max_events": { "type": "integer", "default": 50, "description": "Maximum number of events to return." }
+        "since": { "type": "integer", "default": 0, "minimum": 0, "description": "Return events strictly newer than this event sequence number." },
+        "since_seq": { "type": "integer", "minimum": 0, "description": "Deprecated alias for since." },
+        "max_events": { "type": "integer", "default": 50, "minimum": 1, "maximum": 500, "description": "Maximum number of events to return." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Deprecated alias for max_events." }
       },
       "required": [],
       "outputSchema": {

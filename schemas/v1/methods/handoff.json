@@ -11,12 +11,18 @@
       "description": "Request human operator intervention on a tab (captcha, 2FA, passkey, login, payment, review), surfacing the tab and emitting desktop/webhook notifications.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "reason": { "type": "string", "default": "other", "description": "Intervention reason or category (recommended: captcha, 2fa_sms, 2fa_app, passkey, login, payment, review, other)." },
-        "message": { "type": "string", "description": "Optional concise instructions displayed to the human operator." },
+        "reason": {
+          "type": "string",
+          "enum": ["captcha", "2fa_sms", "2fa_app", "passkey", "login", "payment", "review", "other"],
+          "default": "other",
+          "description": "Intervention reason category.",
+          "examples": ["captcha", "2fa_sms", "login"]
+        },
+        "message": { "type": "string", "description": "Optional concise instructions displayed to the human operator.", "examples": ["Please complete the security check and click Return to bot."] },
         "notify": { "type": "array", "items": { "type": "string", "enum": ["desktop", "webhook"] }, "description": "Notification channels to fire when requesting handoff." },
         "wait": { "type": "boolean", "default": false, "description": "Legacy blocking wait flag; prefer non-blocking request_handoff followed by handoff_wait." },
-        "timeout_s": { "type": "integer", "default": 300, "description": "Handoff timeout in seconds." },
-        "timeout_ms": { "type": "integer", "description": "Legacy timeout in milliseconds." }
+        "timeout_s": { "type": "integer", "default": 300, "minimum": 1, "description": "Handoff timeout in seconds." },
+        "timeout_ms": { "type": "integer", "minimum": 1, "description": "Legacy timeout in milliseconds." }
       },
       "required": ["tab_id", "reason"],
       "outputSchema": {
@@ -24,7 +30,8 @@
         "properties": {
           "ok": { "type": "boolean" },
           "handoff_id": { "type": "string" },
-          "status": { "type": "string" }
+          "status": { "type": "string", "enum": ["pending", "returned", "cancelled", "timed_out", "taken_over"] },
+          "surface": { "type": "string", "enum": ["surfaced", "handoff_window", "headless_unavailable"] }
         }
       }
     },
@@ -47,7 +54,8 @@
           "tab_id": { "type": "string" },
           "status": { "type": "string", "enum": ["pending", "returned", "cancelled", "timed_out", "taken_over"] },
           "reason": { "type": "string" },
-          "message": { "type": "string" }
+          "message": { "type": "string" },
+          "surface": { "type": "string" }
         }
       }
     },
@@ -61,7 +69,7 @@
       "description": "Long-poll until the human clicks Return to bot, cancels, or the handoff times out.",
       "properties": {
         "handoff_id": { "type": "string", "description": "Handoff identifier returned by request_handoff." },
-        "timeout_s": { "type": "integer", "default": 300, "description": "Maximum seconds to wait for human hand-back." }
+        "timeout_s": { "type": "integer", "default": 300, "minimum": 1, "description": "Maximum seconds to wait for human hand-back." }
       },
       "required": ["handoff_id"],
       "outputSchema": {
@@ -90,7 +98,8 @@
         "type": "object",
         "properties": {
           "ok": { "type": "boolean" },
-          "status": { "type": "string" }
+          "status": { "type": "string" },
+          "lease_epoch": { "type": "integer" }
         }
       }
     }

@@ -11,6 +11,8 @@ type Property struct {
 	Type        string              `json:"type"`
 	Description string              `json:"description,omitempty"`
 	Enum        []string            `json:"enum,omitempty"`
+	Default     any                 `json:"default,omitempty"`
+	Examples    []any               `json:"examples,omitempty"`
 	Items       *Property           `json:"items,omitempty"`
 	Properties  map[string]Property `json:"properties,omitempty"`
 	Required    []string            `json:"required,omitempty"`
@@ -34,6 +36,7 @@ type Tool struct {
 	Lane            string           `json:"-"`
 	AuthTier        string           `json:"-"`
 	SensitiveFields []string         `json:"-"`
+	SelectorParams  []string         `json:"-"`
 }
 
 // Tools is the single generated MCP surface described by schemas/v1.
@@ -99,12 +102,30 @@ func PrepareCall(ctx context.Context, method string, args map[string]json.RawMes
 
 func callTimeout(args map[string]json.RawMessage) time.Duration {
 	const defaultTimeout = 60 * time.Second
+	const maxTimeout = 3600 * time.Second
+	resolved := defaultTimeout
+
 	var ms int64
 	if json.Unmarshal(args["timeout_ms"], &ms) == nil &&
 		ms > 0 && ms < (1<<63-1)/int64(time.Millisecond)-5000 {
-		return max(defaultTimeout, time.Duration(ms)*time.Millisecond+5*time.Second)
+		candidate := time.Duration(ms)*time.Millisecond + 5*time.Second
+		if candidate > resolved {
+			resolved = candidate
+		}
 	}
-	return defaultTimeout
+	for _, key := range []string{"timeout_s", "wait_timeout_s"} {
+		var secs int64
+		if json.Unmarshal(args[key], &secs) == nil && secs > 0 && secs <= 3600 {
+			candidate := time.Duration(secs)*time.Second + 15*time.Second
+			if candidate > resolved {
+				resolved = candidate
+			}
+		}
+	}
+	if resolved > maxTimeout {
+		return maxTimeout
+	}
+	return resolved
 }
 
 type SessionHandle struct {

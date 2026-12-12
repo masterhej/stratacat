@@ -129,7 +129,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "management",
     "session": false,
-    "read_only": false,
+    "read_only": true,
     "sensitive_fields": [],
     "required": []
   },
@@ -141,9 +141,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "session": false,
     "read_only": false,
     "sensitive_fields": [],
-    "required": [
-      "name"
-    ]
+    "required": []
   },
   "brand.update": {
     "domain": "brand",
@@ -190,7 +188,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
-    "read_only": false,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -241,7 +239,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
-    "read_only": false,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -267,7 +265,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
-    "read_only": false,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -543,7 +541,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
-    "read_only": false,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -944,6 +942,2460 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "required": [
       "name"
     ]
+  }
+});
+
+export const CONTRACT_METHOD_SCHEMAS = Object.freeze({
+  "audit.query": {
+    "session": false,
+    "required": [],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "client": {
+        "type": "string"
+      },
+      "method": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string"
+      },
+      "since": {
+        "type": "string"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000
+      },
+      "cursor": {
+        "type": "integer",
+        "minimum": 0
+      }
+    }
+  },
+  "brand.create": {
+    "session": false,
+    "required": [],
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "template": {
+        "type": "string"
+      },
+      "color": {
+        "type": "string"
+      },
+      "icon": {
+        "type": "string"
+      },
+      "agent": {
+        "type": "object"
+      },
+      "network": {
+        "type": "object"
+      },
+      "locale": {
+        "type": "object"
+      },
+      "privacy": {
+        "type": "object"
+      }
+    }
+  },
+  "brand.update": {
+    "session": false,
+    "required": [
+      "brand",
+      "patch"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "patch": {
+        "type": "object"
+      }
+    }
+  },
+  "brand.clone": {
+    "session": false,
+    "required": [
+      "from",
+      "name"
+    ],
+    "properties": {
+      "from": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "copy_cookies": {
+        "type": "boolean"
+      },
+      "provenance_ack": {
+        "type": "object"
+      }
+    }
+  },
+  "brand.delete": {
+    "session": false,
+    "required": [
+      "brand",
+      "confirm"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "confirm": {
+        "type": "string"
+      }
+    }
+  },
+  "brand.export": {
+    "session": false,
+    "required": [
+      "brand",
+      "path"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "include": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "config",
+            "cookies",
+            "storage"
+          ]
+        }
+      },
+      "origins": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "brand.import": {
+    "session": false,
+    "required": [
+      "path"
+    ],
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "rename": {
+        "type": "string"
+      },
+      "provenance_ack": {
+        "type": "object"
+      }
+    }
+  },
+  "brand.policy.add_origin": {
+    "session": false,
+    "required": [
+      "brand",
+      "pattern"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "pattern": {
+        "type": "string"
+      },
+      "list": {
+        "type": "string",
+        "enum": [
+          "navigate_allow",
+          "frame_allow"
+        ]
+      }
+    }
+  },
+  "brand.policy.remove_origin": {
+    "session": false,
+    "required": [
+      "brand",
+      "pattern"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "pattern": {
+        "type": "string"
+      },
+      "list": {
+        "type": "string",
+        "enum": [
+          "navigate_allow",
+          "frame_allow"
+        ]
+      }
+    }
+  },
+  "brand.cookies.export": {
+    "session": false,
+    "required": [
+      "brand",
+      "path"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "format": {
+        "type": "string",
+        "enum": [
+          "json",
+          "netscape"
+        ]
+      },
+      "domains": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "brand.cookies.import": {
+    "session": false,
+    "required": [
+      "brand",
+      "path"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "format": {
+        "type": "string",
+        "enum": [
+          "json",
+          "netscape",
+          "chrome-json"
+        ]
+      },
+      "path": {
+        "type": "string"
+      },
+      "overwrite": {
+        "type": "boolean"
+      },
+      "persist_session_cookies": {
+        "type": "boolean"
+      },
+      "provenance_ack": {
+        "type": "object"
+      }
+    }
+  },
+  "brand.storage.export": {
+    "session": false,
+    "required": [
+      "brand",
+      "origins",
+      "path"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "origins": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string"
+        }
+      },
+      "kinds": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "localStorage",
+            "indexedDB"
+          ]
+        }
+      },
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "brand.storage.import": {
+    "session": false,
+    "required": [
+      "brand",
+      "path"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "kinds": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "localStorage",
+            "indexedDB"
+          ]
+        }
+      },
+      "overwrite": {
+        "type": "boolean"
+      },
+      "provenance_ack": {
+        "type": "object"
+      }
+    }
+  },
+  "catalog.backup": {
+    "session": false,
+    "required": [],
+    "properties": {
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "catalog.restore": {
+    "session": false,
+    "required": [
+      "path"
+    ],
+    "properties": {
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "dialog.handle": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "accept"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "dialog_id": {
+        "type": "string"
+      },
+      "accept": {
+        "type": "boolean"
+      },
+      "prompt_text": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "file.stage": {
+    "session": true,
+    "required": [
+      "session_id",
+      "path"
+    ],
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "file.upload": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "ref"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "asset_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "drop": {
+        "type": "boolean"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "downloads.list": {
+    "session": true,
+    "required": [
+      "session_id"
+    ],
+    "properties": {
+      "since_gen": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "downloads.read": {
+    "session": true,
+    "required": [
+      "session_id",
+      "id"
+    ],
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "max_bytes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 524288
+      },
+      "cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "handoff.request": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "reason"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "reason": {
+        "type": "string",
+        "enum": [
+          "captcha",
+          "2fa_sms",
+          "2fa_app",
+          "passkey",
+          "login",
+          "payment",
+          "review",
+          "other"
+        ]
+      },
+      "message": {
+        "type": "string"
+      },
+      "notify": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "desktop",
+            "webhook"
+          ]
+        }
+      },
+      "wait": {
+        "type": "boolean"
+      },
+      "timeout_s": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "handoff.status": {
+    "session": true,
+    "required": [
+      "session_id",
+      "handoff_id"
+    ],
+    "properties": {
+      "handoff_id": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "handoff.wait": {
+    "session": true,
+    "required": [
+      "session_id",
+      "handoff_id"
+    ],
+    "properties": {
+      "handoff_id": {
+        "type": "string"
+      },
+      "timeout_s": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "handoff.complete": {
+    "session": false,
+    "required": [
+      "handoff_id"
+    ],
+    "properties": {
+      "handoff_id": {
+        "type": "string"
+      },
+      "outcome": {
+        "type": "string",
+        "enum": [
+          "returned",
+          "cancelled"
+        ]
+      }
+    }
+  },
+  "input.click": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "x": {
+        "type": "number"
+      },
+      "y": {
+        "type": "number"
+      },
+      "button": {
+        "type": "string",
+        "enum": [
+          "left",
+          "middle",
+          "right",
+          "back",
+          "forward"
+        ]
+      },
+      "click_count": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "modifiers": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "Alt",
+            "Control",
+            "Meta",
+            "Shift"
+          ]
+        }
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.hover": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "x": {
+        "type": "number"
+      },
+      "y": {
+        "type": "number"
+      },
+      "steps": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "modifiers": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "Alt",
+            "Control",
+            "Meta",
+            "Shift"
+          ]
+        }
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.drag": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "from_ref": {
+        "type": "string"
+      },
+      "to_ref": {
+        "type": "string"
+      },
+      "from_x": {
+        "type": "number"
+      },
+      "from_y": {
+        "type": "number"
+      },
+      "to_x": {
+        "type": "number"
+      },
+      "to_y": {
+        "type": "number"
+      },
+      "steps": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "button": {
+        "type": "string",
+        "enum": [
+          "left",
+          "middle",
+          "right",
+          "back",
+          "forward"
+        ]
+      },
+      "modifiers": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "Alt",
+            "Control",
+            "Meta",
+            "Shift"
+          ]
+        }
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.scroll": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "x": {
+        "type": "number"
+      },
+      "y": {
+        "type": "number"
+      },
+      "delta_x": {
+        "type": "number"
+      },
+      "delta_y": {
+        "type": "number"
+      },
+      "modifiers": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "Alt",
+            "Control",
+            "Meta",
+            "Shift"
+          ]
+        }
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.fill": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "ref",
+      "text"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "text": {
+        "type": "string"
+      },
+      "clear": {
+        "type": "boolean"
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "composition",
+          "type",
+          "setter"
+        ]
+      },
+      "delay_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 500
+      },
+      "press_sequentially": {
+        "type": "boolean"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.insert_text": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "text"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "text": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.press_key": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "key"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "key": {
+        "type": "string"
+      },
+      "modifiers": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "Alt",
+            "Control",
+            "Meta",
+            "Shift"
+          ]
+        }
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.select_option": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "ref"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "value": {
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "index": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "values": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.batch": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "steps"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "steps": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "click",
+                "hover",
+                "drag",
+                "scroll",
+                "fill",
+                "insert_text",
+                "press_key",
+                "select_option",
+                "wait_for"
+              ]
+            },
+            "ref": {
+              "type": "string"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "from_ref": {
+              "type": "string"
+            },
+            "from_x": {
+              "type": "number"
+            },
+            "from_y": {
+              "type": "number"
+            },
+            "to_ref": {
+              "type": "string"
+            },
+            "to_x": {
+              "type": "number"
+            },
+            "to_y": {
+              "type": "number"
+            },
+            "delta_x": {
+              "type": "number"
+            },
+            "delta_y": {
+              "type": "number"
+            },
+            "button": {
+              "type": "string",
+              "enum": [
+                "left",
+                "middle",
+                "right",
+                "back",
+                "forward"
+              ]
+            },
+            "click_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "modifiers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Alt",
+                  "Control",
+                  "Meta",
+                  "Shift"
+                ]
+              }
+            },
+            "steps": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "text": {
+              "type": "string"
+            },
+            "clear": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "composition",
+                "type",
+                "setter"
+              ]
+            },
+            "delay_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 500
+            },
+            "press_sequentially": {
+              "type": "boolean"
+            },
+            "key": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "label": {
+              "type": "string"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "selector": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "loading",
+                "interactive",
+                "complete",
+                "load",
+                "attached",
+                "detached",
+                "visible",
+                "hidden",
+                "enabled",
+                "disabled",
+                "checked",
+                "editable"
+              ]
+            },
+            "url": {
+              "type": "string"
+            },
+            "url_pattern": {
+              "type": "string"
+            },
+            "match": {
+              "type": "string",
+              "enum": [
+                "glob",
+                "regex"
+              ]
+            },
+            "in": {
+              "type": "string"
+            },
+            "load": {
+              "type": "string",
+              "enum": [
+                "load",
+                "domcontentloaded",
+                "complete",
+                "interactive"
+              ]
+            },
+            "dialog": {
+              "type": "boolean"
+            },
+            "new_tab": {
+              "type": "boolean"
+            },
+            "download": {
+              "type": "boolean"
+            },
+            "network_idle_ms": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "any_of": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      },
+      "continue_on_error": {
+        "type": "boolean"
+      },
+      "snapshot_after": {
+        "type": "boolean"
+      },
+      "interactive_only": {
+        "type": "boolean"
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 120000
+      },
+      "deadline_ms": {
+        "type": "integer",
+        "minimum": 1,
+        "internal": true
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.inspect_secret_target": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "ref"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.fill_secret": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "ref"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "secret_ref": {
+        "type": "string"
+      },
+      "secret": {
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "env",
+              "file",
+              "keepassxc",
+              "totp",
+              "command"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string",
+            "enum": [
+              "password",
+              "username",
+              "totp"
+            ]
+          },
+          "entry": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "keyfile": {
+            "type": "string"
+          },
+          "keyfile_env": {
+            "type": "string"
+          },
+          "password_env": {
+            "type": "string"
+          },
+          "seed_env": {
+            "type": "string"
+          },
+          "argv": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "origins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "field": {
+        "type": "string",
+        "enum": [
+          "password",
+          "username",
+          "totp"
+        ]
+      },
+      "submit": {
+        "type": "boolean"
+      },
+      "target_nonce": {
+        "type": "string",
+        "internal": true
+      },
+      "expected_origin": {
+        "type": "string",
+        "internal": true
+      },
+      "secret_value": {
+        "type": "string",
+        "internal": true
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "input.fill_http_auth": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "secret_ref": {
+        "type": "string"
+      },
+      "secret": {
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "env",
+              "file",
+              "keepassxc",
+              "command"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "entry": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "keyfile_env": {
+            "type": "string"
+          },
+          "password_env": {
+            "type": "string"
+          },
+          "origins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "expected_origin": {
+        "type": "string",
+        "internal": true
+      },
+      "username": {
+        "type": "string",
+        "internal": true
+      },
+      "password": {
+        "type": "string",
+        "internal": true
+      },
+      "cancel": {
+        "type": "boolean"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "network.log": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "since_gen": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "filter": {
+        "type": "object",
+        "properties": {
+          "url_glob": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "document",
+                "subdocument",
+                "xhr",
+                "fetch",
+                "other"
+              ]
+            }
+          }
+        }
+      },
+      "include_bodies": {
+        "type": "boolean"
+      },
+      "max_entries": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "network.capture": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "url_glob": {
+        "type": "string"
+      },
+      "max_body_bytes": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "enabled": {
+        "type": "boolean"
+      },
+      "clear": {
+        "type": "boolean"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "network.body": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "id": {
+        "type": "string"
+      },
+      "max_bytes": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "console.log": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "since_gen": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "levels": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "log",
+            "info",
+            "warn",
+            "error",
+            "debug"
+          ]
+        }
+      },
+      "max_entries": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "page.snapshot": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "scope_ref": {
+        "type": "string"
+      },
+      "interactive_only": {
+        "type": "boolean"
+      },
+      "viewport_only": {
+        "type": "boolean"
+      },
+      "roles": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "fields": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "include_boxes": {
+        "type": "boolean"
+      },
+      "diff_from_gen": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "max_nodes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 3000
+      },
+      "max_bytes": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "format": {
+        "type": "string",
+        "enum": [
+          "json",
+          "compact"
+        ]
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "page.find": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "text": {
+        "type": "string"
+      },
+      "role": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "selector": {
+        "type": "string"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "page.extract": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "markdown",
+          "text",
+          "links",
+          "forms",
+          "tables",
+          "structured",
+          "all"
+        ]
+      },
+      "scope_ref": {
+        "type": "string"
+      },
+      "max_chars": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "mode_budgets": {
+        "type": "object"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "page.fetch": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "url"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "url": {
+        "type": "string"
+      },
+      "method": {
+        "type": "string",
+        "enum": [
+          "GET",
+          "HEAD",
+          "POST",
+          "PUT",
+          "PATCH",
+          "DELETE"
+        ]
+      },
+      "headers": {
+        "type": "object"
+      },
+      "body": {
+        "type": "string"
+      },
+      "cache": {
+        "type": "string",
+        "enum": [
+          "default",
+          "force-cache",
+          "no-cache",
+          "reload"
+        ]
+      },
+      "response_type": {
+        "type": "string",
+        "enum": [
+          "text",
+          "json",
+          "headers_only"
+        ]
+      },
+      "max_bytes": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "markdown",
+          "text",
+          "links",
+          "forms",
+          "tables",
+          "structured",
+          "all",
+          "raw"
+        ]
+      },
+      "format": {
+        "type": "string",
+        "enum": [
+          "extracted",
+          "raw"
+        ]
+      },
+      "max_chars": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "page.screenshot": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string"
+      },
+      "full_page": {
+        "type": "boolean"
+      },
+      "annotate": {
+        "type": "boolean"
+      },
+      "format": {
+        "type": "string",
+        "enum": [
+          "png",
+          "webp",
+          "jpeg"
+        ]
+      },
+      "quality": {
+        "type": "number",
+        "minimum": 0.1,
+        "maximum": 1
+      },
+      "max_width": {
+        "type": "integer",
+        "minimum": 16
+      },
+      "save_to": {
+        "type": "string",
+        "enum": [
+          "inline",
+          "download_root"
+        ]
+      },
+      "filename": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "page.save_pdf": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "path_in_download_root"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "path_in_download_root": {
+        "type": "string"
+      },
+      "print_backgrounds": {
+        "type": "boolean"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "page.wait_for": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "state": {
+        "type": "string",
+        "enum": [
+          "loading",
+          "interactive",
+          "complete",
+          "load",
+          "attached",
+          "detached",
+          "visible",
+          "hidden",
+          "enabled",
+          "disabled",
+          "checked",
+          "editable"
+        ]
+      },
+      "ref": {
+        "type": "string"
+      },
+      "selector": {
+        "type": "string"
+      },
+      "text": {
+        "type": "string"
+      },
+      "in": {
+        "type": "string"
+      },
+      "value": {
+        "type": "string"
+      },
+      "url": {
+        "type": "string"
+      },
+      "url_pattern": {
+        "type": "string"
+      },
+      "match": {
+        "type": "string",
+        "enum": [
+          "glob",
+          "regex"
+        ]
+      },
+      "load": {
+        "type": "string",
+        "enum": [
+          "load",
+          "domcontentloaded",
+          "complete",
+          "interactive"
+        ]
+      },
+      "network_idle_ms": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "dialog": {
+        "type": "boolean"
+      },
+      "new_tab": {
+        "type": "boolean"
+      },
+      "download": {
+        "type": "boolean"
+      },
+      "any_of": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "page.evaluate": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id",
+      "expression"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "expression": {
+        "type": "string"
+      },
+      "frame_ref": {
+        "type": "string"
+      },
+      "args": {
+        "type": "object"
+      },
+      "world": {
+        "type": "string",
+        "enum": [
+          "isolated",
+          "page"
+        ]
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 50,
+        "maximum": 30000
+      },
+      "max_result_bytes": {
+        "type": "integer",
+        "minimum": 64,
+        "maximum": 262144
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "auth": {
+    "session": false,
+    "required": [
+      "token"
+    ],
+    "properties": {
+      "token": {
+        "type": "string"
+      },
+      "client_name": {
+        "type": "string"
+      },
+      "client_id": {
+        "type": "string"
+      },
+      "protocol_version": {
+        "type": "string"
+      }
+    }
+  },
+  "agent.info": {
+    "session": false,
+    "required": [],
+    "properties": {}
+  },
+  "agent.health": {
+    "session": false,
+    "required": [],
+    "properties": {}
+  },
+  "brands.list": {
+    "session": false,
+    "required": [],
+    "properties": {}
+  },
+  "session.start": {
+    "session": false,
+    "required": [
+      "brand"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string"
+      },
+      "allowed_origins": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "extra_origins": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "extra_ttl": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "ttl_ms": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "ttl_s": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "idle_ttl_s": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "hard_ttl_s": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "orphan_grace_s": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "if_busy": {
+        "type": "string",
+        "enum": [
+          "error",
+          "wait",
+          "takeover"
+        ]
+      },
+      "wait_timeout_s": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "force": {
+        "type": "boolean"
+      },
+      "client_name": {
+        "type": "string"
+      },
+      "client_id": {
+        "type": "string"
+      },
+      "purpose": {
+        "type": "string"
+      },
+      "claim_shared_tabs": {
+        "type": "boolean"
+      },
+      "dialog_policy": {
+        "type": "object",
+        "properties": {
+          "alert": {
+            "type": "string",
+            "enum": [
+              "accept",
+              "report"
+            ]
+          },
+          "confirm": {
+            "type": "string",
+            "enum": [
+              "accept",
+              "dismiss",
+              "report"
+            ]
+          },
+          "beforeunload": {
+            "type": "string",
+            "enum": [
+              "accept",
+              "report"
+            ]
+          },
+          "prompt": {
+            "type": "string",
+            "enum": [
+              "report"
+            ]
+          }
+        }
+      },
+      "geo": {
+        "type": "object",
+        "properties": {
+          "lat": {
+            "type": "number",
+            "minimum": -90,
+            "maximum": 90
+          },
+          "lon": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180
+          },
+          "latitude": {
+            "type": "number",
+            "minimum": -90,
+            "maximum": 90
+          },
+          "longitude": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180
+          },
+          "accuracy": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 100000
+          }
+        }
+      },
+      "timezone": {
+        "type": "string"
+      },
+      "accept_language": {
+        "type": "string"
+      },
+      "viewport": {
+        "type": "object",
+        "properties": {
+          "width": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 16384
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 16384
+          },
+          "w": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 16384
+          },
+          "h": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 16384
+          }
+        }
+      },
+      "device": {
+        "type": "string",
+        "enum": [
+          "desktop",
+          "mobile"
+        ]
+      },
+      "user_agent": {
+        "type": "string"
+      },
+      "trace": {
+        "type": "boolean"
+      },
+      "on_error_screenshot": {
+        "type": "boolean"
+      }
+    }
+  },
+  "session.attach": {
+    "session": false,
+    "required": [
+      "session_id",
+      "session_token"
+    ],
+    "properties": {
+      "session_id": {
+        "type": "string"
+      },
+      "session_token": {
+        "type": "string"
+      }
+    }
+  },
+  "session.status": {
+    "session": true,
+    "required": [
+      "session_id"
+    ],
+    "properties": {
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "session.heartbeat": {
+    "session": true,
+    "required": [
+      "session_id"
+    ],
+    "properties": {
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "session.renew": {
+    "session": true,
+    "required": [
+      "session_id"
+    ],
+    "properties": {
+      "ttl_s": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 28800
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "session.stop": {
+    "session": true,
+    "required": [
+      "session_id"
+    ],
+    "properties": {
+      "keep_tabs": {
+        "type": "string",
+        "enum": [
+          "none",
+          "handed_off",
+          "all"
+        ]
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "session.force_stop": {
+    "session": false,
+    "required": [
+      "target_session_id"
+    ],
+    "properties": {
+      "target_session_id": {
+        "type": "string"
+      },
+      "keep_tabs": {
+        "type": "string",
+        "enum": [
+          "none",
+          "handed_off",
+          "all"
+        ]
+      }
+    }
+  },
+  "events.poll": {
+    "session": true,
+    "required": [
+      "session_id"
+    ],
+    "properties": {
+      "since": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "since_seq": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "max_events": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "tab.open": {
+    "session": true,
+    "required": [
+      "session_id",
+      "url"
+    ],
+    "properties": {
+      "url": {
+        "type": "string"
+      },
+      "viewport": {
+        "type": "object",
+        "required": [
+          "width",
+          "height"
+        ],
+        "properties": {
+          "width": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "block_media": {
+        "type": "boolean"
+      },
+      "wait_until": {
+        "type": "string",
+        "enum": [
+          "none",
+          "commit",
+          "domcontentloaded",
+          "load",
+          "networkidle"
+        ]
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "tab.list": {
+    "session": true,
+    "required": [
+      "session_id"
+    ],
+    "properties": {
+      "include_pool": {
+        "type": "boolean"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "tab.close": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "tab.claim": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "if_busy": {
+        "type": "string",
+        "enum": [
+          "error",
+          "wait",
+          "takeover"
+        ]
+      },
+      "wait_timeout_s": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "tab.release": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "to": {
+        "type": "string",
+        "enum": [
+          "brand",
+          "human"
+        ]
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "tab.navigate": {
+    "session": true,
+    "required": [
+      "session_id",
+      "tab_id"
+    ],
+    "properties": {
+      "tab_id": {
+        "type": "string"
+      },
+      "url": {
+        "type": "string"
+      },
+      "action": {
+        "type": "string",
+        "enum": [
+          "goto",
+          "back",
+          "forward",
+          "reload"
+        ]
+      },
+      "wait_until": {
+        "type": "string",
+        "enum": [
+          "none",
+          "commit",
+          "domcontentloaded",
+          "load",
+          "networkidle"
+        ]
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "beforeunload": {
+        "type": "string",
+        "enum": [
+          "accept",
+          "report"
+        ]
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
+  },
+  "brand.lock": {
+    "session": true,
+    "required": [
+      "session_id",
+      "name"
+    ],
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "action": {
+        "type": "string",
+        "enum": [
+          "acquire",
+          "release",
+          "renew"
+        ]
+      },
+      "ttl_s": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 300
+      },
+      "wait_timeout_s": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "session_id": {
+        "type": "string"
+      }
+    }
   }
 });
 
@@ -1420,6 +3872,174 @@ export const CONTRACT_ERROR_CATALOG = Object.freeze({
     "hint": "Create the template JSON under ~/.config/stratacat/brand-templates/<name>.json.",
     "description": "Requested brand template file was not found."
   },
+  "agent_not_allowed": {
+    "code": "agent_not_allowed",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 4,
+    "hint": "Enable agent automation on this brand in profile settings or via management brand.update.",
+    "description": "Agent automation is disabled for this brand profile."
+  },
+  "brand_unavailable": {
+    "code": "brand_unavailable",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 3,
+    "hint": "Ensure the target brand profile has an active container identity and retry.",
+    "description": "Brand profile container context is unavailable."
+  },
+  "session_inactive": {
+    "code": "session_inactive",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 3,
+    "hint": "Start a new session with session.start because the previous session is no longer active.",
+    "description": "Session is closed, stopped, or expired."
+  },
+  "tab_closed": {
+    "code": "tab_closed",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 5,
+    "hint": "Open a new tab with tab.open or list live tabs with tab.list.",
+    "description": "Target tab was closed while an operation was pending."
+  },
+  "connection_closed": {
+    "code": "connection_closed",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 3,
+    "hint": "Reconnect to the Stratacat socket and reattach with session.attach.",
+    "description": "IPC connection closed before the operation completed."
+  },
+  "lease_epoch_exhausted": {
+    "code": "lease_epoch_exhausted",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 3,
+    "hint": "Restart Stratacat to reset monotonic lease epochs.",
+    "description": "No safe lease epoch identifiers remain."
+  },
+  "asset_not_found": {
+    "code": "asset_not_found",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 2,
+    "hint": "Stage the file inside error.data.upload_root using file.stage before uploading.",
+    "description": "Referenced staged upload asset_id was not found in this session."
+  },
+  "asset_changed": {
+    "code": "asset_changed",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 5,
+    "hint": "Re-stage the file inside error.data.upload_root because its contents or inode changed.",
+    "description": "Staged file changed or disappeared before upload completed."
+  },
+  "auth_prompt_not_found": {
+    "code": "auth_prompt_not_found",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 5,
+    "hint": "Wait for an auth_required event or inspect session.status.blocked_prompts before calling input.fill_http_auth.",
+    "description": "No pending HTTP authentication challenge exists on this tab."
+  },
+  "auth_unavailable": {
+    "code": "auth_unavailable",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 5,
+    "hint": "Verify Gecko HTTP authentication manager availability and retry.",
+    "description": "HTTP authentication service is unavailable."
+  },
+  "auth_unsupported": {
+    "code": "auth_unsupported",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 4,
+    "hint": "Only HTTP Basic and Digest challenges can be filled via input.fill_http_auth.",
+    "description": "Requested authentication challenge type is not supported."
+  },
+  "handoff_failed": {
+    "code": "handoff_failed",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 7,
+    "hint": "Check handoff.status and retry handoff.request on a live tab.",
+    "description": "Human handoff could not be surfaced or completed."
+  },
+  "input_failed": {
+    "code": "input_failed",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 5,
+    "hint": "Re-snapshot the page and verify the target element is visible, enabled, and interactive.",
+    "description": "Synthetic input dispatch failed in the content process."
+  },
+  "backup_failed": {
+    "code": "backup_failed",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 1,
+    "hint": "Verify profile disk space and permissions before retrying catalog backup or restore.",
+    "description": "Catalog backup could not be written safely."
+  },
+  "secret_source_denied": {
+    "code": "secret_source_denied",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 4,
+    "hint": "Allow the secret source via operator env configuration (STRATACAT_SECRET_ENV_ALLOW, STRATACAT_SECRET_DIRS, or STRATACAT_SECRETS_FILE).",
+    "description": "Requested inline secret source is blocked by operator policy."
+  },
+  "secret_command_disabled": {
+    "code": "secret_command_disabled",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 4,
+    "hint": "Configure STRATACAT_SECRET_COMMAND_ALLOW to allowlisted executable basenames if command secret resolution is explicitly desired.",
+    "description": "Command-based secret resolution is disabled by default."
+  },
+  "storage_unavailable": {
+    "code": "storage_unavailable",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 5,
+    "hint": "Ensure the brand profile and origin storage backend are accessible and retry.",
+    "description": "Origin storage backend (localStorage or IndexedDB) is unavailable."
+  },
+  "unsupported_override": {
+    "code": "unsupported_override",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 2,
+    "hint": "Check supported session override fields and value formats.",
+    "description": "Requested per-session browser override is not supported."
+  },
+  "invalid_url": {
+    "code": "invalid_url",
+    "rpc_code": -32602,
+    "retryable": false,
+    "cli_exit": 2,
+    "hint": "Supply an absolute http://, https://, or about:blank URL without embedded credentials.",
+    "description": "Provided URL could not be parsed or uses a forbidden scheme."
+  },
+  "eval_error": {
+    "code": "eval_error",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 5,
+    "hint": "Fix the evaluated JavaScript expression or inspect the returned error message.",
+    "description": "Scoped JavaScript evaluation threw an exception."
+  },
+  "download_failed": {
+    "code": "download_failed",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 5,
+    "hint": "Inspect downloads.list for download failure details and verify download_root permissions.",
+    "description": "Agent download failed or could not be saved inside download_root."
+  },
   "internal_error": {
     "code": "internal_error",
     "rpc_code": -32603,
@@ -1437,6 +4057,213 @@ export const CONTRACT_CLI_EXIT_CODES = Object.freeze({
   "5": "stale_or_retryable",
   "6": "timeout",
   "7": "human_intervention_needed"
+});
+
+export const CONTRACT_MULTI_LABEL_PUBLIC_SUFFIXES = Object.freeze([
+  "ac.id",
+  "ac.il",
+  "ac.in",
+  "ac.jp",
+  "ac.kr",
+  "ac.nz",
+  "ac.th",
+  "ac.uk",
+  "ac.za",
+  "amazonaws.com",
+  "appspot.com",
+  "asn.au",
+  "azurewebsites.net",
+  "backblazeb2.com",
+  "bitbucket.io",
+  "blob.core.windows.net",
+  "blogspot.com",
+  "cloudfront.net",
+  "co.id",
+  "co.il",
+  "co.in",
+  "co.jp",
+  "co.kr",
+  "co.nz",
+  "co.th",
+  "co.uk",
+  "co.za",
+  "com.ar",
+  "com.au",
+  "com.br",
+  "com.cn",
+  "com.co",
+  "com.hk",
+  "com.mx",
+  "com.my",
+  "com.ph",
+  "com.pl",
+  "com.sg",
+  "com.tr",
+  "com.tw",
+  "com.ua",
+  "com.vn",
+  "digitaloceanspaces.com",
+  "ed.jp",
+  "edu.ar",
+  "edu.au",
+  "edu.br",
+  "edu.cn",
+  "edu.hk",
+  "edu.mx",
+  "edu.my",
+  "edu.sg",
+  "edu.tr",
+  "edu.tw",
+  "firebaseapp.com",
+  "firm.in",
+  "fly.dev",
+  "gen.in",
+  "github.io",
+  "gitlab.io",
+  "go.id",
+  "go.jp",
+  "go.kr",
+  "go.th",
+  "gob.ar",
+  "gob.mx",
+  "gov.au",
+  "gov.br",
+  "gov.cn",
+  "gov.co",
+  "gov.hk",
+  "gov.il",
+  "gov.in",
+  "gov.my",
+  "gov.ph",
+  "gov.pl",
+  "gov.sg",
+  "gov.tr",
+  "gov.tw",
+  "gov.ua",
+  "gov.uk",
+  "gov.vn",
+  "gov.za",
+  "govt.nz",
+  "gr.jp",
+  "herokuapp.com",
+  "id.au",
+  "ind.in",
+  "me.uk",
+  "myshopify.com",
+  "ne.jp",
+  "ne.kr",
+  "net.au",
+  "net.br",
+  "net.cn",
+  "net.hk",
+  "net.in",
+  "net.my",
+  "net.nz",
+  "net.pl",
+  "net.sg",
+  "net.tr",
+  "net.tw",
+  "net.ua",
+  "net.uk",
+  "net.za",
+  "netlify.app",
+  "ngrok-free.app",
+  "ngrok.io",
+  "nhs.uk",
+  "onrender.com",
+  "or.id",
+  "or.jp",
+  "or.kr",
+  "or.th",
+  "org.ar",
+  "org.au",
+  "org.br",
+  "org.cn",
+  "org.co",
+  "org.hk",
+  "org.il",
+  "org.in",
+  "org.mx",
+  "org.my",
+  "org.nz",
+  "org.ph",
+  "org.pl",
+  "org.sg",
+  "org.tr",
+  "org.tw",
+  "org.ua",
+  "org.uk",
+  "org.vn",
+  "org.za",
+  "pages.dev",
+  "police.uk",
+  "r2.dev",
+  "s3.amazonaws.com",
+  "sch.uk",
+  "shopify.com",
+  "storage.googleapis.com",
+  "trycloudflare.com",
+  "tumblr.com",
+  "vercel.app",
+  "web.app",
+  "wordpress.com",
+  "workers.dev"
+]);
+
+export const CONTRACT_KNOWN_EMBED_PATTERNS = Object.freeze([
+  "https://www.google.com/recaptcha/*",
+  "https://www.recaptcha.net/recaptcha/*",
+  "https://www.gstatic.com/recaptcha/*",
+  "https://hcaptcha.com/*",
+  "https://*.hcaptcha.com/*",
+  "https://challenges.cloudflare.com/*",
+  "https://js.stripe.com/*",
+  "https://hooks.stripe.com/*",
+  "https://m.stripe.network/*",
+  "https://checkout.stripe.com/*",
+  "https://accounts.google.com/*",
+  "https://appleid.apple.com/*",
+  "https://login.microsoftonline.com/*",
+  "https://login.live.com/*",
+  "https://maps.google.com/*",
+  "https://www.google.com/maps/*",
+  "https://www.openstreetmap.org/export/embed*",
+  "https://www.youtube.com/embed/*",
+  "https://www.youtube-nocookie.com/embed/*",
+  "https://player.vimeo.com/video/*"
+]);
+
+export const CONTRACT_SENSITIVE_KEY_SUBSTRINGS = Object.freeze([
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "passphrase",
+  "authorization",
+  "cookie",
+  "api_key",
+  "apikey",
+  "private_key",
+  "credential",
+  "session_token",
+  "auth_token"
+]);
+
+export const CONTRACT_SENSITIVE_HEADER_NAMES = Object.freeze([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "cookie2",
+  "set-cookie",
+  "set-cookie2",
+  "x-api-key",
+  "x-auth-token"
+]);
+
+export const CONTRACT_SENSITIVE_FIELD_PATTERNS = Object.freeze({
+  "sensitive_name_regex": "(?:passw|pwd|otp|2fa|two.?factor|cvv|cvc|csc|ssn|social.?sec|card.?num|credit.?card|secret|api.?key|token|(?:^|[_\\-\\s])pin(?:$|[_\\-\\s]))",
+  "cc_number_regex": "(?:cc-number|card.?num|credit.?card|cardnumber|pan\\b)",
+  "otp_field_regex": "(?:one-time-code|otp|2fa|two.?factor|totp|mfa)"
 });
 
 export function lookupErrorMeta(code) {

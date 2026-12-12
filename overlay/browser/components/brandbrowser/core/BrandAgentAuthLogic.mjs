@@ -1,8 +1,13 @@
+import { CONTRACT_SENSITIVE_KEY_SUBSTRINGS } from "./BrandAgentContract.generated.mjs";
+
 const encoder = new TextEncoder();
 
 export const VALID_CLIENT_SCOPES = Object.freeze(["read", "session", "management"]);
 
-const SENSITIVE_KEY_RE = /^(?:token|auth_token|session_token|secret_value|password|pass|username|user|cookie|authorization)$/iu;
+const SENSITIVE_KEY_RE = new RegExp(
+  `(?:${CONTRACT_SENSITIVE_KEY_SUBSTRINGS.map(s => s.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|")}|^pass$|^username$|^user$)`,
+  "iu",
+);
 const REDACTED_FILL_METHODS = new Set(["input.fill", "input.insert_text", "input.fill_secret", "input.fill_http_auth"]);
 
 /**
@@ -296,6 +301,8 @@ export function sanitizeAuditEntry({
       }
       if (params.secret_ref) {
         record.secret = `ref:${String(params.secret_ref)}`;
+      } else if (params.secret && typeof params.secret === "object" && typeof params.secret.source === "string") {
+        record.secret = `ref:inline:${String(params.secret.source)}`;
       }
     }
     if (method === "tab.navigate" || method === "tab.open" || method === "page.fetch") {
@@ -309,8 +316,12 @@ export function sanitizeAuditEntry({
     if (method === "page.evaluate" && typeof params.expression === "string") {
       record.expression = params.expression.slice(0, 512);
     }
-    // Never allow any sensitive field name to sneak onto the record.
+    // Never allow any sensitive field name to sneak onto the record (only the
+    // sanitized `ref:...` alias marker on `record.secret` is permitted).
     for (const key of Object.keys(record)) {
+      if (key === "secret" && typeof record[key] === "string" && record[key].startsWith("ref:")) {
+        continue;
+      }
       if (SENSITIVE_KEY_RE.test(key)) {
         delete record[key];
       }

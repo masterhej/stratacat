@@ -207,7 +207,7 @@ test("every advertised method accepts its documented parameter form", () => {
     "downloads.read": { ...session, id: "dl-1" },
     "page.wait_for": { ...tab, text: "Complete" },
     "dialog.handle": { ...tab, accept: false },
-    "handoff.request": { ...tab, reason: "Review before submitting", wait: true },
+    "handoff.request": { ...tab, reason: "review", message: "Review before submitting", wait: true },
     "handoff.status": { ...session, handoff_id: "ho-1" },
     "handoff.wait": { ...session, handoff_id: "ho-1" },
     "handoff.complete": { handoff_id: "ho-1" },
@@ -224,6 +224,16 @@ test("every advertised method accepts its documented parameter form", () => {
   assert.equal(validateRpcParams("file.upload", { ...target, path: "" }).ok, false);
   assert.ok(validateRpcParams("page.wait_for", { ...tab, state: "load" }).ok);
   assert.ok(validateRpcParams("page.wait_for", { ...tab, selector: "#submit", any_of: [{ text: "Done" }, { network_idle_ms: 500 }] }).ok);
+  // Phase R0 schema-driven reconciliation assertions:
+  assert.ok(validateRpcParams("brand.create", { template: "yelp-client" }).ok);
+  assert.equal(validateRpcParams("brand.create", {}).ok, false);
+  assert.ok(validateRpcParams("brand.storage.export", { brand: "Acme", origins: ["https://example.org"], kinds: ["localStorage", "indexedDB"], path: "/tmp/s.json" }).ok);
+  assert.equal(validateRpcParams("brand.storage.export", { brand: "Acme", origins: ["https://example.org"], kinds: ["bogus"], path: "/tmp/s.json" }).ok, false);
+  assert.ok(validateRpcParams("events.poll", { ...session, since: 5, max_events: 20 }).ok);
+  assert.ok(validateRpcParams("events.poll", { ...session, since_seq: 5, limit: 20 }).ok);
+  assert.equal(validateRpcParams("handoff.request", { ...tab, reason: "invalid_reason" }).ok, false);
+  assert.ok(validateRpcParams("input.fill_secret", { ...target, secret: { source: "env", name: "MY_PW", origins: ["https://example.org"] } }).ok);
+  assert.equal(validateRpcParams("input.fill_secret", { ...target, secret: { source: "bogus" } }).ok, false);
 });
 
 test("agent policy has a separate opt-in table with empty origins by default", () => {

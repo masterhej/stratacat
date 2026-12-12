@@ -3,72 +3,19 @@
 // *.example.com), curated third-party KNOWN_EMBEDS (subframe-only, NEVER DOM-accessible), and
 // strict public-suffix wildcard guards.
 
-const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
-  "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "nhs.uk", "police.uk", "sch.uk",
-  "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
-  "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp",
-  "com.br", "net.br", "org.br", "gov.br", "edu.br",
-  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-  "co.in", "net.in", "org.in", "gov.in", "ac.in", "firm.in", "gen.in", "ind.in",
-  "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
-  "com.mx", "org.mx", "gob.mx", "edu.mx",
-  "com.sg", "net.sg", "org.sg", "gov.sg", "edu.sg",
-  "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr",
-  "com.tw", "org.tw", "net.tw", "gov.tw", "edu.tw",
-  "com.hk", "org.hk", "net.hk", "gov.hk", "edu.hk",
-  "co.za", "org.za", "net.za", "gov.za", "ac.za",
-  "com.tr", "org.tr", "net.tr", "gov.tr", "edu.tr",
-  "com.ar", "org.ar", "gob.ar", "edu.ar",
-  "com.ua", "org.ua", "net.ua", "gov.ua",
-  "com.pl", "net.pl", "org.pl", "gov.pl",
-  "co.il", "org.il", "gov.il", "ac.il",
-  "co.id", "or.id", "go.id", "ac.id",
-  "com.my", "net.my", "org.my", "gov.my",
-  "com.ph", "org.ph", "gov.ph",
-  "com.vn", "org.vn", "gov.vn",
-  "com.co", "org.co", "gov.co",
-  "co.th", "or.th", "go.th", "ac.th",
-  // Shared multi-tenant hosting suffixes (PSL private section): never allow wildcarding all tenants.
-  "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
-  "herokuapp.com", "appspot.com", "amazonaws.com", "cloudfront.net", "azurewebsites.net",
-  "firebaseapp.com", "web.app", "fly.dev", "onrender.com", "ngrok.io", "ngrok-free.app",
-  "trycloudflare.com", "blogspot.com", "wordpress.com", "tumblr.com", "shopify.com",
-  "myshopify.com", "s3.amazonaws.com", "storage.googleapis.com",
-]);
+import {
+  CONTRACT_KNOWN_EMBED_PATTERNS,
+  CONTRACT_MULTI_LABEL_PUBLIC_SUFFIXES,
+} from "./BrandAgentContract.generated.mjs";
+
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set(CONTRACT_MULTI_LABEL_PUBLIC_SUFFIXES);
 
 /**
  * Curated subframe-only embed patterns enabled when `allow_known_embeds: true`.
  * Security invariant: these patterns permit iframe rendering (`TYPE_SUBDOCUMENT`),
  * NEVER top-level navigation and NEVER agent DOM refs or `page.evaluate`.
  */
-export const KNOWN_EMBED_PATTERNS = Object.freeze([
-  // reCAPTCHA
-  "https://www.google.com/recaptcha/*",
-  "https://www.recaptcha.net/recaptcha/*",
-  "https://www.gstatic.com/recaptcha/*",
-  // hCaptcha
-  "https://hcaptcha.com/*",
-  "https://*.hcaptcha.com/*",
-  // Cloudflare Turnstile
-  "https://challenges.cloudflare.com/*",
-  // Stripe Elements & 3DS
-  "https://js.stripe.com/*",
-  "https://hooks.stripe.com/*",
-  "https://m.stripe.network/*",
-  "https://checkout.stripe.com/*",
-  // OAuth / SSO sign-in frames
-  "https://accounts.google.com/*",
-  "https://appleid.apple.com/*",
-  "https://login.microsoftonline.com/*",
-  "https://login.live.com/*",
-  // Maps & Video embeds
-  "https://maps.google.com/*",
-  "https://www.google.com/maps/*",
-  "https://www.openstreetmap.org/export/embed*",
-  "https://www.youtube.com/embed/*",
-  "https://www.youtube-nocookie.com/embed/*",
-  "https://player.vimeo.com/video/*",
-]);
+export const KNOWN_EMBED_PATTERNS = CONTRACT_KNOWN_EMBED_PATTERNS;
 
 const VALID_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const IPV4_LIKE_RE = /^\d+(?:\.\d+){1,3}$/u;

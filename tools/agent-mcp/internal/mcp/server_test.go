@@ -329,14 +329,14 @@ func validateProperty(t *testing.T, path string, property browser.Property) {
 func TestOptimalToolContracts(t *testing.T) {
 	extract := expectTool(t, "extract", "page.extract", true, []string{"tab_id"}, map[string]string{
 		"tab_id": "string", "mode": "string", "scope_ref": "string", "max_chars": "integer",
-		"offset": "integer", "mode_budgets": "object",
+		"offset": "integer", "cursor": "integer", "mode_budgets": "object",
 	})
 	requireEnum(t, property(t, extract, "mode"), "markdown", "text", "links", "forms", "tables", "structured", "all")
 
 	fetch := expectTool(t, "brand_fetch", "page.fetch", true, []string{"tab_id", "url"}, map[string]string{
 		"tab_id": "string", "url": "string", "method": "string", "headers": "object", "body": "string",
 		"cache": "string", "response_type": "string", "max_bytes": "integer",
-		"mode": "string", "format": "string", "max_chars": "integer", "timeout_ms": "integer",
+		"mode": "string", "format": "string", "max_chars": "integer", "cursor": "integer", "timeout_ms": "integer",
 	})
 	requireEnum(t, property(t, fetch, "method"), "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
 	requireEnum(t, property(t, fetch, "cache"), "default", "force-cache", "no-cache", "reload")
@@ -362,8 +362,10 @@ func TestOptimalToolContracts(t *testing.T) {
 		"click_count": "integer", "modifiers": "array", "steps": "integer",
 		"text": "string", "clear": "boolean", "mode": "string", "delay_ms": "integer",
 		"press_sequentially": "boolean", "key": "string", "value": "string",
-		"values": "array", "label": "string", "index": "integer", "state": "string",
-		"url_pattern": "string", "timeout_ms": "integer",
+		"values": "array", "label": "string", "index": "integer", "selector": "string",
+		"state": "string", "url": "string", "url_pattern": "string", "match": "string",
+		"in": "string", "load": "string", "dialog": "boolean", "new_tab": "boolean",
+		"download": "boolean", "network_idle_ms": "integer", "any_of": "array", "timeout_ms": "integer",
 	}
 	if len(step.Properties) != len(stepTypes) {
 		t.Fatalf("batch step has %d properties, want %d: %v", len(step.Properties), len(stepTypes), step.Properties)
@@ -392,9 +394,31 @@ func TestOptimalToolContracts(t *testing.T) {
 	snapshot := expectTool(t, "snapshot", "page.snapshot", true, []string{"tab_id"}, map[string]string{
 		"tab_id": "string", "scope_ref": "string", "interactive_only": "boolean", "viewport_only": "boolean",
 		"roles": "array", "fields": "array", "include_boxes": "boolean", "diff_from_gen": "integer",
-		"format": "string", "max_nodes": "integer", "max_bytes": "integer",
+		"format": "string", "max_nodes": "integer", "max_bytes": "integer", "cursor": "integer",
 	})
 	requireEnum(t, property(t, snapshot, "format"), "json", "compact")
+
+	fillSecret, ok := browser.Lookup("fill_secret")
+	if !ok {
+		t.Fatal("missing fill_secret tool")
+	}
+	for _, internalField := range []string{"target_nonce", "expected_origin", "secret_value"} {
+		if _, leaked := fillSecret.InputSchema.Properties[internalField]; leaked {
+			t.Fatalf("fill_secret leaked internal wire field %q to public MCP schema", internalField)
+		}
+	}
+	if _, hasInline := fillSecret.InputSchema.Properties["secret"]; !hasInline {
+		t.Fatal("fill_secret missing inline secret descriptor property")
+	}
+	fillHttpAuth, ok := browser.Lookup("fill_http_auth")
+	if !ok {
+		t.Fatal("missing fill_http_auth tool")
+	}
+	for _, internalField := range []string{"expected_origin", "username", "password"} {
+		if _, leaked := fillHttpAuth.InputSchema.Properties[internalField]; leaked {
+			t.Fatalf("fill_http_auth leaked internal wire field %q to public MCP schema", internalField)
+		}
+	}
 
 	for name, fragments := range map[string][]string{
 		"extract":       {"prefer"},

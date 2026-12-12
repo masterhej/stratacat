@@ -11,15 +11,25 @@
       "description": "Click an element by ref or viewport coordinates without stealing OS focus; returns dialog_opened immediately if the click opens a modal dialog.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "ref": { "type": "string", "description": "Target element ref from snapshot or find." },
+        "ref": { "type": "string", "description": "Target element ref from snapshot or find.", "examples": ["@e4"] },
         "x": { "type": "number", "description": "Viewport X coordinate in CSS pixels (alternative to ref)." },
         "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels (alternative to ref)." },
-        "button": { "type": "string", "enum": ["left", "middle", "right"], "default": "left", "description": "Mouse button to click." },
-        "click_count": { "type": "integer", "default": 1, "description": "Number of consecutive clicks (e.g. 2 for double-click)." },
+        "button": { "type": "string", "enum": ["left", "middle", "right", "back", "forward"], "default": "left", "description": "Mouse button to click." },
+        "click_count": { "type": "integer", "default": 1, "minimum": 1, "description": "Number of consecutive clicks (e.g. 2 for double-click)." },
         "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during click." }
       },
       "required": ["tab_id"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "dialog": { "type": "object" },
+          "new_tabs": { "type": "array", "items": { "type": "object" } },
+          "challenge": { "type": "object" }
+        }
+      }
     },
     {
       "method": "input.hover",
@@ -33,10 +43,19 @@
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "ref": { "type": "string", "description": "Target element ref." },
         "x": { "type": "number", "description": "Viewport X coordinate in CSS pixels." },
-        "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels." }
+        "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels." },
+        "steps": { "type": "integer", "default": 1, "minimum": 1, "description": "Optional intermediate pointer move steps." },
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during hover." }
       },
       "required": ["tab_id"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "x": { "type": "number" },
+          "y": { "type": "number" }
+        }
+      }
     },
     {
       "method": "input.drag",
@@ -54,10 +73,17 @@
         "from_y": { "type": "number", "description": "Source viewport Y coordinate." },
         "to_x": { "type": "number", "description": "Destination viewport X coordinate." },
         "to_y": { "type": "number", "description": "Destination viewport Y coordinate." },
-        "steps": { "type": "integer", "default": 8, "description": "Intermediate pointer move steps." }
+        "steps": { "type": "integer", "default": 8, "minimum": 1, "description": "Intermediate pointer move steps." },
+        "button": { "type": "string", "enum": ["left", "middle", "right", "back", "forward"], "default": "left", "description": "Mouse button held during drag." },
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during drag." }
       },
       "required": ["tab_id"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" }
+        }
+      }
     },
     {
       "method": "input.scroll",
@@ -70,11 +96,21 @@
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "ref": { "type": "string", "description": "Optional scrollable container ref." },
+        "x": { "type": "number", "description": "Optional viewport X coordinate for wheel scroll." },
+        "y": { "type": "number", "description": "Optional viewport Y coordinate for wheel scroll." },
         "delta_x": { "type": "number", "default": 0, "description": "Horizontal scroll delta in pixels." },
-        "delta_y": { "type": "number", "default": 400, "description": "Vertical scroll delta in pixels." }
+        "delta_y": { "type": "number", "default": 400, "description": "Vertical scroll delta in pixels." },
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during scroll." }
       },
       "required": ["tab_id"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "scroll_x": { "type": "number" },
+          "scroll_y": { "type": "number" }
+        }
+      }
     },
     {
       "method": "input.fill",
@@ -87,15 +123,23 @@
       "description": "Fill a text, textarea, contenteditable, date, time, color, or range input; supports per-keystroke typing mode.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "ref": { "type": "string", "description": "Target input element ref." },
+        "ref": { "type": "string", "description": "Target input element ref.", "examples": ["@e8"] },
         "text": { "type": "string", "description": "Value to set or type into the input." },
         "clear": { "type": "boolean", "default": true, "description": "Clear existing content before entering text." },
         "mode": { "type": "string", "enum": ["auto", "composition", "type", "setter"], "default": "auto", "description": "Input dispatch strategy: 'type' emits per-key keydown/keyup events; 'setter' handles date/time/color/range." },
-        "delay_ms": { "type": "integer", "default": 0, "description": "Delay between keystrokes in milliseconds when mode='type'." },
+        "delay_ms": { "type": "integer", "default": 0, "minimum": 0, "maximum": 500, "description": "Delay between keystrokes in milliseconds when mode='type'." },
         "press_sequentially": { "type": "boolean", "default": false, "description": "Alias enabling per-keystroke typing events." }
       },
       "required": ["tab_id", "ref", "text"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "mode": { "type": "string" },
+          "length": { "type": "integer" },
+          "key_events": { "type": "integer" }
+        }
+      }
     },
     {
       "method": "input.insert_text",
@@ -112,7 +156,13 @@
         "text": { "type": "string", "description": "Text to insert." }
       },
       "required": ["tab_id", "text"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "length": { "type": "integer" }
+        }
+      }
     },
     {
       "method": "input.press_key",
@@ -125,11 +175,19 @@
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "ref": { "type": "string", "description": "Optional element ref to focus before pressing." },
-        "key": { "type": "string", "description": "Key name or combo string (e.g. 'Enter', 'ArrowDown', 'Control+A')." },
+        "key": { "type": "string", "description": "Key name or combo string (e.g. 'Enter', 'ArrowDown', 'Control+A').", "examples": ["Enter", "Control+A"] },
         "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Optional modifier keys held during press." }
       },
       "required": ["tab_id", "key"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "key": { "type": "string" },
+          "dialog": { "type": "object" },
+          "new_tabs": { "type": "array", "items": { "type": "object" } }
+        }
+      }
     },
     {
       "method": "input.select_option",
@@ -144,11 +202,17 @@
         "ref": { "type": "string", "description": "Target <select> element ref." },
         "value": { "type": "string", "description": "Option value attribute to select." },
         "label": { "type": "string", "description": "Option visible label text to select." },
-        "index": { "type": "integer", "description": "Zero-based option index to select." },
+        "index": { "type": "integer", "minimum": 0, "description": "Zero-based option index to select." },
         "values": { "type": "array", "items": { "type": "string" }, "description": "Multiple option values for multi-select elements." }
       },
       "required": ["tab_id", "ref"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "selected": { "type": "array", "items": { "type": "string" } }
+        }
+      }
     },
     {
       "method": "input.batch",
@@ -162,7 +226,9 @@
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "steps": {
           "type": "array",
-          "description": "Ordered list of { action, ...params } steps.",
+          "minItems": 1,
+          "maxItems": 20,
+          "description": "Ordered list of 1 to 20 { action, ...params } steps.",
           "items": {
             "type": "object",
             "required": ["action"],
@@ -180,32 +246,52 @@
               "delta_x": { "type": "number", "description": "Horizontal scroll delta." },
               "delta_y": { "type": "number", "description": "Vertical scroll delta." },
               "button": { "type": "string", "enum": ["left", "middle", "right", "back", "forward"], "description": "Mouse button." },
-              "click_count": { "type": "integer", "description": "Click repeat count." },
-              "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Modifier keys." },
-              "steps": { "type": "integer", "description": "Drag interpolation steps." },
-              "text": { "type": "string", "description": "Text to fill or insert." },
+              "click_count": { "type": "integer", "minimum": 1, "description": "Click repeat count." },
+              "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Modifier keys." },
+              "steps": { "type": "integer", "minimum": 1, "description": "Drag interpolation steps." },
+              "text": { "type": "string", "description": "Text to fill, insert, or wait for." },
               "clear": { "type": "boolean", "description": "Clear field before filling." },
               "mode": { "type": "string", "enum": ["auto", "composition", "type", "setter"], "description": "Fill dispatch mode." },
-              "delay_ms": { "type": "integer", "description": "Per-keystroke delay in ms when mode='type'." },
+              "delay_ms": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Per-keystroke delay in ms when mode='type'." },
               "press_sequentially": { "type": "boolean", "description": "Alias enabling per-keystroke typing." },
               "key": { "type": "string", "description": "Key name or combo." },
-              "value": { "type": "string", "description": "Option value." },
+              "value": { "type": "string", "description": "Option value or waited input value." },
               "values": { "type": "array", "items": { "type": "string" }, "description": "Option values." },
               "label": { "type": "string", "description": "Option label." },
-              "index": { "type": "integer", "description": "Option index." },
-              "state": { "type": "string", "description": "Wait condition state." },
-              "url_pattern": { "type": "string", "description": "URL wait pattern." },
-              "timeout_ms": { "type": "integer", "description": "Step timeout in milliseconds." }
+              "index": { "type": "integer", "minimum": 0, "description": "Option index." },
+              "selector": { "type": "string", "description": "CSS selector, text=..., or role=... matcher for wait_for." },
+              "state": { "type": "string", "enum": ["loading", "interactive", "complete", "load", "attached", "detached", "visible", "hidden", "enabled", "disabled", "checked", "editable"], "description": "Wait condition state." },
+              "url": { "type": "string", "description": "URL glob or regex pattern for wait_for." },
+              "url_pattern": { "type": "string", "description": "Legacy alias for url wait pattern." },
+              "match": { "type": "string", "enum": ["glob", "regex"], "description": "URL wait match mode." },
+              "in": { "type": "string", "description": "Scope ref or 'body' for text wait_for." },
+              "load": { "type": "string", "enum": ["load", "domcontentloaded", "complete", "interactive"], "description": "Document load lifecycle criterion for wait_for." },
+              "dialog": { "type": "boolean", "description": "Wait for modal dialog open." },
+              "new_tab": { "type": "boolean", "description": "Wait for popup/new tab open." },
+              "download": { "type": "boolean", "description": "Wait for agent download." },
+              "network_idle_ms": { "type": "integer", "minimum": 1, "description": "Network idle wait duration in ms." },
+              "any_of": { "type": "array", "items": { "type": "object" }, "description": "Disjunctive wait_for criteria." },
+              "timeout_ms": { "type": "integer", "minimum": 1, "description": "Step timeout in milliseconds." }
             }
           }
         },
         "continue_on_error": { "type": "boolean", "default": false, "description": "Continue remaining steps if one step fails." },
         "snapshot_after": { "type": "boolean", "default": false, "description": "Capture a snapshot after completing the batch." },
         "interactive_only": { "type": "boolean", "default": true, "description": "Filter post-batch snapshot to interactive controls." },
-        "timeout_ms": { "type": "integer", "default": 60000, "description": "Overall batch deadline in milliseconds." }
+        "timeout_ms": { "type": "integer", "default": 60000, "minimum": 1, "maximum": 120000, "description": "Overall batch deadline in milliseconds (max 120000)." },
+        "deadline_ms": { "type": "integer", "internal": true, "minimum": 1, "description": "Internal absolute epoch deadline computed by Go client." }
       },
       "required": ["tab_id", "steps"],
-      "outputSchema": { "type": "object" }
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "completed": { "type": "integer" },
+          "results": { "type": "array", "items": { "type": "object" } },
+          "snapshot": { "type": "object" },
+          "new_tabs": { "type": "array", "items": { "type": "object" } }
+        }
+      }
     },
     {
       "method": "input.inspect_secret_target",
@@ -213,6 +299,7 @@
       "lane": "mutation",
       "auth_tier": "session",
       "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": false },
       "description": "Internal phase-1 check for fill_secret: returns target origin, input sensitivity, and a one-shot 128-bit target_nonce bound to (tab_id, ref, innerWindowId, origin).",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
@@ -238,16 +325,35 @@
       "session": true,
       "sensitive_fields": ["secret_value"],
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
-      "description": "Fill an input from an operator-configured secret alias (env, confined file, KeePassXC, or TOTP) without exposing the credential value to the model or logs.",
+      "description": "Fill an input from an operator-configured secret alias or allowlisted local secret source (env, confined file, KeePassXC, TOTP, or opt-in command) without exposing the credential value to the model or logs.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "ref": { "type": "string", "description": "Target input ref." },
-        "secret_ref": { "type": "string", "description": "Operator-configured secret alias from ~/.config/stratacat/secrets.json (e.g. 'acme/yelp')." },
+        "ref": { "type": "string", "description": "Target input ref.", "examples": ["@e12"] },
+        "secret_ref": { "type": "string", "description": "Operator-configured secret alias from ~/.config/stratacat/secrets.json (e.g. 'acme/yelp').", "examples": ["acme/yelp"] },
+        "secret": {
+          "type": "object",
+          "description": "Inline local secret source descriptor resolved inside the bot process (requires operator allowlist env configuration).",
+          "properties": {
+            "source": { "type": "string", "enum": ["env", "file", "keepassxc", "totp", "command"], "description": "Local secret backend." },
+            "name": { "type": "string", "description": "Environment variable name when source='env' (must match STRATACAT_SECRET_ENV_ALLOW)." },
+            "path": { "type": "string", "description": "File path under STRATACAT_SECRET_DIRS when source='file'." },
+            "field": { "type": "string", "enum": ["password", "username", "totp"], "description": "Field to extract from JSON/KV file or KeePassXC entry." },
+            "entry": { "type": "string", "description": "KeePassXC entry path (e.g. 'Stratacat/<brand>/<site>')." },
+            "database": { "type": "string", "description": "Optional KeePassXC .kdbx path (defaults to STRATACAT_KEEPASSXC_DB)." },
+            "keyfile": { "type": "string", "description": "Optional KeePassXC keyfile path." },
+            "keyfile_env": { "type": "string", "description": "Optional env var holding KeePassXC keyfile path." },
+            "password_env": { "type": "string", "description": "Optional env var holding KeePassXC database master password." },
+            "seed_env": { "type": "string", "description": "Env var holding base32 TOTP seed when source='totp'." },
+            "argv": { "type": "array", "items": { "type": "string" }, "description": "Argv vector when source='command' (disabled unless STRATACAT_SECRET_COMMAND_ALLOW explicitly permits executable)." },
+            "origins": { "type": "array", "items": { "type": "string" }, "description": "Allowed target origins for this secret (required unless provided by secrets.json)." }
+          },
+          "required": ["source"]
+        },
         "field": { "type": "string", "enum": ["password", "username", "totp"], "default": "password", "description": "Secret field to resolve and fill." },
         "submit": { "type": "boolean", "default": false, "description": "Press Enter after filling the secret." },
-        "target_nonce": { "type": "string", "description": "Internal one-shot nonce verified by Gecko before filling." },
-        "expected_origin": { "type": "string", "description": "Internal origin assertion verified atomically before filling." },
-        "secret_value": { "type": "string", "description": "Internal resolved credential value supplied only by the local secret broker (redacted everywhere)." }
+        "target_nonce": { "type": "string", "internal": true, "description": "Internal one-shot nonce verified by Gecko before filling." },
+        "expected_origin": { "type": "string", "internal": true, "description": "Internal origin assertion verified atomically before filling." },
+        "secret_value": { "type": "string", "internal": true, "description": "Internal resolved credential value supplied only by the local secret broker (redacted everywhere)." }
       },
       "required": ["tab_id", "ref"],
       "outputSchema": {
@@ -267,13 +373,27 @@
       "session": true,
       "sensitive_fields": ["username", "password"],
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
-      "description": "Resolve a pending HTTP Basic/Digest auth challenge on an agent tab using a configured secret alias without exposing credentials in logs.",
+      "description": "Resolve a pending HTTP Basic/Digest auth challenge on an agent tab using a configured secret alias or local secret source without exposing credentials in logs.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "secret_ref": { "type": "string", "description": "Operator-configured secret alias providing username and password." },
-        "expected_origin": { "type": "string", "description": "Internal origin assertion verified before submitting broker-resolved HTTP auth credentials." },
-        "username": { "type": "string", "description": "Internal broker-resolved username (redacted)." },
-        "password": { "type": "string", "description": "Internal broker-resolved password (redacted)." },
+        "secret": {
+          "type": "object",
+          "description": "Optional inline secret source descriptor providing username and password.",
+          "properties": {
+            "source": { "type": "string", "enum": ["env", "file", "keepassxc", "command"], "description": "Local secret backend." },
+            "path": { "type": "string", "description": "File path under STRATACAT_SECRET_DIRS when source='file'." },
+            "entry": { "type": "string", "description": "KeePassXC entry path." },
+            "database": { "type": "string", "description": "Optional KeePassXC .kdbx path." },
+            "keyfile_env": { "type": "string", "description": "Optional env var holding KeePassXC keyfile path." },
+            "password_env": { "type": "string", "description": "Optional env var holding KeePassXC master password." },
+            "origins": { "type": "array", "items": { "type": "string" }, "description": "Allowed challenge origins for this secret." }
+          },
+          "required": ["source"]
+        },
+        "expected_origin": { "type": "string", "internal": true, "description": "Internal origin assertion verified before submitting broker-resolved HTTP auth credentials." },
+        "username": { "type": "string", "internal": true, "description": "Internal broker-resolved username (redacted)." },
+        "password": { "type": "string", "internal": true, "description": "Internal broker-resolved password (redacted)." },
         "cancel": { "type": "boolean", "default": false, "description": "Cancel the HTTP auth prompt instead of submitting credentials." }
       },
       "required": ["tab_id"],

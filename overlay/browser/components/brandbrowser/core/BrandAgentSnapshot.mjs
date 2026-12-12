@@ -2,6 +2,8 @@
 // direct input validation, and extract paging helpers for Stratacat Agent v1.2
 // (#20, #21, #22, #24, #38, #41, #42, #45).
 
+import { CONTRACT_SENSITIVE_FIELD_PATTERNS } from "./BrandAgentContract.generated.mjs";
+
 const encoder = new TextEncoder();
 
 export const DIRECT_VALUE_INPUT_TYPES = Object.freeze(new Set([
@@ -14,10 +16,9 @@ export const DIRECT_VALUE_INPUT_TYPES = Object.freeze(new Set([
   "range",
 ]));
 
-const SENSITIVE_NAME_RE =
-  /(?:passw|pwd|otp|2fa|two.?factor|cvv|cvc|csc|ssn|social.?sec|card.?num|credit.?card|secret|api.?key|token|(?:^|[_\-\s])pin(?:$|[_\-\s]))/iu;
-const CC_NUMBER_RE = /(?:cc-number|card.?num|credit.?card|cardnumber|pan\b)/iu;
-const OTP_FIELD_RE = /(?:one-time-code|otp|2fa|two.?factor|totp|mfa)/iu;
+const SENSITIVE_NAME_RE = new RegExp(CONTRACT_SENSITIVE_FIELD_PATTERNS.sensitive_name_regex, "iu");
+const CC_NUMBER_RE = new RegExp(CONTRACT_SENSITIVE_FIELD_PATTERNS.cc_number_regex, "iu");
+const OTP_FIELD_RE = new RegExp(CONTRACT_SENSITIVE_FIELD_PATTERNS.otp_field_regex, "iu");
 
 /**
  * Classify whether a form control carries sensitive data (#24).

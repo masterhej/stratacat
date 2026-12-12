@@ -2,9 +2,11 @@ import {
   CONTRACT_CONTROL_LANE_METHODS,
   CONTRACT_ERROR_CATALOG,
   CONTRACT_METHOD_META,
+  CONTRACT_METHOD_SCHEMAS,
   CONTRACT_OBSERVER_LANE_METHODS,
   CONTRACT_PROTOCOL_VERSION,
   CONTRACT_RPC_METHODS,
+  CONTRACT_SERVER_VERSION,
   lookupErrorMeta as lookupContractErrorMeta,
 } from "./BrandAgentContract.generated.mjs";
 import {
@@ -32,6 +34,7 @@ export {
 };
 
 export const AGENT_PROTOCOL_VERSION = CONTRACT_PROTOCOL_VERSION;
+export const AGENT_SERVER_VERSION = CONTRACT_SERVER_VERSION;
 export const AGENT_SOCKET_MAX_PATH_BYTES = 103;
 export const AGENT_SOCKET_PATH_BUDGET = 28;
 export const DEFAULT_NDJSON_MAX_LINE_BYTES = 1024 * 1024;
@@ -494,6 +497,11 @@ const ELEMENT_WAIT_STATES = [
   "attached", "detached", "visible", "hidden", "enabled", "disabled", "checked", "editable",
 ];
 
+const ALLOW_EMPTY_REQUIRED_STRINGS = new Set([
+  "input.fill:text",
+  "input.insert_text:text",
+]);
+
 const BATCH_PARAMETERS = new Map(Object.entries({
   click: ["ref", "x", "y", "button", "click_count", "modifiers"],
   hover: ["ref", "x", "y", "steps", "modifiers"],
@@ -503,18 +511,92 @@ const BATCH_PARAMETERS = new Map(Object.entries({
   insert_text: ["ref", "text"],
   press_key: ["ref", "key", "modifiers"],
   select_option: ["ref", "value", "values", "label", "index"],
-  wait_for: ["ref", "selector", "state", "text", "url", "url_pattern", "value", "network_idle_ms", "any_of", "timeout_ms"],
+  wait_for: [
+    "ref", "selector", "state", "text", "in", "url", "url_pattern", "match",
+    "value", "load", "dialog", "new_tab", "download", "network_idle_ms", "any_of", "timeout_ms",
+  ],
 }));
 
-function optionalChoice(params, key, choices, errors) {
-  if (params[key] != null && !choices.includes(params[key])) {
-    errors.push(`${key} must be one of ${choices.join(", ")}`);
+function validateSchemaProperty(key, value, spec, errors, { allowEmptyString = false } = {}) {
+  if (value === null || value === undefined) {
+    return;
   }
-}
-
-function optionalBoolean(params, key, errors) {
-  if (params[key] != null && typeof params[key] !== "boolean") {
-    errors.push(`${key} must be a boolean`);
+  if (key === "modifiers" && Number.isSafeInteger(value)) {
+    return;
+  }
+  const expectedType = spec?.type;
+  if (expectedType === "string") {
+    if (typeof value !== "string") {
+      errors.push(`${key} must be a string`);
+      return;
+    }
+    if (spec.enum && !spec.enum.includes(value)) {
+      errors.push(`${key} must be one of ${spec.enum.join(", ")}`);
+    }
+    return;
+  }
+  if (expectedType === "boolean") {
+    if (typeof value !== "boolean") {
+      errors.push(`${key} must be a boolean`);
+    }
+    return;
+  }
+  if (expectedType === "integer" || expectedType === "number") {
+    const isInt = expectedType === "integer";
+    if (
+      typeof value !== "number" ||
+      !Number.isFinite(value) ||
+      (isInt && !Number.isSafeInteger(value))
+    ) {
+      errors.push(`${key} must be a${isInt ? "n integer" : " number"}`);
+      return;
+    }
+    if (spec.minimum !== undefined && value < spec.minimum) {
+      errors.push(`${key} must be >= ${spec.minimum}`);
+    }
+    if (spec.maximum !== undefined && value > spec.maximum) {
+      errors.push(`${key} must be <= ${spec.maximum}`);
+    }
+    return;
+  }
+  if (expectedType === "array") {
+    if (!Array.isArray(value)) {
+      errors.push(`${key} must be an array`);
+      return;
+    }
+    if (spec.minItems !== undefined && value.length < spec.minItems) {
+      errors.push(`${key} must contain at least ${spec.minItems} item(s)`);
+    }
+    if (spec.maxItems !== undefined && value.length > spec.maxItems) {
+      errors.push(`${key} cannot exceed ${spec.maxItems} item(s)`);
+    }
+    if (spec.items) {
+      for (let i = 0; i < value.length; i++) {
+        validateSchemaProperty(`${key}[${i}]`, value[i], spec.items, errors, { allowEmptyString });
+      }
+    }
+    return;
+  }
+  if (expectedType === "object") {
+    if (!isObject(value)) {
+      errors.push(`${key} must be an object`);
+      return;
+    }
+    if (Array.isArray(spec.required)) {
+      for (const reqKey of spec.required) {
+        const subVal = value[reqKey];
+        if (subVal === null || subVal === undefined || (spec.properties?.[reqKey]?.type === "string" && subVal === "")) {
+          errors.push(`${key}.${reqKey} is required`);
+        }
+      }
+    }
+    if (spec.properties) {
+      for (const [subKey, subSpec] of Object.entries(spec.properties)) {
+        if (Object.hasOwn(value, subKey)) {
+          validateSchemaProperty(`${key}.${subKey}`, value[subKey], subSpec, errors);
+        }
+      }
+    }
   }
 }
 
@@ -532,29 +614,12 @@ function validateBatchStep(step, target, errors) {
   }
   const method = action === "wait_for" ? "page.wait_for" : "input." + action;
   errors.push(...validateRpcParams(method, { ...params, ...target }).errors);
-  for (const key of ["x", "y", "from_x", "from_y", "to_x", "to_y", "delta_x", "delta_y"]) {
-    optionalNumber(params, key, errors);
-  }
-  for (const key of ["steps", "click_count", "index"]) {
-    optionalNumber(params, key, errors, { integer: true, min: key === "index" ? 0 : 1 });
-  }
-  optionalBoolean(params, "clear", errors);
-  optionalChoice(params, "button", ["left", "middle", "right", "back", "forward"], errors);
-  optionalString(params, "label", errors);
-  optionalString(params, "value", errors);
-  if (params.values != null && (!Array.isArray(params.values) || params.values.some(v => typeof v !== "string"))) {
-    errors.push("values must be an array of strings");
-  }
-  if (params.modifiers != null && !Number.isSafeInteger(params.modifiers) &&
-      !(Array.isArray(params.modifiers) && params.modifiers.every(v => typeof v === "string"))) {
-    errors.push("invalid modifiers");
-  }
 }
 
 function validateWaitCriteria(params, errors, label = "", depth = 0) {
   const {
     ref, state, text, url, url_pattern, value, selector, network_idle_ms, any_of,
-    load, dialog, new_tab, download, match,
+    load, dialog, new_tab, download,
   } = params;
   if ([ref, state, text, url, url_pattern, value, selector, network_idle_ms, any_of,
     load, dialog, new_tab, download].every(criterion => criterion == null)) {
@@ -566,11 +631,17 @@ function validateWaitCriteria(params, errors, label = "", depth = 0) {
     }
   }
   optionalString(params, "value", errors);
-  optionalChoice(params, "match", ["glob", "regex"], errors);
-  optionalChoice(params, "load", ["load", "domcontentloaded", "complete", "interactive"], errors);
-  optionalBoolean(params, "dialog", errors);
-  optionalBoolean(params, "new_tab", errors);
-  optionalBoolean(params, "download", errors);
+  if (params.match != null && !["glob", "regex"].includes(params.match)) {
+    errors.push("match must be one of glob, regex");
+  }
+  if (params.load != null && !["load", "domcontentloaded", "complete", "interactive"].includes(params.load)) {
+    errors.push("load must be one of load, domcontentloaded, complete, interactive");
+  }
+  for (const bKey of ["dialog", "new_tab", "download"]) {
+    if (params[bKey] != null && typeof params[bKey] !== "boolean") {
+      errors.push(`${bKey} must be a boolean`);
+    }
+  }
   if (params.in != null && params.in !== "body" && !parseFrameRef(params.in)) {
     errors.push("in must be 'body' or a frame-qualified element reference");
   }
@@ -598,19 +669,14 @@ function validateWaitCriteria(params, errors, label = "", depth = 0) {
   }
 }
 
-function validateFetch(params, errors) {
+function validateFetchSemantic(params, errors) {
   const url = parseUrl(params.url);
   if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) {
     errors.push("url must be an absolute HTTP(S) URL without userinfo");
   }
-  optionalChoice(params, "method", ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], errors);
-  optionalChoice(params, "cache", ["default", "force-cache", "no-cache", "reload"], errors);
-  optionalChoice(params, "response_type", ["text", "json", "headers_only"], errors);
-  optionalString(params, "body", errors);
   if (params.body != null && ["GET", "HEAD"].includes(params.method ?? "GET")) {
     errors.push("GET and HEAD cannot have a body");
   }
-  optionalNumber(params, "max_bytes", errors, { integer: true, min: 1 });
   if (params.headers != null && (!isObject(params.headers) || Object.entries(params.headers).some(([name, value]) =>
     !/^[!#$%&'*+.^_`|~a-z0-9-]+$/iu.test(name) ||
     /^(?:cookie2?$|set-cookie2?$|host$|origin$|referer$|proxy-|sec-)/iu.test(name) ||
@@ -619,537 +685,159 @@ function validateFetch(params, errors) {
   }
 }
 
+const SEMANTIC_VALIDATORS = Object.freeze({
+  "session.start"(params, errors) {
+    if (params.geo != null && isObject(params.geo)) {
+      const lat = params.geo.lat ?? params.geo.latitude;
+      const lon = params.geo.lon ?? params.geo.longitude;
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+        errors.push("geo.lat must be a number between -90 and 90");
+      }
+      if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+        errors.push("geo.lon must be a number between -180 and 180");
+      }
+    }
+    if (params.viewport != null && isObject(params.viewport)) {
+      const vw = params.viewport.width ?? params.viewport.w;
+      const vh = params.viewport.height ?? params.viewport.h;
+      if (!Number.isInteger(vw) || vw < 100 || vw > 16384 || !Number.isInteger(vh) || vh < 100 || vh > 16384) {
+        errors.push("viewport width and height must be integers between 100 and 16384");
+      }
+    }
+  },
+  "tab.navigate"(params, errors) {
+    if ((params.action ?? "goto") === "goto") {
+      requireString(params, "url", errors);
+    }
+  },
+  "page.find"(params, errors) {
+    if (![params.text, params.role, params.name, params.selector].some(v => typeof v === "string" && v.trim().length > 0)) {
+      errors.push("page.find requires at least one non-empty text, role, name, or selector");
+    }
+  },
+  "page.fetch": validateFetchSemantic,
+  "page.wait_for"(params, errors) {
+    validateWaitCriteria(params, errors);
+  },
+  "page.evaluate"(params, errors) {
+    if (params.frame_ref != null && !parseFrameRef(params.frame_ref)) {
+      errors.push("frame_ref must be a frame-qualified element reference");
+    }
+    if (isObject(params.args) && params.args.ref != null && !parseFrameRef(params.args.ref)) {
+      errors.push("args.ref must be a frame-qualified element reference");
+    }
+  },
+  "input.click"(params, errors) {
+    if (params.ref == null && (!Number.isFinite(params.x) || !Number.isFinite(params.y))) {
+      errors.push("a ref or x/y coordinates are required");
+    }
+  },
+  "input.hover"(params, errors) {
+    if (params.ref == null && (!Number.isFinite(params.x) || !Number.isFinite(params.y))) {
+      errors.push("a ref or x/y coordinates are required");
+    }
+  },
+  "input.scroll"(params, errors) {
+    if ((params.x != null || params.y != null) && (!Number.isFinite(params.x) || !Number.isFinite(params.y))) {
+      errors.push("scroll coordinates must include finite x and y");
+    }
+  },
+  "input.drag"(params, errors) {
+    if (params.from_ref == null && (!Number.isFinite(params.from_x) || !Number.isFinite(params.from_y))) {
+      errors.push("from_ref or from_x/from_y are required");
+    }
+    if (params.to_ref == null && (!Number.isFinite(params.to_x) || !Number.isFinite(params.to_y))) {
+      errors.push("to_ref or to_x/to_y are required");
+    }
+  },
+  "input.select_option"(params, errors) {
+    if ([params.value, params.label, params.index, params.values].every(v => v == null)) {
+      errors.push("option selector is required");
+    }
+  },
+  "input.batch"(params, errors) {
+    if (Array.isArray(params.steps)) {
+      const target = { session_id: params.session_id, tab_id: params.tab_id };
+      for (const step of params.steps) {
+        validateBatchStep(step, target, errors);
+      }
+    }
+  },
+  "file.upload"(params, errors) {
+    const hasSinglePath = typeof params.path === "string" && params.path.length > 0;
+    if (params.path != null && !hasSinglePath) {
+      errors.push("path must be a non-empty string");
+    }
+    if (!hasSinglePath && ![params.paths, params.asset_ids].some(items => Array.isArray(items) && items.length)) {
+      errors.push("path, paths, or asset_ids are required");
+    }
+    for (const items of [params.paths, params.asset_ids]) {
+      if (items != null && (!Array.isArray(items) || items.some(item => typeof item !== "string" || !item))) {
+        errors.push("upload paths and asset IDs must be arrays of non-empty strings");
+      }
+    }
+  },
+  "brand.create"(params, errors) {
+    const hasName = typeof params.name === "string" && params.name.trim().length > 0;
+    const hasTemplate = typeof params.template === "string" && params.template.trim().length > 0;
+    if (!hasName && !hasTemplate) {
+      errors.push("brand.create requires name or template");
+    }
+  },
+  "brand.storage.export"(params, errors) {
+    if (Array.isArray(params.origins) && params.origins.some(o => typeof o !== "string" || !o.trim())) {
+      errors.push("origins must be an array of non-empty strings");
+    }
+  },
+});
+
 export function validateRpcParams(method, params = {}) {
   const errors = [];
   if (!isObject(params)) {
     return { ok: false, errors: ["params must be an object"] };
+  }
+  const schema = CONTRACT_METHOD_SCHEMAS[method];
+  if (!schema) {
+    return { ok: false, errors: [`unknown method: ${String(method)}`] };
   }
   for (const key of ["ref", "scope_ref", "from_ref", "to_ref"]) {
     if (params[key] != null && !parseFrameRef(params[key])) {
       errors.push(`${key} must be a frame-qualified element reference`);
     }
   }
-  switch (method) {
-    case "auth":
-      requireString(params, "token", errors);
-      break;
-    case "brands.list":
-      break;
-    case "session.start":
-      requireString(params, "brand", errors);
-      if (
-        params.allowed_origins != null &&
-        (!Array.isArray(params.allowed_origins) ||
-          params.allowed_origins.some((origin) => typeof origin !== "string"))
-      ) {
-        errors.push("allowed_origins must be an array of strings");
-      }
-      if (
-        params.extra_origins != null &&
-        (!Array.isArray(params.extra_origins) ||
-          params.extra_origins.some((origin) => typeof origin !== "string"))
-      ) {
-        errors.push("extra_origins must be an array of strings");
-      }
-      optionalNumber(params, "extra_ttl", errors, { min: 1, integer: true });
-      optionalNumber(params, "ttl_ms", errors, { min: 1, integer: true });
-      optionalNumber(params, "ttl_s", errors, { min: 1, integer: true });
-      optionalNumber(params, "idle_ttl_s", errors, { min: 1, integer: true });
-      optionalNumber(params, "hard_ttl_s", errors, { min: 1, integer: true });
-      optionalNumber(params, "orphan_grace_s", errors, { min: 1, integer: true });
-      optionalNumber(params, "wait_timeout_s", errors, { min: 1, integer: true });
-      optionalString(params, "client_name", errors);
-      optionalString(params, "client_id", errors);
-      optionalString(params, "purpose", errors);
-      optionalChoice(params, "if_busy", ["error", "wait", "takeover"], errors);
-      optionalBoolean(params, "force", errors);
-      optionalBoolean(params, "trace", errors);
-      optionalBoolean(params, "on_error_screenshot", errors);
-      optionalChoice(params, "device", ["desktop", "mobile"], errors);
-      optionalString(params, "timezone", errors);
-      optionalString(params, "accept_language", errors);
-      optionalString(params, "user_agent", errors);
-      if (params.geo != null) {
-        if (!isObject(params.geo)) {
-          errors.push("geo must be an object");
-        } else {
-          const lat = params.geo.lat ?? params.geo.latitude;
-          const lon = params.geo.lon ?? params.geo.longitude;
-          if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
-            errors.push("geo.lat must be a number between -90 and 90");
-          }
-          if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
-            errors.push("geo.lon must be a number between -180 and 180");
-          }
-          optionalNumber(params.geo, "accuracy", errors, { min: 1, max: 100000 });
-        }
-      }
-      if (params.viewport != null) {
-        if (!isObject(params.viewport)) {
-          errors.push("viewport must be an object");
-        } else {
-          const vw = params.viewport.width ?? params.viewport.w;
-          const vh = params.viewport.height ?? params.viewport.h;
-          if (!Number.isInteger(vw) || vw < 100 || vw > 16384 || !Number.isInteger(vh) || vh < 100 || vh > 16384) {
-            errors.push("viewport width and height must be integers between 100 and 16384");
-          }
-        }
-      }
-      if (params.dialog_policy != null) {
-        if (!isObject(params.dialog_policy)) {
-          errors.push("dialog_policy must be an object");
-        } else {
-          optionalChoice(params.dialog_policy, "alert", ["accept", "report"], errors);
-          optionalChoice(params.dialog_policy, "confirm", ["accept", "dismiss", "report"], errors);
-          optionalChoice(params.dialog_policy, "beforeunload", ["accept", "report"], errors);
-          optionalChoice(params.dialog_policy, "prompt", ["report"], errors);
-        }
-      }
-      break;
-    case "session.status":
-      requireString(params, "session_id", errors);
-      break;
-    case "session.stop":
-      requireString(params, "session_id", errors);
-      optionalChoice(params, "keep_tabs", ["none", "handed_off", "all"], errors);
-      break;
-    case "tab.list":
-      requireString(params, "session_id", errors);
-      optionalBoolean(params, "include_pool", errors);
-      break;
-    case "tab.open":
-      requireString(params, "session_id", errors);
-      requireString(params, "url", errors);
-      optionalBoolean(params, "block_media", errors);
-      optionalChoice(params, "wait_until", ["none", "commit", "domcontentloaded", "load", "networkidle"], errors);
-      optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
-      if (params.viewport != null) {
-        if (!isObject(params.viewport)) {
-          errors.push("viewport must be an object");
-        } else {
-          optionalNumber(params.viewport, "width", errors, { min: 1, integer: true });
-          optionalNumber(params.viewport, "height", errors, { min: 1, integer: true });
-        }
-      }
-      break;
-    case "tab.release":
-      validateSessionAndTab(params, errors, { tab: true });
-      optionalChoice(params, "to", ["brand", "human"], errors);
-      break;
-    case "tab.claim":
-      validateSessionAndTab(params, errors, { tab: true });
-      optionalChoice(params, "if_busy", ["error", "wait", "takeover"], errors);
-      optionalNumber(params, "wait_timeout_s", errors, { min: 1, integer: true });
-      break;
-    case "tab.close":
-      validateSessionAndTab(params, errors, { tab: true });
-      break;
-    case "brand.lock":
-      requireString(params, "session_id", errors);
-      requireString(params, "name", errors);
-      optionalChoice(params, "action", ["acquire", "release", "renew"], errors);
-      optionalNumber(params, "ttl_s", errors, { min: 1, integer: true });
-      optionalNumber(params, "wait_timeout_s", errors, { min: 0, integer: true });
-      break;
-    case "tab.navigate": {
-      validateSessionAndTab(params, errors, { tab: true });
-      const action = params.action ?? "goto";
-      if (!["goto", "back", "forward", "reload"].includes(action)) {
-        errors.push('action must be "goto", "back", "forward", or "reload"');
-      }
-      if (action === "goto") {
-        requireString(params, "url", errors);
-      }
-      optionalChoice(params, "wait_until", ["none", "commit", "domcontentloaded", "load", "networkidle"], errors);
-      optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
-      optionalChoice(params, "beforeunload", ["accept", "report"], errors);
-      break;
+  for (const reqKey of schema.required ?? []) {
+    const propSpec = schema.properties?.[reqKey];
+    const value = params[reqKey];
+    if (value === null || value === undefined) {
+      errors.push(`${reqKey} is required`);
+      continue;
     }
-    case "page.screenshot":
-      optionalChoice(params, "format", ["png", "webp", "jpeg"], errors);
-      optionalBoolean(params, "full_page", errors);
-      optionalBoolean(params, "annotate", errors);
-      optionalNumber(params, "quality", errors, { min: 0.1, max: 1 });
-      optionalNumber(params, "max_width", errors, { min: 16, integer: true });
-      optionalChoice(params, "save_to", ["inline", "download_root"], errors);
-      optionalString(params, "filename", errors);
-      validateSessionAndTab(params, errors, { tab: true });
-      break;
-    case "page.save_pdf":
-      validateSessionAndTab(params, errors, { tab: true });
-      requireString(params, "path_in_download_root", errors);
-      optionalBoolean(params, "print_backgrounds", errors);
-      break;
-    case "page.find":
-      validateSessionAndTab(params, errors, { tab: true });
-      optionalString(params, "text", errors);
-      optionalString(params, "role", errors);
-      optionalString(params, "name", errors);
-      optionalString(params, "selector", errors);
-      optionalNumber(params, "limit", errors, { min: 1, max: 100, integer: true });
-      if (![params.text, params.role, params.name, params.selector].some(v => typeof v === "string" && v.trim().length > 0)) {
-        errors.push("page.find requires at least one non-empty text, role, name, or selector");
-      }
-      break;
-    case "page.fetch":
-      validateSessionAndTab(params, errors, { tab: true });
-      validateFetch(params, errors);
-      optionalChoice(params, "format", ["extracted", "raw"], errors);
-      optionalChoice(params, "mode", ["markdown", "text", "links", "forms", "tables", "structured", "all", "raw"], errors);
-      optionalNumber(params, "max_chars", errors, { integer: true, min: 1 });
-      optionalNumber(params, "timeout_ms", errors, { integer: true, min: 1 });
-      break;
-    case "page.extract":
-      validateSessionAndTab(params, errors, { tab: true });
-      optionalChoice(params, "mode", ["markdown", "links", "forms", "tables", "text", "structured", "all"], errors);
-      optionalNumber(params, "max_chars", errors, { integer: true, min: 1 });
-      optionalNumber(params, "offset", errors, { integer: true, min: 0 });
-      if (params.mode_budgets != null && !isObject(params.mode_budgets)) {
-        errors.push("mode_budgets must be an object");
-      }
-      break;
-    case "input.batch":
-      optionalNumber(params, "timeout_ms", errors, { integer: true, min: 1 });
-      if (params.timeout_ms > 120000) {
-        errors.push("batch timeout_ms cannot exceed 120000");
-      }
-      if (params.deadline_ms != null && (!Number.isSafeInteger(params.deadline_ms) || params.deadline_ms <= 0)) {
-        errors.push("deadline_ms must be a positive epoch timestamp in milliseconds");
-      }
-      validateSessionAndTab(params, errors, { tab: true });
-      for (const key of ["continue_on_error", "snapshot_after", "interactive_only"]) {
-        optionalBoolean(params, key, errors);
-      }
-      if (!Array.isArray(params.steps) || !params.steps.length || params.steps.length > 20) {
+    if (
+      propSpec?.type === "string" &&
+      !ALLOW_EMPTY_REQUIRED_STRINGS.has(`${method}:${reqKey}`) &&
+      (typeof value !== "string" || !value)
+    ) {
+      errors.push(`${reqKey} must be a non-empty string`);
+    }
+  }
+  for (const [propKey, propSpec] of Object.entries(schema.properties ?? {})) {
+    // Skip raw array-item schema validation for input.batch.steps because
+    // validateBatchStep handles both flat and legacy `{ action, params }` forms.
+    if (method === "input.batch" && propKey === "steps") {
+      if (!Array.isArray(params.steps) || params.steps.length < 1 || params.steps.length > 20) {
         errors.push("steps must contain 1 to 20 actions");
-      } else {
-        for (const step of params.steps) {
-          validateBatchStep(step, { session_id: params.session_id, tab_id: params.tab_id }, errors);
-        }
       }
-      break;
-    case "page.snapshot":
-      optionalChoice(params, "format", ["json", "compact"], errors);
-      optionalBoolean(params, "interactive_only", errors);
-      optionalBoolean(params, "viewport_only", errors);
-      optionalBoolean(params, "include_boxes", errors);
-      optionalNumber(params, "max_nodes", errors, { min: 1, integer: true });
-      optionalNumber(params, "max_bytes", errors, { min: 1, integer: true });
-      optionalNumber(params, "diff_from_gen", errors, { min: 0, integer: true });
-      if (params.max_nodes > 3000) {
-        errors.push("max_nodes cannot exceed 3000");
-      }
-      if (params.roles != null && (!Array.isArray(params.roles) || params.roles.some(r => typeof r !== "string"))) {
-        errors.push("roles must be an array of strings");
-      }
-      if (params.fields != null && (!Array.isArray(params.fields) || params.fields.some(f => typeof f !== "string"))) {
-        errors.push("fields must be an array of strings");
-      }
-      validateSessionAndTab(params, errors, { tab: true });
-      break;
-    case "input.scroll":
-      validateSessionAndTab(params, errors, { tab: true });
-      if ((params.x != null || params.y != null) &&
-          (!Number.isFinite(params.x) || !Number.isFinite(params.y))) {
-        errors.push("scroll coordinates must include finite x and y");
-      }
-      break;
-    case "input.click":
-    case "input.hover":
-      validateSessionAndTab(params, errors, { tab: true });
-      if (params.ref == null && (!Number.isFinite(params.x) || !Number.isFinite(params.y))) {
-        errors.push("a ref or x/y coordinates are required");
-      }
-      break;
-    case "input.drag":
-      validateSessionAndTab(params, errors, { tab: true });
-      if (
-        params.from_ref == null &&
-        (!Number.isFinite(params.from_x) || !Number.isFinite(params.from_y))
-      ) {
-        errors.push("from_ref or from_x/from_y are required");
-      }
-      if (
-        params.to_ref == null &&
-        (!Number.isFinite(params.to_x) || !Number.isFinite(params.to_y))
-      ) {
-        errors.push("to_ref or to_x/to_y are required");
-      }
-      break;
-    case "input.fill":
-      if (typeof params.text !== "string") {
-        errors.push("text must be a string");
-      }
-      optionalBoolean(params, "clear", errors);
-      optionalChoice(params, "mode", ["auto", "composition", "type", "setter"], errors);
-      optionalBoolean(params, "press_sequentially", errors);
-      optionalNumber(params, "delay_ms", errors, { min: 0, max: 500, integer: true });
-      validateSessionAndTab(params, errors, { tab: true });
-      requireString(params, "ref", errors);
-      break;
-    case "input.select_option":
-      if ([params.value, params.label, params.index, params.values].every(value => value == null)) {
-        errors.push("option selector is required");
-      }
-      validateSessionAndTab(params, errors, { tab: true });
-      requireString(params, "ref", errors);
-      break;
-    case "input.insert_text":
-      validateSessionAndTab(params, errors, { tab: true });
-      if (typeof params.text !== "string") {
-        errors.push("text must be a string");
-      }
-      break;
-    case "input.press_key":
-      validateSessionAndTab(params, errors, { tab: true });
-      requireString(params, "key", errors);
-      break;
-    case "file.stage":
-      requireString(params, "session_id", errors);
-      requireString(params, "path", errors);
-      break;
-    case "file.upload": {
-      const hasSinglePath = typeof params.path === "string" && params.path.length > 0;
-      if (params.path != null && !hasSinglePath) {
-        errors.push("path must be a non-empty string");
-      }
-      if (!hasSinglePath && ![params.paths, params.asset_ids].some(items => Array.isArray(items) && items.length)) {
-        errors.push("path, paths, or asset_ids are required");
-      }
-      for (const items of [params.paths, params.asset_ids]) {
-        if (items != null && (!Array.isArray(items) || items.some(item => typeof item !== "string" || !item))) {
-          errors.push("upload paths and asset IDs must be arrays of non-empty strings");
-        }
-      }
-      optionalBoolean(params, "drop", errors);
-      validateSessionAndTab(params, errors, { tab: true });
-      requireString(params, "ref", errors);
-      break;
+      continue;
     }
-    case "page.wait_for": {
-      validateSessionAndTab(params, errors, { tab: true });
-      validateWaitCriteria(params, errors);
-      optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
-      break;
+    if (Object.hasOwn(params, propKey)) {
+      validateSchemaProperty(propKey, params[propKey], propSpec, errors, {
+        allowEmptyString: ALLOW_EMPTY_REQUIRED_STRINGS.has(`${method}:${propKey}`),
+      });
     }
-    case "dialog.handle":
-      validateSessionAndTab(params, errors, { tab: true });
-      if (typeof params.accept !== "boolean") {
-        errors.push("accept must be a boolean");
-      }
-      break;
-    case "input.inspect_secret_target":
-      validateSessionAndTab(params, errors, { tab: true });
-      if (!parseFrameRef(params.ref)) {
-        errors.push("ref must be a valid element reference");
-      }
-      break;
-    case "input.fill_secret":
-      validateSessionAndTab(params, errors, { tab: true });
-      if (!parseFrameRef(params.ref)) {
-        errors.push("ref must be a valid element reference");
-      }
-      optionalString(params, "secret_ref", errors);
-      optionalChoice(params, "field", ["password", "username", "totp"], errors);
-      optionalBoolean(params, "submit", errors);
-      optionalString(params, "target_nonce", errors);
-      optionalString(params, "expected_origin", errors);
-      optionalString(params, "secret_value", errors);
-      break;
-    case "input.fill_http_auth":
-      validateSessionAndTab(params, errors, { tab: true });
-      optionalBoolean(params, "cancel", errors);
-      optionalString(params, "username", errors);
-      optionalString(params, "password", errors);
-      optionalString(params, "secret_ref", errors);
-      optionalString(params, "expected_origin", errors);
-      break;
-    case "network.log":
-      validateSessionAndTab(params, errors, { tab: true });
-      optionalNumber(params, "since_gen", errors, { min: 0, integer: true });
-      optionalNumber(params, "max_entries", errors, { min: 1, integer: true });
-      optionalBoolean(params, "include_bodies", errors);
-      if (params.filter != null && !isObject(params.filter)) {
-        errors.push("filter must be an object");
-      }
-      break;
-    case "network.capture":
-      validateSessionAndTab(params, errors, { tab: true });
-      optionalString(params, "url_glob", errors);
-      optionalNumber(params, "max_body_bytes", errors, { min: 1, integer: true });
-      optionalBoolean(params, "clear", errors);
-      break;
-    case "network.body":
-      validateSessionAndTab(params, errors, { tab: true });
-      requireString(params, "id", errors);
-      optionalNumber(params, "max_bytes", errors, { min: 1, integer: true });
-      break;
-    case "console.log":
-      validateSessionAndTab(params, errors, { tab: true });
-      optionalNumber(params, "since_gen", errors, { min: 0, integer: true });
-      optionalNumber(params, "max_entries", errors, { min: 1, integer: true });
-      if (params.levels != null && (!Array.isArray(params.levels) ||
-          params.levels.some(l => !["log", "info", "warn", "error", "debug"].includes(l)))) {
-        errors.push("levels must be an array of log, info, warn, error, debug");
-      }
-      break;
-    case "handoff.request":
-      validateSessionAndTab(params, errors, { tab: true });
-      requireString(params, "reason", errors);
-      optionalString(params, "message", errors);
-      optionalBoolean(params, "wait", errors);
-      optionalNumber(params, "timeout_s", errors, { min: 1, integer: true });
-      optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
-      if (params.notify != null && (!Array.isArray(params.notify) ||
-          params.notify.some(ch => !["desktop", "webhook"].includes(ch)))) {
-        errors.push("notify must be an array of desktop, webhook");
-      }
-      break;
-    case "handoff.status":
-      validateSessionAndTab(params, errors);
-      requireString(params, "handoff_id", errors);
-      break;
-    case "handoff.wait":
-      validateSessionAndTab(params, errors);
-      requireString(params, "handoff_id", errors);
-      optionalNumber(params, "timeout_s", errors, { min: 1, integer: true });
-      break;
-    case "handoff.complete":
-      requireString(params, "handoff_id", errors);
-      optionalChoice(params, "outcome", ["returned", "cancelled"], errors);
-      break;
-    case "brand.policy.add_origin":
-    case "brand.policy.remove_origin":
-      requireString(params, "brand", errors);
-      requireString(params, "pattern", errors);
-      optionalChoice(params, "list", ["navigate_allow", "frame_allow"], errors);
-      break;
-    case "page.evaluate":
-      validateSessionAndTab(params, errors, { tab: true });
-      requireString(params, "expression", errors);
-      if (params.frame_ref != null && !parseFrameRef(params.frame_ref)) {
-        errors.push("frame_ref must be a frame-qualified element reference");
-      }
-      if (params.args != null && !isObject(params.args)) {
-        errors.push("args must be an object");
-      } else if (params.args?.ref != null && !parseFrameRef(params.args.ref)) {
-        errors.push("args.ref must be a frame-qualified element reference");
-      }
-      optionalChoice(params, "world", ["isolated", "page"], errors);
-      optionalNumber(params, "timeout_ms", errors, { min: 50, max: 30000, integer: true });
-      optionalNumber(params, "max_result_bytes", errors, { min: 64, max: 262144, integer: true });
-      break;
-    case "downloads.list":
-      requireString(params, "session_id", errors);
-      optionalNumber(params, "since_gen", errors, { min: 0, integer: true });
-      break;
-    case "downloads.read":
-      requireString(params, "session_id", errors);
-      requireString(params, "id", errors);
-      optionalNumber(params, "max_bytes", errors, { min: 1, max: 524288, integer: true });
-      break;
-    case "brand.create":
-      requireString(params, "name", errors);
-      optionalString(params, "template", errors);
-      optionalString(params, "color", errors);
-      optionalString(params, "icon", errors);
-      for (const objKey of ["agent", "network", "locale", "privacy"]) {
-        if (params[objKey] != null && !isObject(params[objKey])) {
-          errors.push(`${objKey} must be an object`);
-        }
-      }
-      break;
-    case "brand.update":
-      requireString(params, "brand", errors);
-      if (!isObject(params.patch)) {
-        errors.push("patch must be an object");
-      }
-      break;
-    case "brand.clone":
-      requireString(params, "from", errors);
-      requireString(params, "name", errors);
-      optionalBoolean(params, "copy_cookies", errors);
-      if (params.provenance_ack != null && !isObject(params.provenance_ack)) {
-        errors.push("provenance_ack must be an object");
-      }
-      break;
-    case "brand.delete":
-      requireString(params, "brand", errors);
-      requireString(params, "confirm", errors);
-      break;
-    case "brand.export":
-      requireString(params, "brand", errors);
-      requireString(params, "path", errors);
-      if (params.include != null && (!Array.isArray(params.include) ||
-          params.include.some(k => !["config", "cookies", "storage"].includes(k)))) {
-        errors.push("include must be an array of config, cookies, storage");
-      }
-      if (params.origins != null && (!Array.isArray(params.origins) || params.origins.some(o => typeof o !== "string"))) {
-        errors.push("origins must be an array of strings");
-      }
-      break;
-    case "brand.import":
-      requireString(params, "path", errors);
-      optionalString(params, "rename", errors);
-      if (params.provenance_ack != null && !isObject(params.provenance_ack)) {
-        errors.push("provenance_ack must be an object");
-      }
-      break;
-    case "brand.cookies.export":
-      requireString(params, "brand", errors);
-      requireString(params, "path", errors);
-      optionalChoice(params, "format", ["json", "netscape"], errors);
-      if (params.domains != null && (!Array.isArray(params.domains) || params.domains.some(d => typeof d !== "string"))) {
-        errors.push("domains must be an array of strings");
-      }
-      break;
-    case "brand.cookies.import":
-      requireString(params, "brand", errors);
-      requireString(params, "path", errors);
-      optionalChoice(params, "format", ["json", "netscape", "chrome-json"], errors);
-      optionalBoolean(params, "overwrite", errors);
-      optionalBoolean(params, "persist_session_cookies", errors);
-      if (params.provenance_ack != null && !isObject(params.provenance_ack)) {
-        errors.push("provenance_ack must be an object");
-      }
-      break;
-    case "brand.storage.export":
-      requireString(params, "brand", errors);
-      requireString(params, "path", errors);
-      if (!Array.isArray(params.origins) || !params.origins.length || params.origins.some(o => typeof o !== "string")) {
-        errors.push("origins must be a non-empty array of strings");
-      }
-      break;
-    case "brand.storage.import":
-      requireString(params, "brand", errors);
-      requireString(params, "path", errors);
-      optionalBoolean(params, "overwrite", errors);
-      if (params.provenance_ack != null && !isObject(params.provenance_ack)) {
-        errors.push("provenance_ack must be an object");
-      }
-      break;
-    case "catalog.backup":
-      optionalString(params, "path", errors);
-      break;
-    case "catalog.restore":
-      requireString(params, "path", errors);
-      break;
-    default: {
-      if (!isRpcMethod(method)) {
-        errors.push(`unknown method: ${String(method)}`);
-        break;
-      }
-      const meta = CONTRACT_METHOD_META[method];
-      if (meta?.session) {
-        requireString(params, "session_id", errors);
-      }
-      for (const reqKey of meta?.required ?? []) {
-        if (params[reqKey] == null || params[reqKey] === "") {
-          errors.push(`${reqKey} is required`);
-        }
-      }
-      break;
-    }
+  }
+  const semantic = SEMANTIC_VALIDATORS[method];
+  if (semantic) {
+    semantic(params, errors);
   }
   return { ok: errors.length === 0, errors };
 }

@@ -11,7 +11,7 @@
       "description": "Inspect recent HTTP/XHR/fetch/document requests from the tab's 500-entry ring buffer with Authorization and Cookie headers redacted.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "since_gen": { "type": "integer", "default": 0, "description": "Return entries recorded after this generation counter." },
+        "since_gen": { "type": "integer", "default": 0, "minimum": 0, "description": "Return entries recorded after this generation counter." },
         "filter": {
           "type": "object",
           "description": "Optional filter predicates.",
@@ -22,7 +22,7 @@
           }
         },
         "include_bodies": { "type": "boolean", "default": false, "description": "Include captured response bodies if network_capture matched the entry." },
-        "max_entries": { "type": "integer", "default": 50, "description": "Maximum entries to return." }
+        "max_entries": { "type": "integer", "default": 50, "minimum": 1, "maximum": 500, "description": "Maximum entries to return." }
       },
       "required": ["tab_id"],
       "outputSchema": {
@@ -43,8 +43,9 @@
       "description": "Enable or clear opt-in response body capture for requests matching url_glob on a tab (capped at 2 MiB per tab).",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "url_glob": { "type": "string", "description": "Glob pattern of URLs whose response bodies should be buffered." },
-        "max_body_bytes": { "type": "integer", "default": 65536, "description": "Maximum bytes buffered per matching response." },
+        "url_glob": { "type": "string", "description": "Glob pattern of URLs whose response bodies should be buffered.", "examples": ["*/api/*"] },
+        "max_body_bytes": { "type": "integer", "default": 65536, "minimum": 1, "description": "Maximum bytes buffered per matching response." },
+        "enabled": { "type": "boolean", "default": true, "description": "Convenience toggle (when false, behaves like clear=true)." },
         "clear": { "type": "boolean", "default": false, "description": "Clear active body capture rules and buffered bodies on this tab." }
       },
       "required": ["tab_id"],
@@ -63,11 +64,12 @@
       "auth_tier": "session",
       "session": true,
       "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-      "description": "Read a captured response body by network entry ID.",
+      "description": "Read a captured response body by network entry ID with cursor paging.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "id": { "type": "string", "description": "Network entry ID from network_log." },
-        "max_bytes": { "type": "integer", "default": 20000, "description": "Maximum bytes to return." }
+        "max_bytes": { "type": "integer", "default": 20000, "minimum": 1, "description": "Maximum bytes to return." },
+        "cursor": { "type": "integer", "default": 0, "minimum": 0, "description": "Byte offset cursor for paging truncated response bodies." }
       },
       "required": ["tab_id", "id"],
       "outputSchema": {
@@ -76,7 +78,9 @@
           "id": { "type": "string" },
           "mime": { "type": "string" },
           "body": { "type": "string" },
-          "truncated": { "type": "boolean" }
+          "truncated": { "type": "boolean" },
+          "capture_status": { "type": "string" },
+          "next_cursor": { "type": "integer" }
         }
       }
     },
@@ -90,9 +94,9 @@
       "description": "Read console messages and uncaught page errors from the tab's 200-entry ring buffer.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "since_gen": { "type": "integer", "default": 0, "description": "Return messages after this generation counter." },
+        "since_gen": { "type": "integer", "default": 0, "minimum": 0, "description": "Return messages after this generation counter." },
         "levels": { "type": "array", "items": { "type": "string", "enum": ["log", "info", "warn", "error", "debug"] }, "description": "Optional log level filter." },
-        "max_entries": { "type": "integer", "default": 50, "description": "Maximum entries to return." }
+        "max_entries": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200, "description": "Maximum entries to return." }
       },
       "required": ["tab_id"],
       "outputSchema": {

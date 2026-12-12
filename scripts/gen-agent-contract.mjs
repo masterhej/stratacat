@@ -7,13 +7,25 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, "..");
 const SCHEMA_DIR = path.join(REPO, "schemas", "v1");
 const METHODS_DIR = path.join(SCHEMA_DIR, "methods");
+const COMMON_SH = path.join(REPO, "scripts", "common.sh");
 
 const CHECK_MODE = process.argv.includes("--check");
 const PROTOCOL_VERSION = "1.2";
-const SERVER_VERSION = "1.2.0";
+
+function readServerVersion() {
+  const src = fs.readFileSync(COMMON_SH, "utf8");
+  const match = src.match(/^stratacat_version=([0-9]+\.[0-9]+\.[0-9]+(?:[a-zA-Z0-9._-]*)?)$/m);
+  if (!match) {
+    throw new Error(`Could not read stratacat_version from ${COMMON_SH}`);
+  }
+  return match[1];
+}
+
+const SERVER_VERSION = readServerVersion();
 
 function loadSchemas() {
   const errorsDoc = JSON.parse(fs.readFileSync(path.join(SCHEMA_DIR, "errors.json"), "utf8"));
+  const securityDoc = JSON.parse(fs.readFileSync(path.join(SCHEMA_DIR, "security.json"), "utf8"));
   const methodFiles = fs.readdirSync(METHODS_DIR).filter(f => f.endsWith(".json")).sort();
   const methods = [];
   const seenMethods = new Set();
@@ -48,15 +60,38 @@ function loadSchemas() {
     }
     seenErrors.add(err.code);
   }
-  return { errorsDoc, methods };
+  return { errorsDoc, securityDoc, methods };
 }
 
-function generateJS({ errorsDoc, methods }) {
+function compactRuntimePropertySchema(spec) {
+  if (!spec || typeof spec !== "object") {
+    return {};
+  }
+  const out = {};
+  for (const key of ["type", "enum", "minimum", "maximum", "minItems", "maxItems", "internal", "required"]) {
+    if (spec[key] !== undefined) {
+      out[key] = spec[key];
+    }
+  }
+  if (spec.items && typeof spec.items === "object") {
+    out.items = compactRuntimePropertySchema(spec.items);
+  }
+  if (spec.properties && typeof spec.properties === "object") {
+    out.properties = {};
+    for (const [k, v] of Object.entries(spec.properties)) {
+      out.properties[k] = compactRuntimePropertySchema(v);
+    }
+  }
+  return out;
+}
+
+function generateJS({ errorsDoc, securityDoc, methods }) {
   const rpcMethods = methods.map(m => m.method);
   const controlMethods = methods.filter(m => m.lane === "control" && m.method !== "auth").map(m => m.method);
   const observerMethods = methods.filter(m => m.lane === "observer").map(m => m.method);
 
   const methodMeta = {};
+  const methodSchemas = {};
   for (const m of methods) {
     methodMeta[m.method] = {
       domain: m.domain,
@@ -67,6 +102,22 @@ function generateJS({ errorsDoc, methods }) {
       read_only: Boolean(m.annotations?.readOnlyHint),
       sensitive_fields: Array.isArray(m.sensitive_fields) ? m.sensitive_fields : [],
       required: Array.isArray(m.required) ? m.required : [],
+    };
+    const props = {};
+    for (const [pname, pspec] of Object.entries(m.properties ?? {})) {
+      props[pname] = compactRuntimePropertySchema(pspec);
+    }
+    if (m.session && !props.session_id) {
+      props.session_id = { type: "string" };
+    }
+    const req = [...(Array.isArray(m.required) ? m.required : [])];
+    if (m.session && !req.includes("session_id")) {
+      req.unshift("session_id");
+    }
+    methodSchemas[m.method] = {
+      session: Boolean(m.session),
+      required: req,
+      properties: props,
     };
   }
 
@@ -96,9 +147,21 @@ export const CONTRACT_OBSERVER_LANE_METHODS = Object.freeze(${JSON.stringify(obs
 
 export const CONTRACT_METHOD_META = Object.freeze(${JSON.stringify(methodMeta, null, 2)});
 
+export const CONTRACT_METHOD_SCHEMAS = Object.freeze(${JSON.stringify(methodSchemas, null, 2)});
+
 export const CONTRACT_ERROR_CATALOG = Object.freeze(${JSON.stringify(errorCatalog, null, 2)});
 
 export const CONTRACT_CLI_EXIT_CODES = Object.freeze(${JSON.stringify(errorsDoc.exit_codes, null, 2)});
+
+export const CONTRACT_MULTI_LABEL_PUBLIC_SUFFIXES = Object.freeze(${JSON.stringify(securityDoc.multi_label_public_suffixes, null, 2)});
+
+export const CONTRACT_KNOWN_EMBED_PATTERNS = Object.freeze(${JSON.stringify(securityDoc.known_embed_patterns, null, 2)});
+
+export const CONTRACT_SENSITIVE_KEY_SUBSTRINGS = Object.freeze(${JSON.stringify(securityDoc.sensitive_key_substrings, null, 2)});
+
+export const CONTRACT_SENSITIVE_HEADER_NAMES = Object.freeze(${JSON.stringify(securityDoc.sensitive_header_names, null, 2)});
+
+export const CONTRACT_SENSITIVE_FIELD_PATTERNS = Object.freeze(${JSON.stringify(securityDoc.sensitive_field_patterns, null, 2)});
 
 export function lookupErrorMeta(code) {
   const key = String(code ?? "");
@@ -118,8 +181,19 @@ function goStr(s) {
   return JSON.stringify(String(s ?? ""));
 }
 
-function renderGoProperty(p, indent = "\t\t\t") {
-  return renderGoPropertyInline(p, indent);
+function goAnyLiteral(value) {
+  if (value === null || value === undefined) return "nil";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return `float64(${value})`;
+  if (typeof value === "string") return goStr(value);
+  if (Array.isArray(value)) {
+    return `[]any{${value.map(goAnyLiteral).join(", ")}}`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value).map(([k, v]) => `${goStr(k)}: ${goAnyLiteral(v)}`);
+    return `map[string]any{${entries.join(", ")}}`;
+  }
+  return "nil";
 }
 
 function renderGoPropertyInline(p, indent = "\t\t\t") {
@@ -129,11 +203,18 @@ function renderGoPropertyInline(p, indent = "\t\t\t") {
   if (Array.isArray(p.enum) && p.enum.length) {
     parts.push(`Enum: []string{${p.enum.map(goStr).join(", ")}}`);
   }
+  if (p.default !== undefined) {
+    parts.push(`Default: ${goAnyLiteral(p.default)}`);
+  }
+  if (Array.isArray(p.examples) && p.examples.length) {
+    parts.push(`Examples: []any{${p.examples.map(goAnyLiteral).join(", ")}}`);
+  }
   if (p.items && typeof p.items === "object") {
     parts.push(`Items: &Property{${renderGoPropertyInline(p.items, indent)}}`);
   }
   if (p.properties && typeof p.properties === "object") {
     const subEntries = Object.entries(p.properties)
+      .filter(([, v]) => !v.internal)
       .map(([k, v]) => `${indent}\t${goStr(k)}: {${renderGoPropertyInline(v, indent + "\t")}},`)
       .join("\n");
     parts.push(`Properties: map[string]Property{\n${subEntries}\n${indent}}`);
@@ -144,25 +225,40 @@ function renderGoPropertyInline(p, indent = "\t\t\t") {
   return parts.join(", ");
 }
 
-function generateGo({ errorsDoc, methods }) {
+function generateGo({ errorsDoc, securityDoc, methods }) {
   const mcpTools = methods.filter(m => m.mcp_tool);
   const toolLines = mcpTools.map(m => {
-    const req = (m.required ?? []).length
-      ? `[]string{${m.required.map(goStr).join(", ")}}`
+    const propsObj = {};
+    for (const [k, v] of Object.entries(m.properties ?? {})) {
+      if (v && v.internal) {
+        continue;
+      }
+      propsObj[k] = v;
+    }
+    const reqList = (m.required ?? []).filter(k => !m.properties?.[k]?.internal);
+    const req = reqList.length
+      ? `[]string{${reqList.map(goStr).join(", ")}}`
       : "nil";
-    const propsObj = { ...(m.properties ?? {}) };
+    const selectorParams = [];
     if (m.session) {
       if (!propsObj.session_id) {
         propsObj.session_id = { type: "string", description: "Optional explicit session_id (defaults to the active session)." };
       }
       if (!propsObj.brand) {
-        propsObj.brand = { type: "string", description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server." };
+        propsObj.brand = {
+          type: "string",
+          description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server.",
+        };
+        selectorParams.push("brand");
       }
     }
+    const selectorExpr = selectorParams.length
+      ? `[]string{${selectorParams.map(goStr).join(", ")}}`
+      : "nil";
     const propsEntries = Object.entries(propsObj);
     const propsBlock = propsEntries.length
       ? `map[string]Property{\n${propsEntries
-          .map(([k, v]) => `\t\t\t${goStr(k)}: {${renderGoProperty(v, "\t\t\t")}},`)
+          .map(([k, v]) => `\t\t\t${goStr(k)}: {${renderGoPropertyInline(v, "\t\t\t")}},`)
           .join("\n")}\n\t\t}`
       : "map[string]Property{}";
     const ann = m.annotations ?? {};
@@ -180,6 +276,7 @@ function generateGo({ errorsDoc, methods }) {
 \t\tLane:            ${goStr(m.lane)},
 \t\tAuthTier:        ${goStr(m.auth_tier)},
 \t\tSensitiveFields: ${sens},
+\t\tSelectorParams:  ${selectorExpr},
 \t\tAnnotations:     ${annExpr},
 \t\tOutputSchema:    ${outSchema},
 \t\tInputSchema: Schema{
@@ -207,6 +304,10 @@ function generateGo({ errorsDoc, methods }) {
 \t\tHint:        ${goStr(e.hint)},
 \t\tDescription: ${goStr(e.description)},
 \t},`);
+
+  const pslLines = securityDoc.multi_label_public_suffixes.map(s => `\t${goStr(s)}: {},`).join("\n");
+  const sensKeyLines = securityDoc.sensitive_key_substrings.map(s => `\t${goStr(s)},`).join("\n");
+  const sensHeaderLines = securityDoc.sensitive_header_names.map(s => `\t${goStr(s)}: {},`).join("\n");
 
   return `// Code generated by scripts/gen-agent-contract.mjs from schemas/v1/*.json; DO NOT EDIT.
 package browser
@@ -240,6 +341,18 @@ type ErrorMeta struct {
 \tCLIExit     int    \`json:"cli_exit"\`
 \tHint        string \`json:"hint"\`
 \tDescription string \`json:"description"\`
+}
+
+var MultiLabelPublicSuffixes = map[string]struct{}{
+${pslLines}
+}
+
+var SensitiveKeySubstrings = []string{
+${sensKeyLines}
+}
+
+var SensitiveHeaderNames = map[string]struct{}{
+${sensHeaderLines}
 }
 
 var GeneratedTools = []Tool{
@@ -290,13 +403,14 @@ function generateToolsDoc({ methods }) {
         lines.push(`- **Hints:** readOnly=\`${Boolean(m.annotations.readOnlyHint)}\`, destructive=\`${Boolean(m.annotations.destructiveHint)}\`, idempotent=\`${Boolean(m.annotations.idempotentHint)}\``);
       }
       lines.push(`- **Description:** ${m.description}`, "");
-      const props = Object.entries(m.properties ?? {});
+      const props = Object.entries(m.properties ?? {}).filter(([, p]) => !p.internal);
       if (props.length) {
-        lines.push("| Parameter | Type | Required | Description |", "| --- | --- | :---: | --- |");
+        lines.push("| Parameter | Type | Required | Default | Description |", "| --- | --- | :---: | --- | --- |");
         const reqSet = new Set(m.required ?? []);
         for (const [pname, p] of props) {
           const t = p.enum ? `${p.type} (${p.enum.map(v => `\`${v}\``).join(", ")})` : (p.type ?? "any");
-          lines.push(`| \`${pname}\` | ${t} | ${reqSet.has(pname) ? "yes" : "no"} | ${p.description} |`);
+          const def = p.default !== undefined ? `\`${JSON.stringify(p.default)}\`` : "";
+          lines.push(`| \`${pname}\` | ${t} | ${reqSet.has(pname) ? "yes" : "no"} | ${def} | ${p.description} |`);
         }
         lines.push("");
       }

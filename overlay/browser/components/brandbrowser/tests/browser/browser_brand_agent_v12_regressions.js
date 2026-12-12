@@ -256,7 +256,7 @@ add_task(async function test_agent_v12_p0_regressions() {
   const ho = await manager.dispatch("handoff.request", {
     session_id: s2.session_id,
     tab_id: opened.tab_id,
-    reason: "otp",
+    reason: "2fa_app",
     message: "Mochitest handoff verification",
     wait: false,
     notify: [],

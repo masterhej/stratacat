@@ -7,19 +7,25 @@
       "lane": "observer",
       "auth_tier": "management",
       "session": false,
-      "description": "Query redacted per-action JSONL audit log records filtered by brand, client, or timestamp (management scope only).",
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Query redacted per-action JSONL audit log records filtered by brand, client, method, session, or timestamp (management scope only).",
       "properties": {
-        "brand": { "type": "string", "description": "Optional brand UUID or display name filter." },
-        "client": { "type": "string", "description": "Optional client_name or client_id filter." },
-        "since": { "type": "string", "description": "Optional ISO-8601 timestamp or YYYY-MM-DD date lower bound." },
-        "limit": { "type": "integer", "default": 100, "description": "Maximum number of audit records to return (max 1000)." }
+        "brand": { "type": "string", "description": "Optional brand UUID or display name filter.", "examples": ["acme-client"] },
+        "client": { "type": "string", "description": "Optional client_name or client_id filter.", "examples": ["gbp-bot"] },
+        "method": { "type": "string", "description": "Optional exact RPC method or internal event filter.", "examples": ["input.fill_secret"] },
+        "session_id": { "type": "string", "description": "Optional session identifier filter." },
+        "since": { "type": "string", "description": "Optional ISO-8601 timestamp or YYYY-MM-DD date lower bound.", "examples": ["2026-12-01T00:00:00Z"] },
+        "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 1000, "description": "Maximum number of audit records to return (1 to 1000)." },
+        "cursor": { "type": "integer", "default": 0, "minimum": 0, "description": "Optional pagination offset into matched audit records." }
       },
       "required": [],
       "outputSchema": {
         "type": "object",
         "properties": {
           "entries": { "type": "array", "items": { "type": "object" } },
-          "truncated": { "type": "boolean" }
+          "total": { "type": "integer" },
+          "truncated": { "type": "boolean" },
+          "next_cursor": { "type": "integer" }
         }
       }
     }

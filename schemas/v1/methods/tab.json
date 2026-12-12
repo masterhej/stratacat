@@ -15,14 +15,14 @@
           "type": "object",
           "description": "Optional per-tab viewport size in CSS pixels.",
           "properties": {
-            "width": { "type": "integer", "description": "Viewport width in CSS pixels." },
-            "height": { "type": "integer", "description": "Viewport height in CSS pixels." }
+            "width": { "type": "integer", "minimum": 1, "description": "Viewport width in CSS pixels." },
+            "height": { "type": "integer", "minimum": 1, "description": "Viewport height in CSS pixels." }
           },
           "required": ["width", "height"]
         },
         "block_media": { "type": "boolean", "default": false, "description": "Block images and media loads on this tab to save bandwidth." },
         "wait_until": { "type": "string", "enum": ["none", "commit", "domcontentloaded", "load", "networkidle"], "default": "load", "description": "Load lifecycle state to await before returning." },
-        "timeout_ms": { "type": "integer", "default": 30000, "description": "Maximum milliseconds to wait for wait_until." }
+        "timeout_ms": { "type": "integer", "default": 30000, "minimum": 1, "description": "Maximum milliseconds to wait for wait_until." }
       },
       "required": ["url"],
       "outputSchema": {
@@ -89,7 +89,7 @@
       "properties": {
         "tab_id": { "type": "string", "description": "Tab identifier to claim." },
         "if_busy": { "type": "string", "enum": ["error", "wait", "takeover"], "default": "error", "description": "Behavior if another session currently owns this tab." },
-        "wait_timeout_s": { "type": "integer", "default": 30, "description": "Maximum seconds to wait when if_busy='wait'." }
+        "wait_timeout_s": { "type": "integer", "default": 30, "minimum": 1, "description": "Maximum seconds to wait when if_busy='wait'." }
       },
       "required": ["tab_id"],
       "outputSchema": {
@@ -135,7 +135,7 @@
         "url": { "type": "string", "description": "Destination URL when action='goto'." },
         "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"], "default": "goto", "description": "Navigation operation to execute." },
         "wait_until": { "type": "string", "enum": ["none", "commit", "domcontentloaded", "load", "networkidle"], "default": "load", "description": "Load lifecycle state to wait for before returning." },
-        "timeout_ms": { "type": "integer", "default": 30000, "description": "Maximum milliseconds to wait for navigation completion." },
+        "timeout_ms": { "type": "integer", "default": 30000, "minimum": 1, "description": "Maximum milliseconds to wait for navigation completion." },
         "beforeunload": { "type": "string", "enum": ["accept", "report"], "description": "Override beforeunload dialog handling for this navigation." }
       },
       "required": ["tab_id"],
@@ -166,8 +166,8 @@
       "properties": {
         "name": { "type": "string", "description": "Logical lock name (e.g. 'gbp-edit')." },
         "action": { "type": "string", "enum": ["acquire", "release", "renew"], "default": "acquire", "description": "Lock operation." },
-        "ttl_s": { "type": "integer", "default": 60, "description": "Lock TTL in seconds (1 to 300)." },
-        "wait_timeout_s": { "type": "integer", "default": 0, "description": "Optional seconds to wait if another session holds the lock." }
+        "ttl_s": { "type": "integer", "default": 60, "minimum": 1, "maximum": 300, "description": "Lock TTL in seconds (1 to 300)." },
+        "wait_timeout_s": { "type": "integer", "default": 0, "minimum": 0, "description": "Optional seconds to wait if another session holds the lock." }
       },
       "required": ["name"],
       "outputSchema": {
