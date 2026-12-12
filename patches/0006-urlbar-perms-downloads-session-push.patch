@@ -296,15 +296,18 @@
  XPCOMUtils.defineLazyPreferenceGetter(
    lazy,
    "gRestoreWindowsToVirtualDesktop",
-@@ -2177,6 +2192,7 @@
+@@ -2177,6 +2192,10 @@
            this._globalState.setFromState(aInitialState);
  
            // Restore session cookies before loading any tabs.
 +          aInitialState = validateBrandSessionState(aInitialState);
++          this._restoreCount = aInitialState.windows
++            ? aInitialState.windows.length
++            : 0;
            lazy.SessionCookies.restore(aInitialState.cookies || []);
  
            let overwrite = this._isCmdLineEmpty(aWindow, aInitialState);
-@@ -2213,7 +2229,10 @@
+@@ -2213,7 +2232,10 @@
          this._globalState.setFromState(this._deferredInitialState);
 +        this._deferredInitialState = validateBrandSessionState(
 +          this._deferredInitialState
@@ -315,7 +318,7 @@
          this.restoreWindows(aWindow, this._deferredInitialState, {
            firstWindow: true,
          });
-@@ -2304,6 +2323,7 @@
+@@ -2304,6 +2326,7 @@
      ) {
        let lastSessionState = LastSession.getState();
        this._globalState.setFromState(lastSessionState);
@@ -323,7 +326,7 @@
        lazy.SessionCookies.restore(lastSessionState.cookies || []);
        if (
          !Services.prefs.getBoolPref(
-@@ -4023,6 +4043,7 @@
+@@ -4023,6 +4046,7 @@
      this._globalState.setFromState(state);
  
      // Restore session cookies.
@@ -331,7 +334,7 @@
      lazy.SessionCookies.restore(state.cookies || []);
  
      // restore to the given state
-@@ -5285,6 +5306,7 @@
+@@ -5285,6 +5309,7 @@
      let windowsToOpen = [];
  
      // Restore session cookies.
@@ -339,7 +342,16 @@
      lazy.SessionCookies.restore(lastSessionState.cookies || []);
  
      // Restore into windows or open new ones as needed.
-@@ -6000,6 +6022,8 @@
+@@ -5539,7 +5564,7 @@
+     // home pages then we'll end up overwriting all of them. Otherwise we'll
+     // just close the tabs that match home pages. Tabs with the about:blank
+     // URI will always be overwritten.
+-    let homePages = ["about:blank"];
++    let homePages = ["about:blank", "about:newtab"];
+     let removableTabs = [];
+     let tabbrowser = aWindow.gBrowser;
+     let startupPref = this._prefBranch.getIntPref("startup.page");
+@@ -6000,6 +6025,8 @@
     *        external link as well
     */
    restoreWindow: function ssi_restoreWindow(aWindow, winData, aOptions = {}) {
@@ -348,7 +360,7 @@
      let overwriteTabs = aOptions && aOptions.overwriteTabs;
      let firstWindow = aOptions && aOptions.firstWindow;
  
-@@ -6355,6 +6379,8 @@
+@@ -6355,6 +6382,8 @@
        return;
      }
  

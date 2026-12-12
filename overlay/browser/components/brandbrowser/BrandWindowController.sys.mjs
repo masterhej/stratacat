@@ -19,6 +19,7 @@ const LAST_ACCENT_PREF = "stratacat.lastAccent";
 const SINGLE_PROFILE_PREF = "stratacat.singleProfileMode";
 const HIDDEN = "brand-hidden";
 const EXTENSION_TAB = "brand-extension-tab";
+const SESSION_RESTORE_TAB = "brand-session-restore";
 const AGENT_STATE = "brand-agent-state";
 const AGENT_EPHEMERAL = AGENT_EPHEMERAL_ATTR;
 const AGENT_HANDOFF = AGENT_HANDOFF_ATTR;
@@ -41,6 +42,14 @@ const initialBrands = new WeakMap();
 
 function validatedAccent(accent) {
   return /^#[\da-f]{6}$/i.test(accent) ? accent : DEFAULT_ACCENT;
+}
+
+function isSessionRestoreURL(spec) {
+  if (typeof spec !== "string") {
+    return false;
+  }
+  const base = spec.split(/[?#]/, 1)[0].toLowerCase();
+  return base === "about:sessionrestore" || base === "about:welcomeback";
 }
 
 function applyAccent(root, accent) {
@@ -177,6 +186,17 @@ export class BrandWindowController {
     this.profileSidebarMenuItems = [];
     this.chromeReady = false;
     this.hasExplicitBrandSwitch = false;
+    this.sessionRestoring = false;
+    this.pendingSessionRestore = false;
+    this.singleWindowRestoredObserver = (subject, topic) => {
+      if (this.destroyed || topic !== "sessionstore-single-window-restored" ||
+          subject !== this.window) {
+        return;
+      }
+      if (this.sessionRestoring || this.pendingSessionRestore) {
+        this.onSessionRestoreReady();
+      }
+    };
     this.activeThemeObserver = {
       observe: (_subject, topic, data) => {
         if (!this.destroyed) {
@@ -316,7 +336,23 @@ export class BrandWindowController {
     this.observeSingleProfilePref();
     this.initHandoffObservers();
     this.listen(window, "unload", () => this.destroy(), { once: true });
-    this.listen(window, "SSWindowStateReady", () => this.restoreSessionBrand());
+    this.listen(window, "SSWindowRestoring", () => {
+      this.sessionRestoring = true;
+      this.pendingSessionRestore = true;
+    });
+    this.listen(window, "SSWindowStateReady", () => this.onSessionRestoreReady());
+    this.listen(window, "SSWindowRestored", () => {
+      if (this.sessionRestoring || this.pendingSessionRestore) {
+        this.onSessionRestoreReady();
+      }
+    });
+    try {
+      Services.obs?.addObserver?.(
+        this.singleWindowRestoredObserver,
+        "sessionstore-single-window-restored",
+      );
+      this._singleWindowRestoredObserved = true;
+    } catch {}
     let brandsDirtyDuringInit = false;
     let statusDirtyDuringInit = false;
     let libraryDirtyDuringInit = false;
@@ -340,7 +376,10 @@ export class BrandWindowController {
         this.run(() => this.refreshBrands());
       }
     });
-    await Promise.all([this.refreshBrands(), SessionStore.promiseInitialized]);
+    await Promise.all([
+      this.refreshBrands(),
+      SessionStore.promiseAllWindowsRestored ?? SessionStore.promiseInitialized,
+    ]);
     if (this.destroyed) {
       return;
     }
@@ -416,13 +455,14 @@ export class BrandWindowController {
         const isExtLocation =
           location.scheme === "moz-extension" ||
           location.spec.startsWith("moz-extension:");
-        if (isExtLocation) {
+        const isRestoreLocation = isSessionRestoreURL(location.spec);
+        if (isExtLocation || isRestoreLocation) {
           this.navigatedDefaultTabs.delete(tab);
         } else if (location.spec !== "about:blank" || (request && !tab.hasAttribute("pending"))) {
           // Ignore the initial blank document of a still-pending restore or new extension tab.
           this.navigatedDefaultTabs.add(tab);
         }
-        if (!this.filterTab(tab, location) && tab === this.browser.selectedTab) {
+        if (!this.filterTab(tab, location) && tab === this.browser.selectedTab && !this.sessionRestoring) {
           this.ensureSelectedTab();
         }
       },
@@ -440,7 +480,9 @@ export class BrandWindowController {
     const inherited = uuid == null && this.singleProfileMode ? this.inheritedWindowBrand() : null;
     const targetUuid = uuid ?? inherited ?? this.availableBrands[0]?.uuid ?? null;
     const selectedTab = browser.selectedTab;
-    const startupPlaceholder = browser.tabs.length === 1 &&
+    const preserveGlobalTab = !initialBrandUuid && this.isSessionRestoreTab(selectedTab);
+    const startupPlaceholder = !this.sessionRestoring && !preserveGlobalTab &&
+      browser.tabs.length === 1 &&
       Number(selectedTab?.getAttribute("usercontextid")) === 0 &&
       ["about:blank", "about:newtab", "about:home", "chrome://browser/content/blanktab.html"]
         .includes(selectedTab?.linkedBrowser?.currentURI?.spec) &&
@@ -449,6 +491,7 @@ export class BrandWindowController {
     this.chromeReady = true;
     const switched = this.switchBrand(targetUuid, {
       explicit: targetUuid !== null && targetUuid === initialBrandUuid,
+      preserveGlobalTab,
     });
     if (switched && targetUuid !== null && startupPlaceholder &&
         browser.selectedTab !== startupPlaceholder && browser.tabs.length > 1) {
@@ -912,13 +955,47 @@ export class BrandWindowController {
     return null;
   }
 
-  restoreSessionBrand() {
+  onSessionRestoreReady() {
+    const force = this.pendingSessionRestore;
+    this.sessionRestoring = false;
+    this.pendingSessionRestore = false;
+    this.restoreSessionBrand({ force });
+  }
+
+  restoreSessionBrand({ force = false } = {}) {
     // Late session state may still contain a previous brand if its write failed.
-    if (!this.chromeReady || this.hasExplicitBrandSwitch) {
+    if (!this.chromeReady || (!force && this.hasExplicitBrandSwitch)) {
       return false;
     }
-    const uuid = this.savedWindowBrand();
-    if (!this.isAvailable(uuid) || uuid === this.active_brand_uuid) {
+    const selected = this.browser.selectedTab;
+    if (this.isSessionRestoreTab(selected)) {
+      this.applyTabFilter();
+      this.hideCurtain();
+      return true;
+    }
+    const uuid = [this.savedWindowBrand(), this.brandOfTab(selected)]
+      .find(candidate => this.isAvailable(candidate));
+    if (!uuid) {
+      if (force) {
+        this.applyTabFilter();
+        this.ensureSelectedTab();
+        this.renderChrome();
+        this.hideCurtain();
+        return true;
+      }
+      return false;
+    }
+    if (uuid === this.active_brand_uuid) {
+      if (force) {
+        if (this.belongsTo(selected, uuid)) {
+          this.selectedTabs.set(uuid, selected);
+        }
+        this.applyTabFilter();
+        this.ensureSelectedTab();
+        this.renderChrome();
+        this.hideCurtain();
+        return true;
+      }
       return false;
     }
     try {
@@ -936,6 +1013,32 @@ export class BrandWindowController {
     return this.contexts.get(Number(tab?.getAttribute("usercontextid"))) ?? null;
   }
 
+  restoredTabURL(tab) {
+    try {
+      const lazyUrl = SessionStore.getLazyTabValue?.(tab, "url");
+      if (lazyUrl) {
+        return lazyUrl;
+      }
+    } catch {}
+    const ssData = tab?.linkedBrowser?.__SS_data;
+    if (ssData?.entries?.length) {
+      const idx = Math.max(0, Math.min(ssData.entries.length - 1, (ssData.index || 1) - 1));
+      if (ssData.entries[idx]?.url) {
+        return ssData.entries[idx].url;
+      }
+    }
+    try {
+      const history = SessionStore.getSessionHistory?.(tab);
+      if (history?.entries?.length) {
+        const idx = Math.max(0, Math.min(history.entries.length - 1, history.index || 0));
+        if (history.entries[idx]?.url) {
+          return history.entries[idx].url;
+        }
+      }
+    } catch {}
+    return "";
+  }
+
   isExtensionTab(tab, uri) {
     if (!tab || tab.closing || Number(tab.getAttribute("usercontextid")) > 0) {
       return false;
@@ -947,11 +1050,7 @@ export class BrandWindowController {
       if (tab.getAttribute(EXTENSION_TAB) === "true") {
         extension = true;
       } else {
-        const ssData = tab.linkedBrowser?.__SS_data;
-        if (ssData?.entries?.length) {
-          const idx = Math.max(0, (ssData.index || 1) - 1);
-          extension = Boolean(ssData.entries[idx]?.url?.startsWith?.("moz-extension:"));
-        }
+        extension = this.restoredTabURL(tab).startsWith("moz-extension:");
       }
     }
     if (extension) {
@@ -962,6 +1061,30 @@ export class BrandWindowController {
       tab.removeAttribute(EXTENSION_TAB);
     }
     return extension;
+  }
+
+  isSessionRestoreTab(tab, uri) {
+    if (!tab || tab.closing || Number(tab.getAttribute("usercontextid")) > 0) {
+      return false;
+    }
+    uri ??= tab.linkedBrowser?.currentURI;
+    let restorePage = isSessionRestoreURL(uri?.spec);
+    if (!restorePage && !this.navigatedDefaultTabs.has(tab) &&
+        (!uri?.spec || uri.spec === "about:blank")) {
+      if (tab.getAttribute(SESSION_RESTORE_TAB) === "true") {
+        restorePage = true;
+      } else {
+        restorePage = isSessionRestoreURL(this.restoredTabURL(tab));
+      }
+    }
+    if (restorePage) {
+      if (tab.getAttribute(SESSION_RESTORE_TAB) !== "true") {
+        tab.setAttribute(SESSION_RESTORE_TAB, "true");
+      }
+    } else if (tab.hasAttribute(SESSION_RESTORE_TAB)) {
+      tab.removeAttribute(SESSION_RESTORE_TAB);
+    }
+    return restorePage;
   }
 
   belongsTo(tab, uuid) {
@@ -981,7 +1104,8 @@ export class BrandWindowController {
       return (this.contexts.get(ctxId) ?? null) === uuid;
     }
     const extension = this.isExtensionTab(tab, uri);
-    return uuid === null || extension;
+    const sessionRestore = this.isSessionRestoreTab(tab, uri);
+    return uuid === null || extension || sessionRestore;
   }
 
   filterTab(tab, uri) {
@@ -1008,9 +1132,20 @@ export class BrandWindowController {
         this.belongsTo(remembered, uuid) && this.isVisibleInBrand(remembered, uuid)) {
       return remembered;
     }
-    return Array.from(this.browser.tabs).find(tab =>
-      !tab.hidden && this.belongsTo(tab, uuid) && this.isVisibleInBrand(tab, uuid)
-    );
+    let best = null;
+    let bestAccessed = -1;
+    for (const tab of this.browser.tabs) {
+      if (tab.hidden || !this.belongsTo(tab, uuid) || !this.isVisibleInBrand(tab, uuid)) {
+        continue;
+      }
+      const accessed = Number(tab.lastAccessed);
+      const score = Number.isFinite(accessed) && accessed > 0 ? accessed : 0;
+      if (!best || score > bestAccessed) {
+        best = tab;
+        bestAccessed = score;
+      }
+    }
+    return best;
   }
 
   createTab(uuid, url) {
@@ -1029,7 +1164,7 @@ export class BrandWindowController {
     return this.browser.addWebTab(safeURL, options);
   }
 
-  switchBrand(uuid, { newTab = false, url, focusURLBar = false, explicit = true } = {}) {
+  switchBrand(uuid, { newTab = false, url, focusURLBar = false, explicit = true, preserveGlobalTab = false } = {}) {
     if (this.destroyed || (uuid !== null && !this.isAvailable(uuid))) {
       this.hideCurtain();
       return false;
@@ -1039,7 +1174,11 @@ export class BrandWindowController {
     if (this.belongsTo(selected, previous)) {
       this.selectedTabs.set(previous, selected);
     }
-    if (previous !== uuid || !this.belongsTo(selected, uuid)) {
+    const keepSelected = Boolean(
+      preserveGlobalTab && !newTab && !url && selected && !selected.hidden &&
+      this.isVisibleInBrand(selected, uuid)
+    );
+    if (previous !== uuid || (!keepSelected && !this.belongsTo(selected, uuid))) {
       this.curtain.hidden = false;
     }
 
@@ -1049,7 +1188,8 @@ export class BrandWindowController {
     try {
       // Create the tab in the destination container before any navigation.
       tab = (!newTab && !url && (
-        this.belongsTo(selected, uuid) && !selected.hidden && this.isVisibleInBrand(selected, uuid)
+        (keepSelected || this.belongsTo(selected, uuid)) &&
+        !selected.hidden && this.isVisibleInBrand(selected, uuid)
           ? selected
           : this.targetTab(uuid)
       )) || this.createTab(uuid, url);
@@ -1082,7 +1222,9 @@ export class BrandWindowController {
     const changed = this.active_brand_uuid !== uuid;
     this.active_brand_uuid = uuid;
     this.applyTabFilter();
-    this.selectedTabs.set(uuid, tab);
+    if (this.belongsTo(tab, uuid)) {
+      this.selectedTabs.set(uuid, tab);
+    }
     this.updateTabAgentState(tab);
     this.updateAgentShareControls();
     if (!this.curtain.hidden) {
@@ -1113,26 +1255,52 @@ export class BrandWindowController {
     return this.switchBrand(uuid, { newTab: true, url, focusURLBar: !url });
   }
 
-  reopenTab() {
+  reopenTab({ allowSessionFallback = false } = {}) {
     const id = Number(this.activeBrand?.userContextId);
-    let entries;
+    let entries = [];
     try {
-      entries = SessionStore.getClosedTabDataForWindow(this.window);
+      entries = SessionStore.getClosedTabDataForWindow(this.window) ?? [];
     } catch {
+      if (!allowSessionFallback) {
+        return;
+      }
+    }
+    const brandEntries = entries
+      .filter(item => Number(item.state?.userContextId) === id && item?.closedId != null)
+      .sort((a, b) => (b.closedAt ?? 0) - (a.closedAt ?? 0));
+    if (allowSessionFallback && SessionStore.canRestoreLastSession) {
+      const closedThisSession = brandEntries.find(item => !item.removeAfterRestore);
+      if (!closedThisSession) {
+        try {
+          SessionStore.restoreLastSession();
+        } catch {}
+        return;
+      }
+      const tab = SessionStore.undoCloseById(closedThisSession.closedId, false, this.window);
+      if (this.belongsTo(tab, this.active_brand_uuid)) {
+        this.browser.selectedTab = tab;
+      }
       return;
     }
-    const [entry] = entries.filter(item => Number(item.state?.userContextId) === id)
-      .sort((a, b) => b.closedAt - a.closedAt);
-    if (entry?.closedId == null) {
+    const [entry] = brandEntries;
+    if (entry?.closedId != null) {
+      const tab = SessionStore.undoCloseById(entry.closedId, false, this.window);
+      if (this.belongsTo(tab, this.active_brand_uuid)) {
+        this.browser.selectedTab = tab;
+      }
       return;
     }
-    const tab = SessionStore.undoCloseById(entry.closedId, false, this.window);
-    if (this.belongsTo(tab, this.active_brand_uuid)) {
-      this.browser.selectedTab = tab;
+    if (allowSessionFallback && (SessionStore.getClosedWindowCount?.() ?? 0) > 0) {
+      try {
+        SessionStore.undoCloseWindow?.(0);
+      } catch {}
     }
   }
 
   ensureSelectedTab() {
+    if (this.sessionRestoring) {
+      return;
+    }
     const tab = this.browser.selectedTab;
     if (!this.isVisibleInBrand(tab, this.active_brand_uuid) || tab.hidden) {
       this.switchBrand(this.active_brand_uuid);
@@ -1150,7 +1318,7 @@ export class BrandWindowController {
         this.updateAgentShareControls();
         this.syncUserContextIndicator();
         this.scheduleUserContextSync();
-        if (this.selectingBrandTab) {
+        if (this.selectingBrandTab || this.sessionRestoring) {
           break;
         }
         if (tab === this.pendingSelection?.tab) {
@@ -1186,7 +1354,7 @@ export class BrandWindowController {
       case "SSTabRestoring":
         this.updateTabAgentState(tab);
         this.updateAgentShareControls();
-        if (!this.filterTab(tab) && tab === this.browser.selectedTab) {
+        if (!this.filterTab(tab) && tab === this.browser.selectedTab && !this.sessionRestoring) {
           this.curtain.hidden = false;
           this.run(() => this.ensureSelectedTab());
         }
@@ -1204,7 +1372,7 @@ export class BrandWindowController {
             this.selectedTabs.delete(uuid);
           }
         }
-        if (tab === this.curtainTarget) {
+        if (tab === this.curtainTarget && !this.sessionRestoring) {
           this.run(() => this.ensureSelectedTab());
         }
         break;
@@ -1230,7 +1398,11 @@ export class BrandWindowController {
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!this.dialogs.isOpen) {
-        this.run(() => newTab ? this.newTab() : this.reopenTab());
+        this.run(() => newTab
+          ? this.newTab()
+          : this.reopenTab({
+              allowSessionFallback: id === "History:RestoreLastClosedTabOrWindowOrSession",
+            }));
       }
     }
   }
@@ -1255,7 +1427,9 @@ export class BrandWindowController {
         action = () => searchCommand.doCommand();
       }
     } else if (accel && !event.altKey && key === "t" && this.activeBrand) {
-      action = event.shiftKey ? () => this.reopenTab() : () => this.newTab();
+      action = event.shiftKey
+        ? () => this.reopenTab({ allowSessionFallback: true })
+        : () => this.newTab();
     } else if (!this.singleProfileMode && event.altKey && !event.ctrlKey && !event.metaKey &&
                !event.shiftKey && /^[1-9]$/.test(key)) {
       const brand = this.rail.orderedBrands[Number(key) - 1];
@@ -1849,6 +2023,15 @@ export class BrandWindowController {
         Services.obs?.removeObserver?.(this.handoffObserver, "brandbrowser-agent-handoff-resolved");
       } catch {}
     }
+    if (this._singleWindowRestoredObserved) {
+      this._singleWindowRestoredObserved = false;
+      try {
+        Services.obs?.removeObserver?.(
+          this.singleWindowRestoredObserver,
+          "sessionstore-single-window-restored",
+        );
+      } catch {}
+    }
     this.profileSidebarMenuItems = [];
     this.unsubscribe?.();
     this.titleObserver?.disconnect();
@@ -1875,6 +2058,7 @@ export class BrandWindowController {
     for (const tab of this.browser.tabs) {
       tab.removeAttribute(HIDDEN);
       tab.removeAttribute(EXTENSION_TAB);
+      tab.removeAttribute(SESSION_RESTORE_TAB);
       tab.removeAttribute(AGENT_STATE);
       tab.removeAttribute(AGENT_HOLDER_ATTR);
     }

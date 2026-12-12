@@ -547,6 +547,7 @@ export const BrandRouter = {
         windowState.closedGroups = windowState.closedGroups.filter(keepGroup);
       }
       if (Array.isArray(windowState.tabs)) {
+        const hadTabs = windowState.tabs.length > 0;
         const selected = windowState.tabs[windowState.selected - 1];
         replaceArrayContents(
           windowState.tabs,
@@ -558,7 +559,7 @@ export const BrandRouter = {
             windowState.tabs.indexOf(selected) + 1,
           );
         }
-        if (!windowState.tabs.length && keepEmptyWindow) {
+        if (hadTabs && !windowState.tabs.length && keepEmptyWindow) {
           windowState.tabs.push(blankRestorationTab());
         }
       }

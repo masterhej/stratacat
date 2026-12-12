@@ -43,4 +43,12 @@ add_task(async function interruptedRetirementBlocksReuseAndRestore() {
   Assert.deepEqual(replacement.entries, []);
   Assert.equal("index" in replacement, false);
   Assert.equal(replacement.index, undefined);
+
+  // Deferred restore windows that intentionally carry only closed tabs must stay empty.
+  const deferredClosedOnly = {
+    windows: [{ tabs: [], _closedTabs: [{ state: fresh }] }],
+  };
+  router.validateSessionState(deferredClosedOnly);
+  Assert.deepEqual(deferredClosedOnly.windows[0].tabs, []);
+  Assert.equal(deferredClosedOnly.windows[0]._closedTabs.length, 1);
 });

@@ -5058,3 +5058,208 @@ test("rail switches active selection in place and rebuilds only on structural ch
   assert.equal(rebuiltB.getAttribute("aria-current"), "true");
   assert.equal(rebuiltB.getAttribute("aria-label"), "Beta Renamed");
 });
+
+test("startup attach waits for SessionStore.promiseAllWindowsRestored before selecting brand", async t => {
+  const { sessionStore } = installTestGlobals();
+  let resolveAllRestored;
+  sessionStore.promiseAllWindowsRestored = new Promise(resolve => {
+    resolveAllRestored = resolve;
+  });
+
+  const window = createBrowserWindow();
+  const browser = window.gBrowser;
+  const placeholder = browser.selectedTab;
+  const attachPromise = BrandWindowController.attach(window, createBackend());
+  await flushMicrotasks();
+
+  // SessionStore restores tabs and window extData before resolving promiseAllWindowsRestored.
+  const tabA = browser.addTrustedTab("https://alpha.example/", { userContextId: 1 });
+  const tabB1 = browser.addTrustedTab("https://beta-1.example/", { userContextId: 2 });
+  const tabB2 = browser.addTrustedTab("https://beta-2.example/", { userContextId: 2 });
+  tabB1.lastAccessed = 1000;
+  tabB2.lastAccessed = 5000;
+  browser.selectedTab = tabB2;
+  browser.removeTab(placeholder);
+  sessionStore.setCustomWindowValue(window, ACTIVE_KEY, "brand-b");
+  resolveAllRestored();
+
+  const controller = await attachPromise;
+  t.after(() => controller.destroy());
+
+  assert.equal(controller.active_brand_uuid, "brand-b");
+  assert.equal(browser.selectedTab, tabB2);
+  assert.deepEqual(browser.tabs, [tabA, tabB1, tabB2]);
+  assert.equal(tabA.getAttribute("brand-hidden"), "true");
+  assert.equal(tabB1.getAttribute("brand-hidden"), null);
+  assert.equal(tabB2.getAttribute("brand-hidden"), null);
+});
+
+test("SSWindowRestoring suspends mid-restore TabSelect yanking until SSWindowStateReady and honors manual restore", async t => {
+  const { controller, window, browser, sessionStore } = await setupController();
+  t.after(() => controller.destroy());
+
+  // User explicitly switched to brand-b before triggering a manual session restore.
+  assert.equal(controller.switchBrand("brand-b"), true);
+  assert.equal(controller.hasExplicitBrandSwitch, true);
+
+  // Simulate SessionStore.restoreWindow firing SSWindowRestoring, inserting tabs,
+  // selecting a brand-a tab, then waiting asynchronously (resizePromises) before SSWindowStateReady.
+  window.dispatchEvent(new TestEvent("SSWindowRestoring"));
+  for (const existing of [...browser.tabs]) {
+    browser.removeTab(existing);
+  }
+  const restoredA1 = browser.addTrustedTab("https://alpha-1.example/", { userContextId: 1 });
+  const restoredA2 = browser.addTrustedTab("https://alpha-2.example/", { userContextId: 1 });
+  const restoredB1 = browser.addTrustedTab("https://beta-1.example/", { userContextId: 2 });
+  const restoredB2 = browser.addTrustedTab("https://beta-2.example/", { userContextId: 2 });
+  restoredB1.lastAccessed = 1000;
+  restoredB2.lastAccessed = 9000;
+  browser.selectedTab = restoredA2;
+  for (const tab of [restoredA1, restoredA2, restoredB1, restoredB2]) {
+    browser.tabContainer.dispatchEvent(new TestEvent("TabOpen", { target: tab }));
+    browser.tabContainer.dispatchEvent(new TestEvent("SSTabRestoring", { target: tab }));
+  }
+  browser.tabContainer.dispatchEvent(new TestEvent("TabSelect", { target: restoredA2 }));
+
+  // Even after microtasks flush (simulating async desktop WM resizePromises),
+  // BrandWindowController must NOT yank selection back to brand-b or create phantom tabs.
+  await flushMicrotasks();
+  assert.equal(browser.selectedTab, restoredA2);
+  assert.equal(browser.tabs.length, 4);
+
+  // Clear saved ACTIVE_KEY to also verify brandOfTab(selectedTab) fallback on manual restore.
+  sessionStore.setCustomWindowValue(window, ACTIVE_KEY, "");
+  window.dispatchEvent(new TestEvent("SSWindowStateReady"));
+
+  assert.equal(controller.active_brand_uuid, "brand-a");
+  assert.equal(browser.selectedTab, restoredA2);
+  assert.equal(browser.tabs.length, 4);
+  assert.equal(restoredA1.getAttribute("brand-hidden"), null);
+  assert.equal(restoredA2.getAttribute("brand-hidden"), null);
+  assert.equal(restoredB1.getAttribute("brand-hidden"), "true");
+  assert.equal(restoredB2.getAttribute("brand-hidden"), "true");
+
+  // Switching to brand-b must select its most recently accessed restored tab (restoredB2), not tab 0.
+  controller.selectedTabs.delete("brand-b");
+  assert.equal(controller.switchBrand("brand-b"), true);
+  assert.equal(browser.selectedTab, restoredB2);
+});
+
+test("crash recovery about:sessionrestore and about:welcomeback survive attach as a lone visible tab", async t => {
+  for (const [url, pending] of [
+    ["about:sessionrestore", false],
+    ["about:sessionrestore", true],
+    ["about:welcomeback", false],
+  ]) {
+    const { sessionStore } = installTestGlobals();
+    const window = createBrowserWindow();
+    const browser = window.gBrowser;
+    const initial = browser.selectedTab;
+    assert.equal(contextId(initial), 0);
+    if (pending) {
+      initial.linkedBrowser.currentURI.spec = "about:blank";
+      initial.setAttribute("pending", "true");
+      sessionStore.getSessionHistory = tab =>
+        tab === initial ? { index: 0, entries: [{ url }] } : null;
+    } else {
+      initial.linkedBrowser.currentURI.spec = url;
+    }
+
+    const controller = await BrandWindowController.attach(window, createBackend());
+    t.after(() => controller.destroy());
+
+    assert.deepEqual(browser.tabs, [initial], `${url} (pending=${pending}) must remain the lone tab`);
+    assert.equal(browser.selectedTab, initial);
+    assert.equal(initial.getAttribute("brand-session-restore"), "true");
+    assert.equal(initial.hasAttribute("brand-hidden"), false);
+
+    // Navigating away (e.g. clicking "Start New Session") refilters container 0 and activates a brand tab.
+    const nextUri = { scheme: "chrome", spec: "chrome://browser/content/blanktab.html" };
+    initial.linkedBrowser.currentURI = nextUri;
+    controller.progressListener.onLocationChange(initial.linkedBrowser, { isTopLevel: true }, {}, nextUri);
+    assert.equal(initial.hasAttribute("brand-session-restore"), false);
+    assert.equal(initial.getAttribute("brand-hidden"), "true");
+    assert.equal(controller.brandOfTab(browser.selectedTab), "brand-a");
+    controller.destroy();
+  }
+});
+
+test("Ctrl+Shift+T and RestoreLastClosedTabOrWindowOrSession fall back to last session or closed window without leaking brands", async t => {
+  const { controller, window, browser, sessionStore } = await setupController();
+  t.after(() => controller.destroy());
+
+  let restoreLastSessionCalls = 0;
+  let undoCloseWindowCalls = 0;
+  const reopenedIds = [];
+  sessionStore.canRestoreLastSession = true;
+  sessionStore.restoreLastSession = () => {
+    restoreLastSessionCalls++;
+    sessionStore.canRestoreLastSession = false;
+  };
+  sessionStore.getClosedWindowCount = () => 1;
+  sessionStore.undoCloseWindow = () => {
+    undoCloseWindowCalls++;
+  };
+  sessionStore.undoCloseById = closedId => {
+    reopenedIds.push(closedId);
+    return browser.addTrustedTab("https://reopened.example/", { userContextId: 1 });
+  };
+  // Previous session deferred entries carry removeAfterRestore: true; another brand's tab must never leak.
+  let closedEntries = [
+    { closedId: 10, closedAt: 100, removeAfterRestore: true, state: { userContextId: 1 } },
+    { closedId: 20, closedAt: 200, state: { userContextId: 2 } },
+  ];
+  sessionStore.getClosedTabDataForWindow = () => closedEntries;
+
+  // History:UndoCloseTab stays strictly per-brand and never triggers restoreLastSession.
+  const undoCmd = new TestEvent("command", {
+    target: { id: "History:UndoCloseTab", getAttribute: () => null },
+    cancelable: true,
+  });
+  window.dispatchEvent(undoCmd);
+  await flushMicrotasks();
+  assert.equal(restoreLastSessionCalls, 0);
+  assert.deepEqual(reopenedIds, [10]);
+
+  // With only removeAfterRestore tabs (or none) in active brand, Ctrl+Shift+T restores the last session.
+  reopenedIds.length = 0;
+  const restoreOrSessionCmd = new TestEvent("command", {
+    target: { id: "History:RestoreLastClosedTabOrWindowOrSession", getAttribute: () => null },
+    cancelable: true,
+  });
+  window.dispatchEvent(restoreOrSessionCmd);
+  await flushMicrotasks();
+  assert.equal(restoreLastSessionCalls, 1);
+  assert.deepEqual(reopenedIds, []);
+
+  // Once a tab is closed in the active brand during this session, Ctrl+Shift+T reopens it first even if canRestoreLastSession is true.
+  sessionStore.canRestoreLastSession = true;
+  closedEntries = [
+    { closedId: 10, closedAt: 100, removeAfterRestore: true, state: { userContextId: 1 } },
+    { closedId: 30, closedAt: 300, state: { userContextId: 1 } },
+  ];
+  window.dispatchEvent(new TestEvent("keydown", {
+    key: "T",
+    ctrlKey: true,
+    shiftKey: true,
+    cancelable: true,
+    getModifierState: () => false,
+  }));
+  await flushMicrotasks();
+  assert.equal(restoreLastSessionCalls, 1);
+  assert.deepEqual(reopenedIds, [30]);
+
+  // With no closed tabs in brand-a and canRestoreLastSession false, Ctrl+Shift+T falls back to undoCloseWindow(0).
+  sessionStore.canRestoreLastSession = false;
+  closedEntries = [{ closedId: 20, closedAt: 200, state: { userContextId: 2 } }];
+  window.dispatchEvent(new TestEvent("keydown", {
+    key: "T",
+    ctrlKey: true,
+    shiftKey: true,
+    cancelable: true,
+    getModifierState: () => false,
+  }));
+  await flushMicrotasks();
+  assert.equal(undoCloseWindowCalls, 1);
+  assert.deepEqual(reopenedIds, [30]);
+});
