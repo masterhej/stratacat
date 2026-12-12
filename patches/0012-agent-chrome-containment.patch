@@ -1048,7 +1048,7 @@ diff --git a/browser/components/BrowserContentHandler.sys.mjs b/browser/componen
 diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
 --- a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
 +++ b/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
-@@ -9,8 +9,34 @@ import { BrowserUtils } from "resource://gre/modules/BrowserUtils.sys.mjs";
+@@ -9,9 +9,35 @@
  
  const lazy = {};
  ChromeUtils.defineESModuleGetters(lazy, {
@@ -1056,7 +1056,7 @@ diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/do
 +    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
    EnableDelayHelper: "resource://gre/modules/PromptUtils.sys.mjs",
  });
-+
+ 
 +function resolveAgentLauncherBC(aLauncher, aContext, aParentWindow = null) {
 +  try {
 +    if (aLauncher?.browsingContextId) {
@@ -1080,13 +1080,14 @@ diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/do
 +  } catch {}
 +  return null;
 +}
- 
++
  XPCOMUtils.defineLazyServiceGetter(
    lazy,
-@@ -188,6 +214,19 @@ export class nsUnknownContentTypeDialog {
+   "gReputationService",
+@@ -189,6 +215,19 @@
      this.mContext = aContext;
      this.mReason = aReason;
-
+ 
 +    const launcherBC = resolveAgentLauncherBC(aLauncher, aContext);
 +    if (launcherBC?.top?.agentJobOwnerId) {
 +      // Never pop up unknownContentType.xhtml for agent-owned tabs; route
@@ -1103,16 +1104,106 @@ diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/do
      // Cache some information in case this context goes away:
      try {
        let parent = aContext.getInterface(Ci.nsIDOMWindow);
-@@ -327,6 +366,38 @@ export class nsUnknownContentTypeDialog {
+@@ -296,26 +335,39 @@
+       "chrome://mozapps/locale/downloads/unknownContentType.properties"
+     );
+ 
+-    let parent;
+-    let gDownloadLastDir;
++    let parent = null;
++    let gDownloadLastDir = null;
+     try {
+-      parent = aContext.getInterface(Ci.nsIDOMWindow);
++      let contextWin = aContext?.getInterface?.(Ci.nsIDOMWindow);
++      if (contextWin && !contextWin.closed && contextWin.browsingContext) {
++        parent = contextWin;
++      }
+     } catch (ex) {}
+ 
+-    if (parent) {
+-      gDownloadLastDir = new downloadModule.DownloadLastDir(parent);
+-    } else {
+-      // Use the cached download info, but pick an arbitrary parent window
+-      // because the original one is definitely gone (and nsIFilePicker doesn't like
+-      // a null parent):
+-      gDownloadLastDir = this._mDownloadDir;
+-      for (let someWin of Services.wm.getEnumerator("")) {
+-        // We need to make sure we don't end up with this dialog, because otherwise
+-        // that's going to go away when the user clicks "Save", and that breaks the
+-        // windows file picker that's supposed to show up if we let the user choose
+-        // where to save files...
+-        if (someWin != this.mDialog) {
+-          parent = someWin;
++    const launcherBC = resolveAgentLauncherBC(aLauncher, aContext, parent);
++    const launcherBrandId =
++      Number(launcherBC?.originAttributes?.userContextId) || 0;
++    const launcherIsPrivate = Boolean(launcherBC?.usePrivateBrowsing);
++
++    const isUsableParentWindow = win =>
++      Boolean(win && win != this.mDialog && !win.closed && win.browsingContext);
++
++    if (!isUsableParentWindow(parent)) {
++      parent = null;
++      const topChrome = launcherBC?.topChromeWindow;
++      if (isUsableParentWindow(topChrome)) {
++        parent = topChrome;
++      } else {
++        const recentBrowser = Services.wm.getMostRecentBrowserWindow();
++        if (isUsableParentWindow(recentBrowser)) {
++          parent = recentBrowser;
++        } else {
++          for (let someWin of Services.wm.getEnumerator("")) {
++            // Avoid picking this dialog (which closes on Save) or a dead window.
++            if (isUsableParentWindow(someWin)) {
++              parent = someWin;
++            }
++          }
+         }
+       }
+       if (!parent) {
+@@ -326,7 +378,74 @@
+       }
      }
  
++    if (parent?.docShell) {
++      try {
++        gDownloadLastDir = new downloadModule.DownloadLastDir(
++          parent,
++          launcherIsPrivate,
++          launcherBrandId
++        );
++      } catch (ex) {
++        console.error("HelperAppDlg: DownloadLastDir init failed", ex);
++      }
++    }
++    if (!gDownloadLastDir) {
++      gDownloadLastDir =
++        this._mDownloadDir ||
++        new downloadModule.DownloadLastDir(
++          null,
++          launcherIsPrivate,
++          launcherBrandId
++        );
++    }
++
++    let destinationNotified = false;
++    const notifyDestination = (file, dialogWasShown = false) => {
++      if (destinationNotified) {
++        return;
++      }
++      destinationNotified = true;
++      aLauncher.saveDestinationAvailable(file, dialogWasShown);
++    };
++
      (async () => {
-+      const launcherBC = resolveAgentLauncherBC(aLauncher, aContext, parent);
 +      if (launcherBC?.top?.agentJobOwnerId) {
 +        try {
 +          let agentDir = launcherBC.top.downloadFolderOverride || "";
 +          if (!agentDir) {
-+            agentDir = await lazy.BrandAgentManager.resolveAgentDownloadDirectory?.(launcherBC);
++            agentDir =
++              await lazy.BrandAgentManager.resolveAgentDownloadDirectory?.(
++                launcherBC
++              );
 +          }
 +          if (agentDir) {
 +            await IOUtils.makeDirectory(agentDir, {
@@ -1127,18 +1218,71 @@ diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/do
 +              aSuggestedFileExtension
 +            );
 +            if (agentResult) {
-+              aLauncher.saveDestinationAvailable(agentResult);
++              notifyDestination(agentResult);
 +              return;
 +            }
 +          }
 +        } catch (ex) {
-+          console.error("HelperAppDlg: agent download routing failed closed", ex);
++          console.error(
++            "HelperAppDlg: agent download routing failed closed",
++            ex
++          );
 +        }
 +        // Never open an OS save dialog or save into ~/Downloads for agent tabs.
-+        aLauncher.saveDestinationAvailable(null);
++        notifyDestination(null);
 +        return;
 +      }
 +
        if (!aForcePrompt) {
          // Check to see if the user wishes to auto save to the default download
          // folder without prompting. Note that preference might not be set.
+@@ -356,12 +475,17 @@
+           // Check to make sure we have a valid directory, otherwise, prompt
+           if (result) {
+             // This path is taken when we have a writable default download directory.
+-            aLauncher.saveDestinationAvailable(result);
++            notifyDestination(result);
+             return;
+           }
+         }
+       }
+ 
++      if (!parent?.browsingContext) {
++        notifyDestination(null);
++        return;
++      }
++
+       // Use file picker to show dialog.
+       var nsIFilePicker = Ci.nsIFilePicker;
+       var picker =
+@@ -384,10 +508,12 @@
+       var wildCardExtension = "*";
+       if (aSuggestedFileExtension) {
+         wildCardExtension += aSuggestedFileExtension;
+-        picker.appendFilter(
+-          this.mLauncher.MIMEInfo.description,
+-          wildCardExtension
+-        );
++        try {
++          picker.appendFilter(
++            this.mLauncher.MIMEInfo.description,
++            wildCardExtension
++          );
++        } catch (ex) {}
+       }
+ 
+       picker.appendFilters(nsIFilePicker.filterAll);
+@@ -456,8 +582,11 @@
+         }
+       }
+       // Don't pop up the downloads panel redundantly.
+-      aLauncher.saveDestinationAvailable(result, !!result);
+-    })().catch(console.error);
++      notifyDestination(result, !!result);
++    })().catch(ex => {
++      console.error("HelperAppDlg: promptForSaveToFileAsync failed", ex);
++      notifyDestination(null, false);
++    });
+   }
+ 
+   getFinalLeafName(aLeafName, aFileExt, aAfterFilePicker) {

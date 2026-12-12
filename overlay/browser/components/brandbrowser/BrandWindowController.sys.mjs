@@ -1108,21 +1108,35 @@ export class BrandWindowController {
     return uuid === null || extension || sessionRestore;
   }
 
-  filterTab(tab, uri) {
+  filterTab(tab, uri, { invalidate = true } = {}) {
     const visible = this.isVisibleInBrand(tab, this.active_brand_uuid, uri);
+    let changed = false;
     if (visible) {
       if (tab.hasAttribute(HIDDEN)) {
         tab.removeAttribute(HIDDEN);
+        changed = true;
       }
     } else if (tab.getAttribute(HIDDEN) !== "true") {
       tab.setAttribute(HIDDEN, "true");
+      changed = true;
+    }
+    if (changed && invalidate) {
+      this.browser.tabContainer?._invalidateCachedVisibleTabs?.();
     }
     return visible;
   }
 
   applyTabFilter() {
+    let changed = false;
     for (const tab of this.browser.tabs) {
-      this.filterTab(tab);
+      const wasHidden = tab.getAttribute(HIDDEN) === "true";
+      const visible = this.filterTab(tab, undefined, { invalidate: false });
+      if (wasHidden === visible) {
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.browser.tabContainer?._invalidateCachedVisibleTabs?.();
     }
   }
 

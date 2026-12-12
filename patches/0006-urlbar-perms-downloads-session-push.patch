@@ -188,15 +188,36 @@
  var observer = {
    QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
  
-@@ -110,6 +152,7 @@
+@@ -93,12 +135,12 @@
+ var gDownloadLastDirFile = readLastDirPref();
+ 
+ export class DownloadLastDir {
+-  // aForcePrivate is only used when aWindow is null.
+-  constructor(aWindow, aForcePrivate) {
++  // aForcePrivate is only used when aWindow is null or lacks a docShell.
++  constructor(aWindow, aForcePrivate, aBrandUserContextId = 0) {
+     let isPrivate = false;
+-    if (aWindow === null) {
++    if (!aWindow || !aWindow.docShell) {
+       isPrivate =
+-        aForcePrivate || PrivateBrowsingUtils.permanentPrivateBrowsing;
++        Boolean(aForcePrivate) || PrivateBrowsingUtils.permanentPrivateBrowsing;
+     } else {
+       let loadContext = aWindow.docShell.QueryInterface(Ci.nsILoadContext);
+       isPrivate = loadContext.usePrivateBrowsing;
+@@ -110,6 +152,11 @@
      // safe because we only care about the private browsing state. All the
      // rest of the load context isn't of interest to the content pref service.
      this.fakeContext = isPrivate ? privateLoadContext : nonPrivateLoadContext;
-+    this.brandUserContextId = brandUserContextIdForWindow(aWindow);
++    const explicitBrandId = Number(aBrandUserContextId);
++    this.brandUserContextId =
++      Number.isInteger(explicitBrandId) && explicitBrandId > 0
++        ? explicitBrandId
++        : brandUserContextIdForWindow(aWindow);
    }
  
    isPrivate() {
-@@ -128,7 +171,22 @@
+@@ -128,7 +175,22 @@
      gDownloadLastDirFile = null;
    }
  
@@ -219,7 +240,7 @@
      if (gDownloadLastDirFile && !gDownloadLastDirFile.exists()) {
        gDownloadLastDirFile = null;
      }
-@@ -143,6 +201,10 @@
+@@ -143,6 +205,10 @@
    }
  
    async getFileAsync(aURI) {
@@ -230,7 +251,7 @@
      let plainPrefFile = this.#getLastFile();
      if (!aURI || !lazy.isContentPrefEnabled) {
        return plainPrefFile;
-@@ -181,6 +243,17 @@
+@@ -181,6 +247,17 @@
    }
  
    setFile(aURI, aFile) {

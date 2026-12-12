@@ -1008,3 +1008,185 @@
        // Need a better solution in the future to avoid opening the blank window
        // when command line parameters say we are not going to show a browser
        // window, but for now the blank window getting closed quickly (and
+--- a/browser/components/tabbrowser/content/tab.js
++++ b/browser/components/tabbrowser/content/tab.js
+@@ -223,6 +223,7 @@
+       return (
+         this.isOpen &&
+         !this.hidden &&
++        this.getAttribute("brand-hidden") != "true" &&
+         (!this.group || this.group.isTabVisibleInGroup(this))
+       );
+     }
+--- a/browser/components/tabbrowser/content/tabs.js
++++ b/browser/components/tabbrowser/content/tabs.js
+@@ -928,6 +928,20 @@
+     #visibleTabs;
+ 
+     /**
++     * Count of visible pinned tabs in the active brand view.
++     */
++    get visiblePinnedTabCount() {
++      let count = 0;
++      for (let tab of this.visibleTabs) {
++        if (!tab.pinned) {
++          break;
++        }
++        count++;
++      }
++      return count;
++    }
++
++    /**
+      * @returns {boolean} true if the keyboard focus is on the active tab
+      */
+     get tablistHasFocus() {
+@@ -963,7 +977,7 @@
+ 
+       let focusableItems = [];
+       for (let child of pinnedChildren) {
+-        if (isTab(child)) {
++        if (isTab(child) && child.visible) {
+           focusableItems.push(child);
+         }
+       }
+@@ -971,6 +985,13 @@
+         if (isTab(child) && child.visible) {
+           focusableItems.push(child);
+         } else if (isTabGroup(child)) {
++          if (
++            !child.tabs.some(
++              tab => tab.isOpen && !tab.hidden && tab.getAttribute("brand-hidden") != "true"
++            )
++          ) {
++            continue;
++          }
+           focusableItems.push(child.labelElement);
+ 
+           let visibleTabsInGroup = child.tabs.filter(tab => tab.visible);
+@@ -1006,8 +1027,12 @@
+         if (
+           !(
+             (isTab(child) && child.visible) ||
+-            isTabGroup(child) ||
+-            isSplitViewWrapper(child)
++            (isTabGroup(child) &&
++              child.tabs.some(
++                tab => tab.isOpen && !tab.hidden && tab.getAttribute("brand-hidden") != "true"
++              )) ||
++            (isSplitViewWrapper(child) &&
++              child.tabs.some(tab => tab.visible))
+           )
+         ) {
+           continue;
+--- a/browser/components/tabbrowser/content/drag-and-drop.js
++++ b/browser/components/tabbrowser/content/drag-and-drop.js
+@@ -210,14 +210,17 @@
+         newMargin = pixelsToScroll > 0 ? maxMargin : minMargin;
+       } else {
+         let newIndex = this._getDropIndex(event);
++        let visiblePinnedCount = this._tabbrowserTabs.visiblePinnedTabCount;
+         if (
+           (isSplitViewWrapper(draggedTab) || isTabGroupLabel(draggedTab)) &&
+-          newIndex < gBrowser.pinnedTabCount
++          newIndex < visiblePinnedCount
+         ) {
+-          newIndex = gBrowser.pinnedTabCount;
++          newIndex = visiblePinnedCount;
+         }
+         let children = this._tabbrowserTabs.dragAndDropElements;
+-        if (newIndex == children.length) {
++        if (!children.length) {
++          newMargin = 0;
++        } else if (newIndex == children.length) {
+           let itemRect = children.at(-1).getBoundingClientRect();
+           if (this._tabbrowserTabs.verticalMode) {
+             newMargin = itemRect.bottom - rect.top;
+@@ -313,7 +316,7 @@
+         let newTranslateX = oldTranslateX - translateOffsetX;
+         let newTranslateY = oldTranslateY - translateOffsetY;
+         let isPinned = draggedTab.pinned;
+-        let numPinned = gBrowser.pinnedTabCount;
++        let numPinned = this._tabbrowserTabs.visiblePinnedTabCount;
+         let tabs = this._tabbrowserTabs.dragAndDropElements.slice(
+           isPinned ? 0 : numPinned,
+           isPinned ? numPinned : undefined
+@@ -533,10 +536,11 @@
+         }
+       } else if (isTabGroupLabel(draggedTab)) {
+         const dropIndex = this._getDropIndex(event);
+-        const droppedIntoPinnedArea = dropIndex < gBrowser.pinnedTabCount;
++        const visiblePinnedCount = this._tabbrowserTabs.visiblePinnedTabCount;
++        const droppedIntoPinnedArea = dropIndex < visiblePinnedCount;
+         gBrowser.adoptTabGroup(draggedTab.group, {
+           elementIndex: droppedIntoPinnedArea
+-            ? gBrowser.pinnedTabCount
++            ? visiblePinnedCount
+             : dropIndex,
+         });
+       } else if (draggedTab) {
+@@ -553,10 +557,11 @@
+             selectedTab = tab;
+             indexForSelectedTab = newIndex;
+           } else if (isSplitViewWrapper(tab)) {
+-            const droppedIntoPinnedArea = dropIndex < gBrowser.pinnedTabCount;
++            const visiblePinnedCount = this._tabbrowserTabs.visiblePinnedTabCount;
++            const droppedIntoPinnedArea = dropIndex < visiblePinnedCount;
+             const newSplitView = gBrowser.adoptSplitView(tab, {
+               elementIndex: droppedIntoPinnedArea
+-                ? gBrowser.pinnedTabCount
++                ? visiblePinnedCount
+                 : newIndex,
+               selectTab: true,
+             });
+@@ -605,11 +610,12 @@
+             gBrowser.addRangeToMultiSelectedTabs(firstTab, lastTab);
+           }
+           if (unpinnedSplitViews.length) {
++            const visiblePinnedCount = this._tabbrowserTabs.visiblePinnedTabCount;
+             let firstUnpinnedSplitView =
+-              this._tabbrowserTabs.dragAndDropElements[gBrowser.pinnedTabCount];
++              this._tabbrowserTabs.dragAndDropElements[visiblePinnedCount];
+             let lastUnpinnedSplitView =
+               this._tabbrowserTabs.dragAndDropElements[
+-                gBrowser.pinnedTabCount + unpinnedSplitViews.length - 1
++                visiblePinnedCount + unpinnedSplitViews.length - 1
+               ];
+             gBrowser.addRangeToMultiSelectedTabs(
+               firstUnpinnedSplitView.tabs.at(0),
+@@ -1100,7 +1106,7 @@
+         // Set this before adjusting dragged tab's position
+         let pinnedTabs = this._tabbrowserTabs.visibleTabs.slice(
+           0,
+-          gBrowser.pinnedTabCount
++          this._tabbrowserTabs.visiblePinnedTabCount
+         );
+         let tabsPerRow = 0;
+         let position = RTL_UI
+@@ -1789,7 +1795,7 @@
+ 
+       let tabs = this._tabbrowserTabs.visibleTabs.slice(
+         0,
+-        gBrowser.pinnedTabCount
++        this._tabbrowserTabs.visiblePinnedTabCount
+       );
+ 
+       dragData.animLastScreenY = screenY;
+@@ -1976,7 +1982,7 @@
+       this.#clearPinnedDropIndicatorTimer();
+ 
+       let isPinned = draggedTab.pinned;
+-      let numPinned = gBrowser.pinnedTabCount;
++      let numPinned = this._tabbrowserTabs.visiblePinnedTabCount;
+       let dragAndDropElements = this._tabbrowserTabs.dragAndDropElements;
+       let tabs = dragAndDropElements.slice(
+         isPinned ? 0 : numPinned,
+@@ -2040,7 +2046,7 @@
+         translate = Math.min(Math.max(translate, startBound), endBound);
+       }
+ 
+-      if (!gBrowser.pinnedTabCount && !this._dragToPinPromoCard.shouldRender) {
++      if (!numPinned && !this._dragToPinPromoCard.shouldRender) {
+         let pinnedDropIndicatorMargin = parseFloat(
+           window.getComputedStyle(this._pinnedDropIndicator).marginInline
+         );

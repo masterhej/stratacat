@@ -5263,3 +5263,32 @@ test("Ctrl+Shift+T and RestoreLastClosedTabOrWindowOrSession fall back to last s
   assert.equal(undoCloseWindowCalls, 1);
   assert.deepEqual(reopenedIds, [30]);
 });
+
+test("tab filtering invalidates cached tabContainer visibleTabs and dragAndDropElements on change", async t => {
+  const { controller, browser } = await setupController();
+  t.after(() => controller.destroy());
+
+  let invalidations = 0;
+  browser.tabContainer = {
+    _invalidateCachedVisibleTabs() {
+      invalidations++;
+    },
+  };
+
+  const tabA = browser.addTrustedTab("https://alpha.example/", { userContextId: 1 });
+  const tabB = browser.addTrustedTab("https://beta.example/", { userContextId: 2 });
+  invalidations = 0;
+
+  controller.applyTabFilter();
+  assert.equal(tabA.hasAttribute("brand-hidden"), false);
+  assert.equal(tabB.getAttribute("brand-hidden"), "true");
+  assert.equal(invalidations, 1, "Initial brand-hidden update invalidates tabContainer caches once");
+
+  controller.applyTabFilter();
+  assert.equal(invalidations, 1, "No-op refilter skips redundant invalidation");
+
+  controller.switchBrand("brand-b");
+  assert.equal(tabA.getAttribute("brand-hidden"), "true");
+  assert.equal(tabB.hasAttribute("brand-hidden"), false);
+  assert.ok(invalidations >= 2, "Switching brands invalidates tabContainer caches");
+});

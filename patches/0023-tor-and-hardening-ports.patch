@@ -328,13 +328,16 @@ diff --git a/toolkit/actors/FilesFilterChild.sys.mjs b/toolkit/actors/FilesFilte
 new file mode 100644
 --- /dev/null
 +++ b/toolkit/actors/FilesFilterChild.sys.mjs
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,55 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 +
 +export class FilesFilterChild extends JSWindowActorChild {
 +  handleEvent(event) {
++    if (event.defaultPrevented) {
++      return;
++    }
 +    const { composedTarget } = event;
 +    const dt = event.clipboardData || event.dataTransfer;
 +
@@ -563,15 +566,10 @@ diff --git a/toolkit/components/remotebrowserutils/RemoteWebNavigation.sys.mjs b
 diff --git a/toolkit/modules/ActorManagerParent.sys.mjs b/toolkit/modules/ActorManagerParent.sys.mjs
 --- a/toolkit/modules/ActorManagerParent.sys.mjs
 +++ b/toolkit/modules/ActorManagerParent.sys.mjs
-@@ -350,6 +350,22 @@
-   ExtFind: {
-     child: {
-       esModuleURI: "resource://gre/actors/ExtFindChild.sys.mjs",
-+    },
-+
-+    allFrames: true,
-+  },
-+
+@@ -355,6 +355,22 @@
+     allFrames: true,
+   },
+ 
 +  FilesFilter: {
 +    parent: {
 +      esModuleURI: "resource://gre/actors/FilesFilterParent.sys.mjs",
@@ -580,12 +578,17 @@ diff --git a/toolkit/modules/ActorManagerParent.sys.mjs b/toolkit/modules/ActorM
 +    child: {
 +      esModuleURI: "resource://gre/actors/FilesFilterChild.sys.mjs",
 +      events: {
-+        drop: { capture: true },
-+        paste: { capture: true },
++        drop: { capture: true, mozSystemGroup: true },
++        paste: { capture: true, mozSystemGroup: true },
 +      },
-     },
- 
-     allFrames: true,
++    },
++
++    allFrames: true,
++  },
++
+   FindBar: {
+     parent: {
+       esModuleURI: "resource://gre/actors/FindBarParent.sys.mjs",
 diff --git a/uriloader/exthandler/nsExternalHelperAppService.cpp b/uriloader/exthandler/nsExternalHelperAppService.cpp
 --- a/uriloader/exthandler/nsExternalHelperAppService.cpp
 +++ b/uriloader/exthandler/nsExternalHelperAppService.cpp
