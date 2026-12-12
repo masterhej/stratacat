@@ -17,6 +17,7 @@ const HIDDEN = "brand-hidden";
 const EXTENSION_TAB = "brand-extension-tab";
 const AGENT_STATE = "brand-agent-state";
 const AGENT_EPHEMERAL = "stratacat-agent-ephemeral";
+const AGENT_HANDOFF = "stratacat-agent-handoff";
 const AGENT_HOLDER_ATTR = "brand-agent-holder";
 const TAB_AGENT_STATES = new Set(["active", "paused", "handoff", "shared"]);
 const DEFAULT_ACCENT = "#7c5cff";
@@ -221,12 +222,14 @@ export class BrandWindowController {
       return;
     }
     const tab = this.backend.getAgentTabElement?.(payload.tab_id);
-    if (!tab || tab.ownerGlobal !== this.window || !tab.isConnected) {
+    const tabWin = tab?.ownerGlobal ?? tab?.ownerDocument?.defaultView;
+    if (!tab || tabWin !== this.window || !tab.isConnected) {
       return;
     }
     if (payload.brand_uuid) {
       this.switchBrand(payload.brand_uuid);
     }
+    this.filterTab(tab);
     try {
       this.browser.showTab?.(tab);
       this.browser.selectedTab = tab;
@@ -248,6 +251,14 @@ export class BrandWindowController {
       const existing = box?.getNotificationWithValue?.(value);
       if (existing) {
         box.removeNotification(existing);
+      }
+      const tabWin = tab?.ownerGlobal ?? tab?.ownerDocument?.defaultView;
+      if (tab?.isConnected && tabWin === this.window) {
+        this.filterTab(tab);
+        this.updateTabAgentState(tab);
+        if (tab === this.browser.selectedTab && !this.isVisibleInBrand(tab, this.active_brand_uuid)) {
+          this.ensureSelectedTab();
+        }
       }
     } catch {}
     this.queueStatus();
@@ -916,7 +927,8 @@ export class BrandWindowController {
   }
 
   isVisibleInBrand(tab, uuid = this.active_brand_uuid, uri) {
-    if (tab?.getAttribute?.(AGENT_EPHEMERAL) === "1") {
+    if (tab?.getAttribute?.(AGENT_EPHEMERAL) === "1" &&
+        tab?.getAttribute?.(AGENT_HANDOFF) !== "1") {
       return false;
     }
     const extension = this.isExtensionTab(tab, uri);

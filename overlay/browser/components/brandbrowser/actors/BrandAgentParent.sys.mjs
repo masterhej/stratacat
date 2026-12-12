@@ -1125,7 +1125,45 @@ export class BrandAgentParent extends JSWindowActorParent {
       world: params.world ?? "isolated",
       timeout_ms: params.timeout_ms ?? 5000,
       max_result_bytes: params.max_result_bytes ?? 20000,
-      allow_sensitive_reads: Boolean(params.allow_sensitive_reads),
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+      leaseEpoch: context.leaseEpoch ?? 0,
+    });
+  }
+
+  async inspectSecretTarget(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch (ex) {
+      return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+    }
+    const frameInfo = this._targetFrame(params);
+    if (!frameInfo?.actor) {
+      return { outcome: "stale_ref" };
+    }
+    return frameInfo.actor._query("InspectSecretTarget", {
+      ref: params.ref,
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+      leaseEpoch: context.leaseEpoch ?? 0,
+    });
+  }
+
+  async fillSecretValue(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch (ex) {
+      return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+    }
+    const frameInfo = this._targetFrame(params);
+    if (!frameInfo?.actor) {
+      return { outcome: "stale_ref" };
+    }
+    return frameInfo.actor._query("FillSecretValue", {
+      ref: params.ref,
+      field: params.field ?? "password",
+      secret_value: params.secret_value,
+      expected_origin: params.expected_origin,
+      expected_inner_window_id: params.expected_inner_window_id ?? 0,
+      submit: Boolean(params.submit),
       expectedSnapshotGen: context.snapshotGen ?? 0,
       leaseEpoch: context.leaseEpoch ?? 0,
     });

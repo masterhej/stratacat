@@ -520,6 +520,7 @@ var GeneratedTools = []Tool{
 			Properties: map[string]Property{
 			"tab_id": {Type: "string", Description: "Target tab identifier."},
 			"secret_ref": {Type: "string", Description: "Operator-configured secret alias providing username and password."},
+			"expected_origin": {Type: "string", Description: "Internal origin assertion verified before submitting broker-resolved HTTP auth credentials."},
 			"username": {Type: "string", Description: "Internal broker-resolved username (redacted)."},
 			"password": {Type: "string", Description: "Internal broker-resolved password (redacted)."},
 			"cancel": {Type: "boolean", Description: "Cancel the HTTP auth prompt instead of submitting credentials."},

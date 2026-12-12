@@ -138,7 +138,7 @@ test('concurrent launches share a verified extraction and keep prior digest dire
 
   const env = launchEnv(root, bin);
   const arch = execFileSync(join(bin, 'uname'), ['-m'], { env, encoding: 'utf8' }).trim();
-  const tarball = join(dist, `stratacat-1.1.0-linux-${arch}.tar.xz`);
+  const tarball = join(dist, `stratacat-1.2.0-linux-${arch}.tar.xz`);
   const sums = join(dist, 'SHA256SUMS');
   const marker = join(dist, 'app', 'stratacat', 'browser', '.purgecaches');
   const pack = version => {

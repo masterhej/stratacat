@@ -108,7 +108,7 @@ function fixture(t, host) {
   for (const doc of documents) {
     writeFileSync(join(app, doc), doc.repeat(200));
   }
-  const tarball = join(dir, `stratacat-1.1.0-linux-${host}.tar.xz`);
+  const tarball = join(dir, `stratacat-1.2.0-linux-${host}.tar.xz`);
   run('tar', ['-cJf', tarball, '-C', dir, 'stratacat']);
   return { dir, tarball };
 }
@@ -197,8 +197,8 @@ for (const fallback of [true, false]) {
     const existingChecksums = join(output, 'SHA256SUMS');
     writeFileSync(existingChecksums, 'release checksums\n');
     const args = ['--tarball', tarball, '--output-dir', output];
-    if (!fallback) args.push('--version', '1.1.1~rc1');
-    const version = fallback ? '1.1.0' : '1.1.1~rc1';
+    if (!fallback) args.push('--version', '1.2.1~rc1');
+    const version = fallback ? '1.2.0' : '1.2.1~rc1';
     const deb = run(scripts[0], args, { env: fallback ? fallbackEnv(dir) : process.env }).trim();
     assert.equal(deb, join(output, `stratacat_${version}_${architecture}.deb`));
     assert.deepEqual(readdirSync(output).sort(), ['SHA256SUMS', `stratacat_${version}_${architecture}.deb`]);

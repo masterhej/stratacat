@@ -11,7 +11,18 @@ add_setup(async function initializeAgent() {
 
 add_task(async function policySurvivesReopenAndLegacyRowsDefaultToDisabled() {
   const brand = await backend.saveBrand({ name: "Policy test" });
-  const disabled = { agentAllowed: false, allowedOrigins: [] };
+  const disabled = {
+    agentAllowed: false,
+    allowedOrigins: [],
+    frameOrigins: [],
+    allowKnownEmbeds: true,
+    allowSessionOrigins: false,
+    allowEval: false,
+    maxSessions: 4,
+    defaultTtlS: 600,
+    persistSessionCookies: false,
+    locale: null,
+  };
   Assert.deepEqual(await catalog.getBrandAgentPolicy(brand.uuid), disabled);
   const updated = await backend.saveBrand({
     agentAllowed: true, allowedOrigins: ["https://one.example", "https://two.example"],
@@ -22,10 +33,14 @@ add_task(async function policySurvivesReopenAndLegacyRowsDefaultToDisabled() {
   await catalog.shutdown();
   await catalog.init();
   Assert.deepEqual(await catalog.getBrandAgentPolicy(brand.uuid), {
-    agentAllowed: true, allowedOrigins: updated.allowedOrigins,
+    ...disabled,
+    agentAllowed: true,
+    allowedOrigins: updated.allowedOrigins,
   });
   Assert.deepEqual(await backend.setBrandAgentPolicy(brand.uuid, { agentAllowed: false }), {
-    agentAllowed: false, allowedOrigins: updated.allowedOrigins,
+    ...disabled,
+    agentAllowed: false,
+    allowedOrigins: updated.allowedOrigins,
   });
   Assert.equal((await catalog.items(brand.uuid, "pin")).length, 0);
   await catalog._db.execute("DELETE FROM brand_agent_policy WHERE brand_id = :id", { id: brand.uuid });
@@ -38,7 +53,7 @@ add_task(async function sessionsRespectBrandPolicyAndControlLane() {
   const brand = await backend.saveBrand({ name: "Session policy" });
   await Assert.rejects(manager.dispatch("session.start", { brand: brand.uuid }), /does not allow/);
   await catalog.setBrandAgentPolicy(brand.uuid, {
-    agentAllowed: true, allowedOrigins: ["https://one.example", "https://two.example"],
+    agentAllowed: true, allowedOrigins: ["https://one.example", "https://two.example"], maxSessions: 1,
   });
   await Assert.rejects(manager.dispatch("session.start", { brand: brand.uuid, allowed_origins: ["*"] }), /exceed/);
   const started = await manager.dispatch("session.start", { brand: brand.uuid, allowed_origins: ["https://one.example"] });
@@ -46,7 +61,7 @@ add_task(async function sessionsRespectBrandPolicyAndControlLane() {
   const session = manager.sessionForToken(started.session_token);
   Assert.equal(session.userContextId, brand.userContextId);
   Assert.ok(manager.isLeaseCurrent(started.job_owner_id, session.leaseEpoch));
-  await Assert.rejects(manager.dispatch("session.start", { brand: brand.uuid }), /already has/);
+  await Assert.rejects(manager.dispatch("session.start", { brand: brand.uuid }), /max concurrent sessions/);
   Assert.equal(backend.getAgentBrandSnapshot(brand.uuid).agent, "active");
   Assert.equal(backend.pauseBrandAgent(brand.uuid).agent, "paused");
   await Assert.rejects(manager.dispatch("tab.open", { ...params, url: "about:blank" }), /paused/);
@@ -54,7 +69,8 @@ add_task(async function sessionsRespectBrandPolicyAndControlLane() {
   await Assert.rejects(manager.dispatch("tab.open", { ...params, url: "https://two.example" }), /allowlist/);
 
   let release;
-  session.actionQueue = new Promise(resolve => { release = resolve; });
+  const releasePromise = new Promise(resolve => { release = resolve; });
+  session.sessionQueue.enqueue(() => releasePromise);
   let ran = false;
   const queued = manager._withSessionMutation(session.id, false, () => { ran = true; });
   const status = await manager.dispatch("session.status", params);
@@ -62,7 +78,7 @@ add_task(async function sessionsRespectBrandPolicyAndControlLane() {
   const stopped = manager.dispatch("session.stop", params);
   release();
   await Assert.rejects(queued, /released lease/);
-  Assert.deepEqual(await stopped, { ok: true });
+  Assert.deepEqual(await stopped, { ok: true, closed_tabs: 0, kept_tabs: 0 });
   Assert.ok(!ran);
   Assert.equal(manager.sessionForToken(started.session_token), null);
   Assert.equal(backend.getBrandStatus(brand.uuid).agent, "idle");
@@ -604,7 +620,7 @@ add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
     agent.resumeBrandAgent(brand.uuid);
     Assert.deepEqual(await agent.dispatch("tab.release", {
       session_id: session.id, tab_id: started.tabs[0].tab_id,
-    }), { ok: true, released: true });
+    }), { ok: true, released: true, released_to: "human" });
     Assert.equal(agent.getTabAgentState(first), null);
     Assert.equal(session.tabs.size, 1);
     checkOrigins("https://second.example");
@@ -615,7 +631,7 @@ add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
     await agent.toggleTabAgentShare(first);
     Assert.deepEqual(await agent.dispatch("tab.close", {
       session_id: session.id, tab_id: agent.listTabs(session.id).tabs[0].tab_id,
-    }), { ok: true, released: true });
+    }), { ok: true, released: true, released_to: "human" });
     Assert.equal(agent.getTabAgentState(first), null);
     Assert.ok(!first.closedByAgent);
     checkOrigins();
@@ -652,7 +668,7 @@ add_task(async function fetchRequiresAllowedOriginsAndTheSameLeasedBrand() {
     isConnected: true,
     browsingContext: { agentJobOwnerId: session.jobOwnerId, originAttributes: { userContextId: brand.userContextId } },
   };
-  const record = { id: "fetch", browser, tab: { linkedBrowser: browser } };
+  const record = { id: "fetch", ownerSessionId: session.id, browser, tab: { linkedBrowser: browser } };
   session.tabs.set(record.id, record);
   const params = { session_id: session.id, tab_id: record.id };
   let calls = 0;
@@ -855,7 +871,10 @@ add_task(function extractBoundsTextAndOnlyDisclosesCookieNames() {
   const result = extract({ mode: "text", max_chars: 1 });
   Assert.deepEqual(result.cookie_names, ["session", "pref"]);
   Assert.ok(!JSON.stringify(result).includes("secret"));
-  Assert.equal(result.text.length, 256);
+  Assert.equal(result.text.length, 1);
+  Assert.equal(result.truncated, true);
+  Assert.equal(result.total_chars, 300);
+  Assert.equal(result.next_offset, 1);
   Assert.deepEqual(extract({ scope_ref: "@f0e1" }), { outcome: "stale_ref" });
   document.body = null;
   Assert.deepEqual(extract({}), { outcome: "navigated" });

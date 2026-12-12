@@ -49,6 +49,7 @@ var commands = map[string]command{
 	"drag":               {"drag", []string{"tab_id", "from_ref", "to_ref"}},
 	"scroll":             {"scroll", []string{"tab_id", "ref"}},
 	"fill":               {"fill", []string{"tab_id", "ref", "text"}},
+	"fill-secret":        {"fill_secret", []string{"tab_id", "ref", "secret_ref"}},
 	"fill-http-auth":     {"fill_http_auth", []string{"tab_id"}},
 	"insert":             {"insert_text", []string{"tab_id", "text"}},
 	"press":              {"press_key", []string{"tab_id", "key"}},

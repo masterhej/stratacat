@@ -47,6 +47,20 @@ func DescribeError(err error) StructuredError {
 			Data:      rpc.ExtraData(),
 		}
 	}
+	var coded interface{ AgentCode() string }
+	if errors.As(err, &coded) {
+		code := coded.AgentCode()
+		if code == "" {
+			code = "internal_error"
+		}
+		meta := LookupErrorMeta(code)
+		return StructuredError{
+			Code:      code,
+			Message:   err.Error(),
+			Retryable: meta.Retryable,
+			Hint:      meta.Hint,
+		}
+	}
 	meta := LookupErrorMeta("internal_error")
 	return StructuredError{
 		Code:      "internal_error",

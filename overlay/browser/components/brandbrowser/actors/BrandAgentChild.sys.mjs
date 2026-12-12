@@ -1004,6 +1004,10 @@ export class BrandAgentChild extends JSWindowActorChild {
         return this.scrollDimensions();
       case "BrandAgent:EvaluateScript":
         return this.evaluateScript(args);
+      case "BrandAgent:InspectSecretTarget":
+        return this.inspectSecretTarget(args);
+      case "BrandAgent:FillSecretValue":
+        return this.fillSecretValue(args);
       case "BrandAgent:BindFrameElement":
         return this.bindFrameElement(args);
       case "BrandAgent:ReleaseInput":
@@ -2742,6 +2746,159 @@ ${expr}
       if (timer != null) {
         clearTimeout(timer);
       }
+    }
+  }
+
+  _strictDocumentOrigin(win, doc) {
+    const principal = doc?.nodePrincipal;
+    if (principal) {
+      if (principal.isNullPrincipal) {
+        return "";
+      }
+      const pOrigin = String(principal.originNoSuffix ?? "");
+      if (!pOrigin || pOrigin === "null" || !/^https?:\/\//iu.test(pOrigin)) {
+        return "";
+      }
+      return pOrigin;
+    }
+    try {
+      const origin = new URL(String(win?.location?.href ?? "")).origin;
+      return /^https?:\/\//iu.test(origin) ? origin : "";
+    } catch {
+      return "";
+    }
+  }
+
+  inspectSecretTarget({ ref = "", expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    ensureRefState(this, leaseEpoch);
+    const win = this.win;
+    const doc = win?.document;
+    if (!win || !doc) {
+      return { outcome: "navigated", detail: "document unavailable" };
+    }
+    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
+    const el = resolved.element;
+    if (!el || el.isConnected === false) {
+      return { outcome: "stale_ref" };
+    }
+    const tag = String(el.localName ?? "").toLowerCase();
+    const rawType = tag === "input" ? String(el.getAttribute?.("type") ?? el.type ?? "text").toLowerCase() : tag;
+    const blockedInputTypes = new Set(["file", "hidden", "submit", "button", "reset", "image", "checkbox", "radio"]);
+    const isContentEditable = Boolean(el.isContentEditable || el.getAttribute?.("contenteditable") === "true" || el.getAttribute?.("contenteditable") === "");
+    const fillable = (tag === "input" && !blockedInputTypes.has(rawType)) || tag === "textarea" || isContentEditable;
+    if (!fillable || el.disabled || el.readOnly) {
+      return {
+        outcome: "secret_target_invalid",
+        detail: `Target ref ${ref} (${rawType || tag}) is not a writable text/credential field`,
+      };
+    }
+    const origin = this._strictDocumentOrigin(win, doc);
+    if (!origin) {
+      return {
+        outcome: "secret_target_invalid",
+        detail: "Secret injection requires a non-opaque http:// or https:// document principal",
+      };
+    }
+    const innerWindowId = numberOrZero(this.innerWindowId);
+    if (!innerWindowId) {
+      return {
+        outcome: "secret_target_invalid",
+        detail: "Target window does not have a valid innerWindowId",
+      };
+    }
+    return {
+      outcome: "ready",
+      origin,
+      url: String(win.location?.href ?? ""),
+      input_type: isContentEditable ? "contenteditable" : rawType,
+      is_sensitive: Boolean(sensitiveKindFor(el)),
+      inner_window_id: innerWindowId,
+    };
+  }
+
+  async fillSecretValue({
+    ref = "",
+    field = "password",
+    secret_value = "",
+    expected_origin = "",
+    expected_inner_window_id = 0,
+    submit = false,
+    expectedSnapshotGen = 0,
+    leaseEpoch = 0,
+  } = {}) {
+    ensureRefState(this, leaseEpoch);
+    const win = this.win;
+    const doc = win?.document;
+    if (!win || !doc) {
+      return { outcome: "navigated", detail: "document unavailable" };
+    }
+    const currentInnerWindowId = numberOrZero(this.innerWindowId);
+    const expectedWinId = numberOrZero(expected_inner_window_id);
+    if (!expectedWinId || !currentInnerWindowId || expectedWinId !== currentInnerWindowId) {
+      return { outcome: "secret_target_invalid", detail: "Target window changed or lacks valid innerWindowId" };
+    }
+    const currentOrigin = this._strictDocumentOrigin(win, doc);
+    if (!expected_origin || !currentOrigin || currentOrigin !== expected_origin) {
+      return {
+        outcome: "secret_origin_mismatch",
+        detail: "Document origin changed or became opaque before secret could be filled",
+      };
+    }
+    const inspected = this.inspectSecretTarget({ ref, expectedSnapshotGen, leaseEpoch });
+    if (inspected.outcome !== "ready") {
+      return inspected;
+    }
+    if (String(field || "password") === "password" && !inspected.is_sensitive && inspected.input_type !== "password") {
+      return {
+        outcome: "secret_target_invalid",
+        detail: "Password secrets can only be injected into password or sensitive credential inputs",
+      };
+    }
+    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
+    const el = resolved.element;
+    const valueStr = String(secret_value ?? "");
+    try {
+      const tag = String(el.localName ?? "").toLowerCase();
+      el.focus?.();
+      if ((el.isContentEditable || el.getAttribute?.("contenteditable") === "true" || el.getAttribute?.("contenteditable") === "") &&
+          tag !== "input" && tag !== "textarea") {
+        el.textContent = valueStr;
+      } else {
+        const proto = tag === "textarea"
+          ? win?.HTMLTextAreaElement?.prototype
+          : tag === "input"
+            ? win?.HTMLInputElement?.prototype
+            : null;
+        const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : null;
+        if (nativeSetter) {
+          nativeSetter.call(el, valueStr);
+        } else {
+          el.value = valueStr;
+        }
+      }
+      const InputEv = win.InputEvent ?? win.Event;
+      el.dispatchEvent?.(new InputEv("input", { bubbles: true, cancelable: false, composed: true }));
+      el.dispatchEvent?.(new win.Event("change", { bubbles: true, cancelable: false, composed: true }));
+      if (submit) {
+        try {
+          if (typeof this.pressKey === "function") {
+            await this.pressKey({ ref, key: "Enter", expectedSnapshotGen, leaseEpoch });
+          } else {
+            el.form?.requestSubmit?.();
+          }
+        } catch {}
+      }
+      // NEVER include secret_value or any substring of it in the return payload (#12).
+      return {
+        outcome: "filled",
+        length: valueStr.length,
+        field_type: inspected.input_type,
+      };
+    } catch {
+      return {
+        outcome: "input_failed",
+        detail: "Failed to fill secret value into target field",
+      };
     }
   }
 

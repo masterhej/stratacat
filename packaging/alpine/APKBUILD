@@ -1,11 +1,11 @@
 pkgname=stratacat
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=0
-pkgdesc="Multi-profile privacy browser with per-profile VPN routing"
+pkgdesc="Multi-profile privacy browser with per-profile VPN routing and background AI agent"
 url="https://cyberfracture.com"
 arch="x86_64"
 license="MPL-2.0"
-depends="musl libstdc++ scudo-malloc gtk+3.0 dbus-glib libxt alsa-lib libpulse nss ffmpeg7-libavcodec ca-certificates font-dejavu"
+depends="musl libstdc++ scudo-malloc gtk+3.0 libxt alsa-lib libpulse nss ffmpeg7-libavcodec ca-certificates font-dejavu"
 makedepends="patchelf"
 options="!check !strip"
 source="$pkgname-$pkgver-linux-musl-$arch.tar.xz"

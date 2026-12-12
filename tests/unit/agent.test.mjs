@@ -5,6 +5,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import * as protocol from "../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs";
+import * as authLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs";
 
 const component = new URL("../../overlay/browser/components/brandbrowser/", import.meta.url);
 
@@ -57,26 +58,36 @@ function serverFixture(platform) {
   };
   const server = loadGeckoModule("BrandAgentServer", {
     ...protocol,
+    ...authLogic,
     crypto: webcrypto,
     console: { info() {}, error() {} },
     BrandAgentManager: manager,
+    BrandAgentAudit: { init: async () => {}, append() {}, query: async () => [], shutdown: async () => {} },
     FileUtils: { File },
     Ci: {},
     Cc: { "@mozilla.org/network/server-socket;1": { createInstance: () => socket } },
     Services: {
       appinfo: { OS: platform, processID: 12345 },
       env: { get: key => key === "LOCALAPPDATA" ? localAppData : "" },
+      prefs: {
+        getBoolPref: (_k, d) => d,
+        getStringPref: (_k, d) => d,
+        getIntPref: (_k, d) => d,
+      },
     },
     PathUtils: {
       profileDir,
       join: paths.join,
       filename: paths.basename,
+      parent: paths.dirname,
       isAbsolute: paths.isAbsolute,
     },
     IOUtils: {
+      async exists() { return true; },
       async makeDirectory() {},
       async createUniqueFile(dir, prefix) { return paths.join(dir, prefix + "temp"); },
       async writeUTF8(path, data) { files.set(path, data); },
+      async setPermissions() {},
       async move(from, to) { files.set(to, files.get(from)); files.delete(from); },
       async remove(path) { calls.push(["remove", path]); files.delete(path); },
     },
@@ -104,22 +115,22 @@ test("macOS socket layout preserves the byte budget and uses the real temporary 
 test("macOS verifies BSD stat modes and unwinds a partially bound Unix socket", async () => {
   const { server, socket, calls, files } = serverFixture("Darwin");
   const socketPath = "/private/tmp/bb-501/12345678-12345.sock";
-  server._readSystemCommand = async (command, args) => {
-    if (command === "id") {
-      return "501";
+  server._readAbsoluteCommand = async (candidates, args) => {
+    if (candidates.some(c => c.endsWith("/id"))) {
+      return args[0] === "-g" ? "20" : "501";
     }
-    assert.equal(command, "stat");
-    assert.deepEqual(Array.from(args.slice(0, 3)), ["-f", "%u:%Mp%Lp", "--"]);
+    assert.ok(candidates.some(c => c.endsWith("/stat")));
+    assert.deepEqual(Array.from(args.slice(0, 3)), ["-f", "%u:%g:%Mp%Lp", "--"]);
     const modes = new Map([
-      ["/private", "0:0755"],
-      ["/private/tmp", "0:1777"],
-      ["/private/tmp/bb-501", "501:0700"],
-      ["/tmp", "0:1755"],
+      ["/private", "0:0:0755"],
+      ["/private/tmp", "0:0:1777"],
+      ["/private/tmp/bb-501", "501:20:0700"],
+      ["/tmp", "0:0:1755"],
     ]);
     assert.ok(modes.has(args[3]));
     return modes.get(args[3]);
   };
-  await assert.rejects(server._verifyDirectory("/tmp", 501, false), /Unsafe agent socket directory/);
+  await assert.rejects(server._verifyDirectory("/tmp", 501, false, 20), /Unsafe agent socket directory/);
   socket.initWithFilename = (file, mode) => {
     assert.equal(file.path, socketPath);
     assert.equal(mode, 0o600);
@@ -138,9 +149,11 @@ test("Windows publishes IPv4 loopback discovery and removes it even when shutdow
   const { server, manager, calls, files, profileDir, localAppData } = serverFixture("WINNT");
   server._readSystemCommand = async () => assert.fail("Windows used a POSIX system command");
   await server._start();
-  assert.deepEqual(calls, [["tcp", 0, true, -1], [
-    "remove", win32.join(localAppData, "bb", ".12345678-12345.json.temp"),
-  ]]);
+  assert.deepEqual(calls, [
+    ["remove", win32.join(profileDir, "agent-management.token")],
+    ["tcp", 0, true, -1],
+    ["remove", win32.join(localAppData, "bb", ".12345678-12345.json.temp")],
+  ]);
   const discoveryPath = win32.join(localAppData, "bb", "12345678-12345.json");
   assert.equal(server.discoveryPath, discoveryPath);
   assert.equal(server.socketPath, null);

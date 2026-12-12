@@ -14,6 +14,7 @@ import (
 	"brandbrowser-agent/internal/browser"
 	"brandbrowser-agent/internal/client"
 	"brandbrowser-agent/internal/protocol"
+	"brandbrowser-agent/internal/secrets"
 )
 
 type bufferedNotification struct {
@@ -33,8 +34,9 @@ type session struct {
 	target     client.Target
 	active     browser.SessionHandle
 	sessions   map[string]browser.SessionHandle
-	byBrand    map[string]string
-	seenTokens []string
+	byBrand     map[string]string
+	seenTokens  []string
+	seenSecrets []string
 
 	// pinnedSessionToken is set only when MCP is launched with explicit --session/--token.
 	pinnedSessionToken string
@@ -126,6 +128,21 @@ func (s *session) rememberTokenLocked(token string) {
 	}
 }
 
+func (s *session) rememberSecretLocked(secret string) {
+	if secret == "" {
+		return
+	}
+	for _, existing := range s.seenSecrets {
+		if existing == secret {
+			return
+		}
+	}
+	s.seenSecrets = append(s.seenSecrets, secret)
+	if len(s.seenSecrets) > 64 {
+		s.seenSecrets = s.seenSecrets[len(s.seenSecrets)-64:]
+	}
+}
+
 func (s *session) knownTokens() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -137,8 +154,9 @@ func (s *session) knownTokens() []string {
 			s.rememberTokenLocked(h.Token)
 		}
 	}
-	out := make([]string, len(s.seenTokens))
-	copy(out, s.seenTokens)
+	out := make([]string, 0, len(s.seenTokens)+len(s.seenSecrets))
+	out = append(out, s.seenTokens...)
+	out = append(out, s.seenSecrets...)
 	return out
 }
 
@@ -402,7 +420,30 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 	}
 
 	var result json.RawMessage
-	if err := conn.Call(ctx, tool.Method, args, &result); err != nil {
+	recordSecret := func(sec string) {
+		if sec == "" {
+			return
+		}
+		s.mu.Lock()
+		s.rememberSecretLocked(sec)
+		s.mu.Unlock()
+	}
+	rpcCall := func(c context.Context, method string, p map[string]json.RawMessage) (json.RawMessage, error) {
+		var out json.RawMessage
+		if e := conn.Call(c, method, p, &out); e != nil {
+			return nil, e
+		}
+		return out, nil
+	}
+	switch tool.Method {
+	case "input.fill_secret":
+		result, err = secrets.ExecuteFillSecret(ctx, secrets.DefaultBroker(), rpcCall, recordSecret, args)
+	case "input.fill_http_auth":
+		result, err = secrets.ExecuteFillHTTPAuth(ctx, secrets.DefaultBroker(), rpcCall, recordSecret, args)
+	default:
+		err = conn.Call(ctx, tool.Method, args, &result)
+	}
+	if err != nil {
 		if targetHandle.ID != "" && targetHandle.Token != "" && sessionRejected(err) {
 			s.clearHandle(targetHandle)
 		}

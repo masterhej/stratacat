@@ -20,6 +20,7 @@ import (
 	"brandbrowser-agent/internal/fsbroker"
 	"brandbrowser-agent/internal/mcp"
 	"brandbrowser-agent/internal/protocol"
+	"brandbrowser-agent/internal/secrets"
 )
 
 type options struct {
@@ -579,7 +580,47 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 	defer conn.Close()
 
 	var result json.RawMessage
-	if err := conn.Call(ctx, tool.Method, params, &result); err != nil {
+	switch tool.Method {
+	case "input.fill_secret":
+		result, err = secrets.ExecuteFillSecret(
+			ctx,
+			secrets.DefaultBroker(),
+			func(c context.Context, method string, p map[string]json.RawMessage) (json.RawMessage, error) {
+				var out json.RawMessage
+				if e := conn.Call(c, method, p, &out); e != nil {
+					return nil, e
+				}
+				return out, nil
+			},
+			func(sec string) {
+				if seenTokens != nil && sec != "" {
+					*seenTokens = append(*seenTokens, sec)
+				}
+			},
+			params,
+		)
+	case "input.fill_http_auth":
+		result, err = secrets.ExecuteFillHTTPAuth(
+			ctx,
+			secrets.DefaultBroker(),
+			func(c context.Context, method string, p map[string]json.RawMessage) (json.RawMessage, error) {
+				var out json.RawMessage
+				if e := conn.Call(c, method, p, &out); e != nil {
+					return nil, e
+				}
+				return out, nil
+			},
+			func(sec string) {
+				if seenTokens != nil && sec != "" {
+					*seenTokens = append(*seenTokens, sec)
+				}
+			},
+			params,
+		)
+	default:
+		err = conn.Call(ctx, tool.Method, params, &result)
+	}
+	if err != nil {
 		return err
 	}
 	printedResult := result

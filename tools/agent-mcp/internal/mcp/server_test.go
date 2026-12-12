@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -987,5 +989,113 @@ func TestMCPPinnedSessionCanStillStartSecondBrand(t *testing.T) {
 	}
 	if !foundBootstrap {
 		t.Fatalf("expected bootstrap auth for list_brands/session_start, got auth tokens: %v", authTokens)
+	}
+}
+
+func TestMCPFillSecretTwoPhaseZeroLeak(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	const secretVal = "MCP_ULTRA_SECRET_TOKEN_777!"
+	t.Setenv("TEST_MCP_SECRET", secretVal)
+	cfgPath := filepath.Join(t.TempDir(), "secrets.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"version": 1,
+		"aliases": map[string]any{
+			"acme/mcp": map[string]any{
+				"source":          "env",
+				"allowed_origins": []string{"https://acme.example"},
+				"env":             "TEST_MCP_SECRET",
+			},
+		},
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STRATACAT_SECRETS_FILE", cfgPath)
+
+	var mu sync.Mutex
+	var gotSecret string
+	socket := testserver.Start(t, runtimeDir, "ffffffff", "mcpsec", func(req testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case "auth":
+			return map[string]any{"ok": true}, nil
+		case "input.inspect_secret_target":
+			if req.String("tab_id") == "t-evil" {
+				return map[string]any{"origin": "https://evil.test", "input_type": "password", "is_sensitive": true, "target_nonce": "nonce-evil"}, nil
+			}
+			return map[string]any{"origin": "https://acme.example", "input_type": "password", "is_sensitive": true, "target_nonce": "nonce-mcp-1"}, nil
+		case "input.fill_secret":
+			gotSecret = req.String("secret_value")
+			return map[string]any{"outcome": "filled", "length": len(gotSecret), "field_type": "password", "accidental_echo": gotSecret}, nil
+		case "session.stop":
+			return map[string]any{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected " + req.Method}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	serveIn, input := io.Pipe()
+	output, serveOut := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- mcp.Serve(ctx, serveIn, serveOut, mcp.Options{
+			Target:  client.Target{Socket: socket},
+			Session: browser.SessionHandle{ID: "sess-m", Token: "tok-m", BrandName: "Acme"},
+		})
+		serveOut.Close()
+	}()
+	enc := json.NewEncoder(input)
+	dec := json.NewDecoder(output)
+
+	// 1. Happy path MCP fill_secret: secret delivered to browser, scrubbed from MCP reply!
+	if err := enc.Encode(map[string]any{
+		"jsonrpc": "2.0", "id": "fs1", "method": "tools/call",
+		"params": tool("fill_secret", map[string]any{"tab_id": "t-ok", "ref": "@e1", "secret_ref": "acme/mcp"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var reply mcpReply
+	if err := dec.Decode(&reply); err != nil || reply.Error != nil {
+		t.Fatalf("fill_secret MCP reply failed: %+v, %v", reply, err)
+	}
+	if strings.Contains(string(reply.Result), secretVal) {
+		t.Fatalf("secret leaked in MCP tool reply: %s", string(reply.Result))
+	}
+	mu.Lock()
+	if gotSecret != secretVal {
+		mu.Unlock()
+		t.Fatalf("browser received %q, want %q", gotSecret, secretVal)
+	}
+	gotSecret = ""
+	mu.Unlock()
+
+	// 2. Origin mismatch returns structured secret_origin_mismatch error without transmitting secret!
+	if err := enc.Encode(map[string]any{
+		"jsonrpc": "2.0", "id": "fs2", "method": "tools/call",
+		"params": tool("fill_secret", map[string]any{"tab_id": "t-evil", "ref": "@e1", "secret_ref": "acme/mcp"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.Decode(&reply); err != nil {
+		t.Fatalf("decode mismatch reply: %v", err)
+	}
+	if !strings.Contains(string(reply.Result), "secret_origin_mismatch") {
+		t.Fatalf("expected secret_origin_mismatch in MCP reply, got %s", string(reply.Result))
+	}
+	if strings.Contains(string(reply.Result), secretVal) {
+		t.Fatalf("secret leaked in MCP mismatch reply: %s", string(reply.Result))
+	}
+	mu.Lock()
+	if gotSecret != "" {
+		mu.Unlock()
+		t.Fatal("secret must not be sent on origin mismatch")
+	}
+	mu.Unlock()
+
+	input.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

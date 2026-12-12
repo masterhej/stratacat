@@ -36,7 +36,7 @@ add_task(async function test_agent_background_isolation_input_upload_popup_and_t
   await IOUtils.writeUTF8(secretPath, "do-not-leak");
 
   registerCleanupFunction(async () => {
-    await manager.stopAll?.().catch(() => {});
+    await manager.stopAllSessions?.().catch(() => {});
     await IOUtils.remove(uploadDir, { recursive: true, ignoreAbsent: true });
     await IOUtils.remove(outsideDir, { recursive: true, ignoreAbsent: true });
   });

@@ -938,12 +938,31 @@ export function validateRpcParams(method, params = {}) {
         errors.push("accept must be a boolean");
       }
       break;
+    case "input.inspect_secret_target":
+      validateSessionAndTab(params, errors, { tab: true });
+      if (!parseFrameRef(params.ref)) {
+        errors.push("ref must be a valid element reference");
+      }
+      break;
+    case "input.fill_secret":
+      validateSessionAndTab(params, errors, { tab: true });
+      if (!parseFrameRef(params.ref)) {
+        errors.push("ref must be a valid element reference");
+      }
+      optionalString(params, "secret_ref", errors);
+      optionalChoice(params, "field", ["password", "username", "totp"], errors);
+      optionalBoolean(params, "submit", errors);
+      optionalString(params, "target_nonce", errors);
+      optionalString(params, "expected_origin", errors);
+      optionalString(params, "secret_value", errors);
+      break;
     case "input.fill_http_auth":
       validateSessionAndTab(params, errors, { tab: true });
       optionalBoolean(params, "cancel", errors);
       optionalString(params, "username", errors);
       optionalString(params, "password", errors);
       optionalString(params, "secret_ref", errors);
+      optionalString(params, "expected_origin", errors);
       break;
     case "network.log":
       validateSessionAndTab(params, errors, { tab: true });

@@ -11,7 +11,8 @@ export XDG_CACHE_HOME="$test_xdg_dir/cache"
 mkdir -- "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
 
 if (( $# == 0 )); then
-    node --test "$repo_dir/tests/unit/core.test.mjs" "$repo_dir/tests/unit/agent_protocol.test.mjs" "$repo_dir/tests/unit/privacy_presets_and_endpoints.test.mjs"
+    node "$repo_dir/scripts/gen-agent-contract.mjs" --check
+    node --test "$repo_dir/tests/unit/"*.test.mjs
     node --test "$overlay_dir/browser/components/brandbrowser/content/brand-ui.test.mjs"
     go test -C "$repo_dir/tools/vpn-bridge" -count=1 -race ./...
     go test -C "$repo_dir/tools/agent-mcp" -count=1 -race ./...

@@ -271,6 +271,7 @@
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "secret_ref": { "type": "string", "description": "Operator-configured secret alias providing username and password." },
+        "expected_origin": { "type": "string", "description": "Internal origin assertion verified before submitting broker-resolved HTTP auth credentials." },
         "username": { "type": "string", "description": "Internal broker-resolved username (redacted)." },
         "password": { "type": "string", "description": "Internal broker-resolved password (redacted)." },
         "cancel": { "type": "boolean", "default": false, "description": "Cancel the HTTP auth prompt instead of submitting credentials." }

@@ -461,6 +461,7 @@
 | --- | --- | :---: | --- |
 | `tab_id` | string | yes | Target tab identifier. |
 | `secret_ref` | string | no | Operator-configured secret alias providing username and password. |
+| `expected_origin` | string | no | Internal origin assertion verified before submitting broker-resolved HTTP auth credentials. |
 | `username` | string | no | Internal broker-resolved username (redacted). |
 | `password` | string | no | Internal broker-resolved password (redacted). |
 | `cancel` | boolean | no | Cancel the HTTP auth prompt instead of submitting credentials. |

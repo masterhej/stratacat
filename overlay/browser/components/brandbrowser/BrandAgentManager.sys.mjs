@@ -20,6 +20,7 @@ import {
 } from "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs";
 import {
   AGENT_EPHEMERAL_ATTR,
+  AGENT_HANDOFF_ATTR,
   AGENT_OWNED_ATTR,
   AdvisoryBrandLockManager,
   DEFAULT_MAX_SESSIONS_PER_BRAND,
@@ -247,7 +248,11 @@ function constantTimeEqual(a, b) {
   return constantTimeStringEqual(sha256Digest(sa), sha256Digest(sb));
 }
 
-function markAgentTabAttributes(tab, { owned = true, ephemeral = true } = {}) {
+function tabWindow(tab, fallback = null) {
+  return tab?.ownerGlobal ?? tab?.ownerDocument?.defaultView ?? fallback;
+}
+
+function markAgentTabAttributes(tab, { owned = true, ephemeral = true, handoff = false } = {}) {
   if (!tab?.setAttribute) {
     return;
   }
@@ -260,6 +265,11 @@ function markAgentTabAttributes(tab, { owned = true, ephemeral = true } = {}) {
     tab.setAttribute(AGENT_EPHEMERAL_ATTR, "1");
   } else {
     tab.removeAttribute?.(AGENT_EPHEMERAL_ATTR);
+  }
+  if (handoff) {
+    tab.setAttribute(AGENT_HANDOFF_ATTR, "1");
+  } else {
+    tab.removeAttribute?.(AGENT_HANDOFF_ATTR);
   }
 }
 
@@ -389,6 +399,7 @@ export const BrandAgentManager = {
   _releasingTabs: new WeakMap(),
   _observerRegistered: false,
   _recoveredSessions: new Map(),
+  _secretNonces: new Map(),
   _downloadsList: null,
   _downloadsView: null,
   _trackedDownloads: new WeakMap(),
@@ -491,7 +502,7 @@ export const BrandAgentManager = {
   },
 
   _safeCloseAgentTab(tab) {
-    const win = tab?.ownerGlobal;
+    const win = tabWindow(tab);
     const gBrowser = win?.gBrowser;
     if (!gBrowser || !tab?.isConnected || tab.closing) {
       return;
@@ -515,6 +526,7 @@ export const BrandAgentManager = {
       });
     } catch (ex) {
       console.error("BrandAgentManager: unable to close agent tab", ex);
+      Cu.reportError?.(ex);
     }
   },
 
@@ -1036,8 +1048,13 @@ export const BrandAgentManager = {
     } catch (err) {
       const traceSession = params.session_id ? this._sessions.get(String(params.session_id)) : null;
       if (traceSession && (traceSession.trace || traceSession.onErrorScreenshot)) {
-        const errShot = await this._maybeAttachErrorScreenshot(traceSession, method, params).catch(() => null);
-        if (errShot) {
+        const isSecretMethod = method === "input.fill_secret" ||
+          method === "input.inspect_secret_target" ||
+          method === "input.fill_http_auth";
+        const errShot = (method !== "page.screenshot" && !isSecretMethod)
+          ? await this._maybeAttachErrorScreenshot(traceSession, method, params).catch(() => null)
+          : null;
+        if (errShot && err && typeof err === "object") {
           err.agentData = { ...(err.agentData ?? {}), error_screenshot: errShot };
         }
         if (traceSession.trace) {
@@ -1059,9 +1076,12 @@ export const BrandAgentManager = {
     const traceSession = params.session_id ? this._sessions.get(String(params.session_id)) : null;
     if (traceSession && (traceSession.trace || traceSession.onErrorScreenshot)) {
       const failedOutcome = result && typeof result === "object" && typeof result.outcome === "string" &&
-        !["done", "ready", "matched", "ok"].includes(result.outcome);
+        !["done", "ready", "matched", "ok", "filled"].includes(result.outcome);
+      const isSecretMethod = method === "input.fill_secret" ||
+        method === "input.inspect_secret_target" ||
+        method === "input.fill_http_auth";
       let errShot = null;
-      if (failedOutcome && method !== "page.screenshot") {
+      if (failedOutcome && method !== "page.screenshot" && !isSecretMethod) {
         errShot = await this._maybeAttachErrorScreenshot(traceSession, method, params).catch(() => null);
         if (errShot) {
           result.error_screenshot = errShot;
@@ -1191,6 +1211,14 @@ export const BrandAgentManager = {
       case "input.select_option":
         return mutate(session =>
           this.performInput(session, method.slice("input.".length), params),
+        { captureTabDelta: true });
+      case "input.inspect_secret_target":
+        return mutate(session =>
+          this.inspectSecretTarget(session, params),
+        );
+      case "input.fill_secret":
+        return mutate(session =>
+          this.fillSecret(session, params),
         { captureTabDelta: true });
       case "file.stage":
         return mutate(session =>
@@ -1354,7 +1382,7 @@ export const BrandAgentManager = {
     id = "tab-" + randomHexToken(6),
     tab,
     browser,
-    window = tab?.ownerGlobal,
+    window = tabWindow(tab),
     viewport = DEFAULT_VIEWPORT,
     blockMedia = false,
     url = "about:blank",
@@ -1521,7 +1549,7 @@ export const BrandAgentManager = {
     return this._createTabRecord(session, {
       tab,
       browser,
-      window: tab.ownerGlobal,
+      window: tabWindow(tab),
       viewport,
       url,
       sharedByUser: true,
@@ -1621,7 +1649,7 @@ export const BrandAgentManager = {
         this._clearAgentTabLease(record);
         markAgentTabAttributes(record.tab, { owned: false, ephemeral: false });
         try {
-          const win = record.tab?.ownerGlobal ?? record.window;
+          const win = tabWindow(record.tab, record.window);
           lazy.BrandWindowController.forWindow(win)?.filterTab?.(record.tab);
         } catch {}
         this._wakeTabClaimWaiters(record.id);
@@ -2366,7 +2394,7 @@ export const BrandAgentManager = {
       return Promise.resolve().then(() => operation(session));
     }
     const epoch = session.leaseEpoch;
-    const queue = record ? record.actionQueue : session.sessionQueue;
+    const queue = record?.actionQueue ?? session.sessionQueue;
     const task = async () => {
       if (!this.isLeaseCurrent(session.jobOwnerId, epoch)) {
         throw agentError("lease_revoked", "The action belongs to a released lease");
@@ -2527,7 +2555,7 @@ export const BrandAgentManager = {
         this._clearAgentTabLease(record);
         markAgentTabAttributes(record.tab, { owned: false, ephemeral: false });
         try {
-          const win = record.tab?.ownerGlobal ?? record.window;
+          const win = tabWindow(record.tab, record.window);
           lazy.BrandWindowController.forWindow(win)?.filterTab?.(record.tab);
         } catch {}
       } else {
@@ -2546,6 +2574,7 @@ export const BrandAgentManager = {
     }
     this._sessions.delete(session.id);
     this._jobOwnerIds.delete(session.jobOwnerId);
+    this._clearSecretNoncesForSession(session.id);
     this._syncBrandGeoOverride(session.brandUuid);
     if (reason !== "shutdown") {
       this._persistSessionRegistry().catch(() => {});
@@ -2633,13 +2662,13 @@ export const BrandAgentManager = {
         cleanup();
         reject(agentError("lease_revoked", `Action interrupted: ${reason || "tab_closed"}`));
       };
-      record.dialogWaiters.add(onDialog);
-      record.promptBlockedWaiters.add(onPromptBlocked);
-      record.activeObservers.add(onCancel);
+      record.dialogWaiters?.add(onDialog);
+      record.promptBlockedWaiters?.add(onPromptBlocked);
+      record.activeObservers?.add(onCancel);
       cleanup = () => {
-        record.dialogWaiters.delete(onDialog);
-        record.promptBlockedWaiters.delete(onPromptBlocked);
-        record.activeObservers.delete(onCancel);
+        record.dialogWaiters?.delete(onDialog);
+        record.promptBlockedWaiters?.delete(onPromptBlocked);
+        record.activeObservers?.delete(onCancel);
       };
     });
     signalPromise.catch(() => {});
@@ -3471,11 +3500,13 @@ export const BrandAgentManager = {
       session.blockedPrompts.shift();
     }
     session.events?.emit("prompt_blocked", prompt);
-    for (const waiter of Array.from(record.promptBlockedWaiters)) {
-      record.promptBlockedWaiters.delete(waiter);
-      try {
-        waiter(prompt);
-      } catch {}
+    if (record?.promptBlockedWaiters) {
+      for (const waiter of Array.from(record.promptBlockedWaiters)) {
+        record.promptBlockedWaiters.delete(waiter);
+        try {
+          waiter(prompt);
+        } catch {}
+      }
     }
     BrandCatalog.notifyListeners("status");
     return prompt;
@@ -3592,7 +3623,23 @@ export const BrandAgentManager = {
       record.pendingAuthPrompt = null;
       prev.resolve?.({ ok: false, username: "", password: "" });
     }
-    const origin = extractUrlOrigin(record.browser?.currentURI?.spec ?? record.url ?? "");
+    // Derive authenticating origin strictly from the auth prompt/channel principal
+    // (never blindly from the top-level tab URL, which could be spoofed by a cross-origin
+    // subresource or iframe 401). Fail closed with "" if no verified http(s) origin exists.
+    let origin = "";
+    const candidates = [
+      promptArgs?.promptPrincipal?.isNullPrincipal ? "" : promptArgs?.promptPrincipal?.originNoSuffix,
+      promptArgs?.authOrigin,
+      promptArgs?.origin,
+      extractUrlOrigin(promptArgs?.uri ?? promptArgs?.channel?.URI?.spec ?? ""),
+    ];
+    for (const c of candidates) {
+      const s = String(c ?? "").trim();
+      if (s && s !== "null" && /^https?:\/\//iu.test(s)) {
+        origin = extractUrlOrigin(s);
+        break;
+      }
+    }
     this._recordBlockedPrompt(session, record, {
       type: "http_auth",
       origin,
@@ -3620,17 +3667,23 @@ export const BrandAgentManager = {
         });
       };
       const timer = setTimeout(() => done({ ok: false }), timeoutMs);
-      record.pendingAuthPrompt = { resolve: done, createdAt: Date.now() };
+      record.pendingAuthPrompt = { resolve: done, createdAt: Date.now(), origin };
     });
   },
 
-  async fillHttpAuth({ session_id, tab_id, username = "", password = "", cancel = false } = {}) {
+  async fillHttpAuth({ session_id, tab_id, username = "", password = "", cancel = false, expected_origin = "" } = {}) {
     const session = this._session(session_id);
     this._touchSession(session);
     const record = this._tab(session, tab_id);
     this._assertSessionMutable(session, record);
     if (record.pendingAuthPrompt) {
       const pending = record.pendingAuthPrompt;
+      if (!cancel && expected_origin && (!pending.origin || pending.origin !== expected_origin)) {
+        throw agentError(
+          "secret_origin_mismatch",
+          `HTTP auth prompt origin (${pending.origin || "unverified"}) does not match expected origin (${expected_origin})`,
+        );
+      }
       record.pendingAuthPrompt = null;
       pending.resolve({ ok: !cancel, username: String(username ?? ""), password: String(password ?? "") });
       session.blockedPrompts = session.blockedPrompts.filter(
@@ -3642,6 +3695,13 @@ export const BrandAgentManager = {
     const challenge = record.pendingAuthChallenge;
     if (!challenge) {
       throw agentError("auth_prompt_not_found", "No pending or blocked HTTP auth prompt on this tab");
+    }
+    const challengeOrigin = extractUrlOrigin(challenge.url ?? "");
+    if (!cancel && expected_origin && (!challengeOrigin || challengeOrigin !== expected_origin)) {
+      throw agentError(
+        "secret_origin_mismatch",
+        `HTTP auth challenge origin (${challengeOrigin || "unverified"}) does not match expected origin (${expected_origin})`,
+      );
     }
     record.pendingAuthChallenge = null;
     session.blockedPrompts = session.blockedPrompts.filter(
@@ -4919,11 +4979,13 @@ export const BrandAgentManager = {
     session.pendingDialogs.set(id, dialog);
     const summary = summarizeDialog(dialog);
     session.events?.emit("dialog_opened", summary);
-    for (const waiter of Array.from(tabRecord.dialogWaiters)) {
-      tabRecord.dialogWaiters.delete(waiter);
-      try {
-        waiter(summary);
-      } catch {}
+    if (tabRecord?.dialogWaiters) {
+      for (const waiter of Array.from(tabRecord.dialogWaiters)) {
+        tabRecord.dialogWaiters.delete(waiter);
+        try {
+          waiter(summary);
+        } catch {}
+      }
     }
     BrandCatalog.notifyListeners("status");
     return { dialog_id: id, response, wait: response };
@@ -5154,6 +5216,7 @@ export const BrandAgentManager = {
         }
         if (record.state === "handoff") {
           record.state = "active";
+          record.tab?.removeAttribute?.(AGENT_HANDOFF_ATTR);
           // Re-lease the tab to the agent with a bumped epoch & snapshot generation so
           // all pre-handoff DOM refs are invalidated cleanly (#13).
           try {
@@ -5163,6 +5226,16 @@ export const BrandAgentManager = {
               this._applyTabOverrides(session, record.browser);
               if (!record.sharedByUser && record.viewport) {
                 this._applyViewport(record.browser, record.viewport);
+              }
+            }
+          } catch {}
+          try {
+            const win = tabWindow(record.tab, record.window);
+            const controller = lazy.BrandWindowController.forWindow(win);
+            if (controller && record.tab?.isConnected) {
+              controller.filterTab?.(record.tab);
+              if (record.tab === win?.gBrowser?.selectedTab && !controller.isVisibleInBrand?.(record.tab)) {
+                controller.ensureSelectedTab?.();
               }
             }
           } catch {}
@@ -5336,6 +5409,11 @@ export const BrandAgentManager = {
     this._handoffs.set(handoffId, handoff);
     record.state = "handoff";
     record.handoffId = handoffId;
+    record.tab?.setAttribute?.(AGENT_HANDOFF_ATTR, "1");
+    try {
+      const win = tabWindow(record.tab, record.window);
+      lazy.BrandWindowController.forWindow(win)?.filterTab?.(record.tab);
+    } catch {}
     this._syncSessionHandoffSummary(session);
     this._publishContentPolicies();
 
@@ -5632,15 +5710,21 @@ export const BrandAgentManager = {
       this._verifyRouteReady(BrandCatalog.getCachedBrand(session.brandUuid));
       this._leaseBrowser(session, browser, session.overrides?.viewport ?? DEFAULT_VIEWPORT);
     } catch (ex) {
-      const win = tab.ownerGlobal;
+      const win = tabWindow(tab);
       try {
         browser.stop();
       } catch (error) {
         console.error("BrandAgentManager: unable to stop blocked popup", error);
       }
-      win.queueMicrotask(() => {
-        this._safeCloseAgentTab(tab);
-      });
+      if (typeof win?.queueMicrotask === "function") {
+        win.queueMicrotask(() => {
+          this._safeCloseAgentTab(tab);
+        });
+      } else {
+        Promise.resolve().then(() => {
+          this._safeCloseAgentTab(tab);
+        });
+      }
       this.noteBlockedAction({ kind: "popup", reason: ex.message });
       return null;
     }
@@ -5648,14 +5732,14 @@ export const BrandAgentManager = {
     const record = this._createTabRecord(session, {
       tab,
       browser,
-      window: tab.ownerGlobal,
+      window: tabWindow(tab),
       viewport: { ...(session.overrides?.viewport ?? DEFAULT_VIEWPORT) },
       url,
       openerTabId: openerRecord?.id ?? null,
       popup: true,
     });
     try {
-      lazy.BrandWindowController.forWindow(tab.ownerGlobal)?.filterTab?.(tab);
+      lazy.BrandWindowController.forWindow(tabWindow(tab))?.filterTab?.(tab);
     } catch {}
     session.events?.emit("tab_opened", {
       tab_id: record.id,
@@ -5877,11 +5961,22 @@ export const BrandAgentManager = {
         }
         if (record.state === "handoff") {
           record.state = "active";
+          record.tab?.removeAttribute?.(AGENT_HANDOFF_ATTR);
           try {
             if (record.browser?.browsingContext) {
               record.browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
             }
             this._applyTabOverrides(session, record.browser);
+          } catch {}
+          try {
+            const win = tabWindow(record.tab, record.window);
+            const controller = lazy.BrandWindowController.forWindow(win);
+            if (controller && record.tab?.isConnected) {
+              controller.filterTab?.(record.tab);
+              if (record.tab === win?.gBrowser?.selectedTab && !controller.isVisibleInBrand?.(record.tab)) {
+                controller.ensureSelectedTab?.();
+              }
+            }
           } catch {}
         }
       }
@@ -5979,9 +6074,11 @@ export const BrandAgentManager = {
 
       let revealed = false;
       if (selected.tab?.isConnected) {
-        const window = selected.tab.ownerGlobal ?? targetWindow;
+        selected.tab.setAttribute?.(AGENT_HANDOFF_ATTR, "1");
+        const window = tabWindow(selected.tab, selected.window ?? targetWindow);
         const controller = lazy.BrandWindowController.forWindow(window);
         if (controller?.switchBrand(uuid)) {
+          controller.filterTab?.(selected.tab);
           window.gBrowser.showTab(selected.tab);
           window.gBrowser.selectedTab = selected.tab;
           revealed = window.gBrowser.selectedTab === selected.tab;
@@ -6059,13 +6156,14 @@ export const BrandAgentManager = {
     }
     this._sessions.delete(session.id);
     this._jobOwnerIds.delete(session.jobOwnerId);
+    this._clearSecretNoncesForSession(session.id);
     this._syncBrandGeoOverride(session.brandUuid);
     this._persistSessionRegistry().catch(() => {});
     this._wakeBrandSlotWaiters(session.brandUuid);
     let revealed = !selected;
     try {
       if (selected?.tab?.isConnected) {
-        const window = selected.tab.ownerGlobal ?? targetWindow;
+        const window = tabWindow(selected.tab, selected.window ?? targetWindow);
         const controller = lazy.BrandWindowController.forWindow(window);
         if (controller?.switchBrand(uuid)) {
           window.gBrowser.showTab(selected.tab);
@@ -6091,6 +6189,140 @@ export const BrandAgentManager = {
       agent: "idle",
       tab_id: selected?.id ?? null,
       browsing_context_id: numberOrZero(selected?.browser?.browsingContext?.id),
+    };
+  },
+
+  _pruneExpiredSecretNonces(now = Date.now()) {
+    for (const [nonce, entry] of this._secretNonces.entries()) {
+      if (entry.expiresAt <= now) {
+        this._secretNonces.delete(nonce);
+      }
+    }
+    while (this._secretNonces.size > 64) {
+      const oldestKey = this._secretNonces.keys().next().value;
+      if (!oldestKey) break;
+      this._secretNonces.delete(oldestKey);
+    }
+  },
+
+  _clearSecretNoncesForSession(sessionId) {
+    for (const [nonce, entry] of this._secretNonces.entries()) {
+      if (entry.sessionId === sessionId) {
+        this._secretNonces.delete(nonce);
+      }
+    }
+  },
+
+  async inspectSecretTarget(session, params) {
+    const record = this._tab(session, params.tab_id);
+    const actor = this._actorForTab(record);
+    if (!actor) {
+      throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
+    }
+    const res = await actor.inspectSecretTarget(
+      { ref: params.ref },
+      { ...this._actorContext(session, record), snapshotGen: record.snapshotGen },
+    );
+    if (!res || res.outcome !== "ready") {
+      const code = res?.outcome === "stale_ref" ? "stale_ref" : "secret_target_invalid";
+      throw agentError(code, res?.detail ?? `Target ref ${params.ref} is not valid for secret injection`);
+    }
+    this._pruneExpiredSecretNonces();
+    const nonce = randomHexToken(16); // 128-bit single-use nonce (#12, 5s TTL)
+    this._secretNonces.set(nonce, {
+      sessionId: session.id,
+      tabId: record.id,
+      ref: String(params.ref),
+      origin: String(res.origin),
+      innerWindowId: numberOrZero(res.inner_window_id),
+      isSensitive: Boolean(res.is_sensitive),
+      inputType: String(res.input_type ?? ""),
+      leaseEpoch: record.leaseEpoch ?? session.leaseEpoch,
+      expiresAt: Date.now() + 5000,
+    });
+    return {
+      origin: res.origin,
+      url: res.url,
+      input_type: res.input_type,
+      is_sensitive: Boolean(res.is_sensitive),
+      target_nonce: nonce,
+    };
+  },
+
+  async fillSecret(session, params) {
+    const record = this._tab(session, params.tab_id);
+    const nonce = String(params.target_nonce ?? "");
+    const expectedOrigin = String(params.expected_origin ?? "");
+    const field = String(params.field ?? "password");
+    // Atomically consume nonce BEFORE validation so replay is impossible (#12).
+    const grant = nonce ? this._secretNonces.get(nonce) : null;
+    if (nonce) {
+      this._secretNonces.delete(nonce);
+    }
+    if (!grant || grant.expiresAt <= Date.now()) {
+      throw agentError(
+        "secret_target_invalid",
+        "Missing, expired, or already-used secret target_nonce (use the Stratacat secret broker via fill_secret)",
+      );
+    }
+    const currentLeaseEpoch = record.leaseEpoch ?? session.leaseEpoch;
+    if (
+      grant.sessionId !== session.id ||
+      grant.tabId !== record.id ||
+      grant.ref !== String(params.ref ?? "") ||
+      grant.leaseEpoch !== currentLeaseEpoch
+    ) {
+      throw agentError("secret_target_invalid", "Secret target_nonce does not match target session, tab, ref, or lease");
+    }
+    if (field === "password" && !grant.isSensitive && grant.inputType !== "password") {
+      throw agentError(
+        "secret_target_invalid",
+        "Password secrets can only be injected into password or sensitive credential inputs",
+      );
+    }
+    if (!expectedOrigin || grant.origin !== expectedOrigin) {
+      throw agentError(
+        "secret_origin_mismatch",
+        `Expected secret origin (${expectedOrigin || "none"}) does not match inspected origin (${grant.origin})`,
+      );
+    }
+    if (typeof params.secret_value !== "string") {
+      throw agentError(
+        "secret_target_invalid",
+        "fill_secret requires broker-resolved secret_value (call via stratacat-agent MCP/CLI)",
+      );
+    }
+    const actor = this._actorForTab(record);
+    if (!actor) {
+      throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
+    }
+    const res = await actor.fillSecretValue(
+      {
+        ref: params.ref,
+        field,
+        secret_value: params.secret_value,
+        expected_origin: grant.origin,
+        expected_inner_window_id: grant.innerWindowId,
+        submit: Boolean(params.submit),
+      },
+      { ...this._actorContext(session, record), snapshotGen: record.snapshotGen },
+    );
+    if (res?.outcome === "secret_origin_mismatch") {
+      throw agentError("secret_origin_mismatch", res.detail ?? "Document origin changed before secret injection");
+    }
+    if (res?.outcome === "secret_target_invalid") {
+      throw agentError("secret_target_invalid", res.detail ?? "Target element is no longer valid for secret injection");
+    }
+    if (res?.outcome === "stale_ref") {
+      throw agentError("stale_ref", "Target element ref is stale");
+    }
+    if (!res || res.outcome !== "filled") {
+      throw agentError("input_failed", res?.detail ?? "Secret fill failed");
+    }
+    return {
+      outcome: "filled",
+      length: numberOrZero(res.length),
+      field_type: String(res.field_type ?? "password"),
     };
   },
 
@@ -6725,6 +6957,7 @@ export const BrandAgentManager = {
       h.timer = null;
     }
     this._handoffs.clear();
+    this._secretNonces.clear();
     for (const window of Services.wm.getEnumerator("navigator:browser")) {
       this.detachWindow(window);
     }

@@ -16,6 +16,7 @@ export const DEFAULT_EVENT_RING_SIZE = 200;
 
 export const AGENT_OWNED_ATTR = "stratacat-agent-owned";
 export const AGENT_EPHEMERAL_ATTR = "stratacat-agent-ephemeral";
+export const AGENT_HANDOFF_ATTR = "stratacat-agent-handoff";
 
 export function clampInt(value, fallback, min, max) {
   const n = Number(value);
