@@ -341,6 +341,21 @@ function parseAgentAllowedOrigins(value) {
   }
 }
 
+function normalizeAgentPermissions(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return Object.freeze({});
+  }
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const k = String(key ?? "").trim().toLowerCase();
+    const v = String(val ?? "").trim().toLowerCase();
+    if (k && k.length <= 64 && (v === "allow" || v === "deny")) {
+      out[k] = v;
+    }
+  }
+  return Object.freeze(out);
+}
+
 function normalizeExtraAgentPolicy(raw = {}) {
   const src = raw && typeof raw === "object" ? raw : {};
   const frameOrigins = normalizeAllowedOrigins(
@@ -352,7 +367,9 @@ function normalizeExtraAgentPolicy(raw = {}) {
     : src.allowKnownEmbeds === true;
   const allowSessionOrigins = src.allowSessionOrigins === true || src.allow_session_origins === true;
   const allowEval = src.allowEval === true || src.allow_eval === true;
-  const maxSessionsRaw = Number(src.maxSessions ?? src.max_sessions ?? 4);
+  const allowSensitiveReads = src.allowSensitiveReads === true || src.allow_sensitive_reads === true;
+  const agentPermissions = normalizeAgentPermissions(src.agentPermissions ?? src.permissions ?? null);
+  const maxSessionsRaw = Number(src.maxSessions ?? src.max_sessions_per_brand ?? src.max_sessions ?? 4);
   const maxSessions = Number.isInteger(maxSessionsRaw) ? Math.min(8, Math.max(1, maxSessionsRaw)) : 4;
   const defaultTtlRaw = Number(src.defaultTtlS ?? src.default_ttl_s ?? 600);
   const defaultTtlS = Number.isInteger(defaultTtlRaw) ? Math.min(28800, Math.max(30, defaultTtlRaw)) : 600;
@@ -372,6 +389,8 @@ function normalizeExtraAgentPolicy(raw = {}) {
     allowKnownEmbeds,
     allowSessionOrigins,
     allowEval,
+    allowSensitiveReads,
+    agentPermissions,
     maxSessions,
     defaultTtlS,
     persistSessionCookies,
@@ -404,6 +423,8 @@ async function writeAgentPolicy(db, uuid, agentAllowed, allowedOrigins, updatedA
         allowKnownEmbeds: policyObj.allowKnownEmbeds,
         allowSessionOrigins: policyObj.allowSessionOrigins,
         allowEval: policyObj.allowEval,
+        allowSensitiveReads: policyObj.allowSensitiveReads,
+        agentPermissions: { ...policyObj.agentPermissions },
         maxSessions: policyObj.maxSessions,
         defaultTtlS: policyObj.defaultTtlS,
         persistSessionCookies: policyObj.persistSessionCookies,
@@ -449,6 +470,8 @@ function rowBrand(row) {
     allowKnownEmbeds: extraPolicy.allowKnownEmbeds,
     allowSessionOrigins: extraPolicy.allowSessionOrigins,
     allowEval: extraPolicy.allowEval,
+    allowSensitiveReads: extraPolicy.allowSensitiveReads,
+    agentPermissions: extraPolicy.agentPermissions,
     maxSessions: extraPolicy.maxSessions,
     defaultTtlS: extraPolicy.defaultTtlS,
     persistSessionCookies: extraPolicy.persistSessionCookies,
@@ -1510,6 +1533,8 @@ export const BrandCatalog = {
         allowKnownEmbeds: brand.allowKnownEmbeds !== false,
         allowSessionOrigins: brand.allowSessionOrigins === true,
         allowEval: brand.allowEval === true,
+        allowSensitiveReads: brand.allowSensitiveReads === true,
+        agentPermissions: { ...(brand.agentPermissions ?? {}) },
         maxSessions: brand.maxSessions ?? 4,
         defaultTtlS: brand.defaultTtlS ?? 600,
         persistSessionCookies: brand.persistSessionCookies === true,
@@ -1535,7 +1560,9 @@ export const BrandCatalog = {
         allowKnownEmbeds: policy.allowKnownEmbeds ?? policy.allow_known_embeds ?? brand.allowKnownEmbeds,
         allowSessionOrigins: policy.allowSessionOrigins ?? policy.allow_session_origins ?? brand.allowSessionOrigins,
         allowEval: policy.allowEval ?? policy.allow_eval ?? brand.allowEval,
-        maxSessions: policy.maxSessions ?? policy.max_sessions ?? brand.maxSessions,
+        allowSensitiveReads: policy.allowSensitiveReads ?? policy.allow_sensitive_reads ?? brand.allowSensitiveReads,
+        agentPermissions: policy.agentPermissions ?? policy.permissions ?? brand.agentPermissions,
+        maxSessions: policy.maxSessions ?? policy.max_sessions_per_brand ?? policy.max_sessions ?? brand.maxSessions,
         defaultTtlS: policy.defaultTtlS ?? policy.default_ttl_s ?? brand.defaultTtlS,
         persistSessionCookies: policy.persistSessionCookies ?? policy.persist_session_cookies ?? brand.persistSessionCookies,
         locale: policy.locale === undefined ? brand.localeDefaults : policy.locale,
@@ -1546,6 +1573,17 @@ export const BrandCatalog = {
       } catch {}
       await this._refresh();
       this.notifyListeners("brands");
+      try {
+        const auditMod = ChromeUtils?.importESModule?.(
+          "resource:///modules/brandbrowser/BrandAgentAudit.sys.mjs",
+        );
+        auditMod?.BrandAgentAudit?.recordInternalEvent?.({
+          event: "policy_updated",
+          brand: brand.name,
+          client: "catalog",
+          outcome: "ok",
+        });
+      } catch {}
       return {
         agentAllowed,
         allowedOrigins,
@@ -1553,6 +1591,8 @@ export const BrandCatalog = {
         allowKnownEmbeds: extraPolicy.allowKnownEmbeds,
         allowSessionOrigins: extraPolicy.allowSessionOrigins,
         allowEval: extraPolicy.allowEval,
+        allowSensitiveReads: extraPolicy.allowSensitiveReads,
+        agentPermissions: { ...extraPolicy.agentPermissions },
         maxSessions: extraPolicy.maxSessions,
         defaultTtlS: extraPolicy.defaultTtlS,
         persistSessionCookies: extraPolicy.persistSessionCookies,

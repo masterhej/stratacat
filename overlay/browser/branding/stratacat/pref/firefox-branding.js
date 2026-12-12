@@ -38,6 +38,7 @@ pref("media.peerconnection.ice.no_host", true);
 pref("media.peerconnection.ice.default_address_only", true);
 pref("media.peerconnection.ice.proxy_only_if_behind_proxy", true);
 
+pref("browser.backup.enabled", false);
 pref("browser.backup.archive.enabled", false);
 pref("browser.backup.restore.enabled", false);
 pref("browser.backup.scheduled.enabled", false);

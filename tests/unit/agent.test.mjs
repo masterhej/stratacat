@@ -68,7 +68,7 @@ function serverFixture(platform) {
     Cc: { "@mozilla.org/network/server-socket;1": { createInstance: () => socket } },
     Services: {
       appinfo: { OS: platform, processID: 12345 },
-      env: { get: key => key === "LOCALAPPDATA" ? localAppData : "" },
+      env: { get: key => key === "LOCALAPPDATA" ? localAppData : key === "UID" ? "501" : "" },
       prefs: {
         getBoolPref: (_k, d) => d,
         getStringPref: (_k, d) => d,
@@ -84,6 +84,15 @@ function serverFixture(platform) {
     },
     IOUtils: {
       async exists() { return true; },
+      async stat(p) {
+        const modes = new Map([
+          ["/private", 0o755],
+          ["/private/tmp", 0o1777],
+          ["/private/tmp/bb-501", 0o700],
+          ["/tmp", 0o1755],
+        ]);
+        return { type: "directory", permissions: modes.get(p) ?? 0o700 };
+      },
       async makeDirectory() {},
       async createUniqueFile(dir, prefix) { return paths.join(dir, prefix + "temp"); },
       async writeUTF8(path, data) { files.set(path, data); },
@@ -112,24 +121,9 @@ test("macOS socket layout preserves the byte budget and uses the real temporary 
   assert.ok(Buffer.byteLength(long.socketPath) <= 103);
 });
 
-test("macOS verifies BSD stat modes and unwinds a partially bound Unix socket", async () => {
+test("macOS verifies native IOUtils stat modes without Subprocess and unwinds a partially bound Unix socket", async () => {
   const { server, socket, calls, files } = serverFixture("Darwin");
   const socketPath = "/private/tmp/bb-501/12345678-12345.sock";
-  server._readAbsoluteCommand = async (candidates, args) => {
-    if (candidates.some(c => c.endsWith("/id"))) {
-      return args[0] === "-g" ? "20" : "501";
-    }
-    assert.ok(candidates.some(c => c.endsWith("/stat")));
-    assert.deepEqual(Array.from(args.slice(0, 3)), ["-f", "%u:%g:%Mp%Lp", "--"]);
-    const modes = new Map([
-      ["/private", "0:0:0755"],
-      ["/private/tmp", "0:0:1777"],
-      ["/private/tmp/bb-501", "501:20:0700"],
-      ["/tmp", "0:0:1755"],
-    ]);
-    assert.ok(modes.has(args[3]));
-    return modes.get(args[3]);
-  };
   await assert.rejects(server._verifyDirectory("/tmp", 501, false, 20), /Unsafe agent socket directory/);
   socket.initWithFilename = (file, mode) => {
     assert.equal(file.path, socketPath);

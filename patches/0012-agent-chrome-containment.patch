@@ -655,7 +655,7 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
        loadInBackground = true;
      } else if (aWhere === Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_FOREGROUND) {
        loadInBackground = false;
-@@ -153,7 +189,30 @@
+@@ -153,7 +189,33 @@
      };
  
      let tab;
@@ -672,7 +672,10 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
 +      }
 +      let registered = false;
 +      try {
-+        registered = agentManager.registerOpenedPopupTab(tab, aOpenWindowInfo);
++        registered = agentManager.registerOpenedPopupTab(
++          tab,
++          aOpenWindowInfo ?? (aOpenerBrowser ? { parent: aOpenerBrowser.browsingContext } : null)
++        );
 +      } catch {}
 +      if (!registered) {
 +        win.gBrowser.removeTab(tab, {
@@ -687,7 +690,7 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
        tab = win.gBrowser.addAdjacentTab(
          win.gBrowser.selectedTab,
          uriString,
-@@ -165,7 +224,7 @@
+@@ -165,7 +227,7 @@
  
      let browser = win.gBrowser.getBrowserForTab(tab);
  
@@ -696,7 +699,7 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
        win.focus();
      }
  
-@@ -269,6 +328,13 @@
+@@ -269,6 +331,13 @@
        lazy.NimbusFeatures.externalLinkHandling.recordExposureEvent({
          once: true,
        });
@@ -710,7 +713,7 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
      }
  
      if (aWhere == Ci.nsIBrowserDOMWindow.OPEN_DEFAULTWINDOW) {
-@@ -483,6 +549,10 @@
+@@ -483,6 +552,10 @@
        );
      }
  
@@ -950,13 +953,22 @@ diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/comp
 diff --git a/devtools/client/jsonview/Sniffer.sys.mjs b/devtools/client/jsonview/Sniffer.sys.mjs
 --- a/devtools/client/jsonview/Sniffer.sys.mjs
 +++ b/devtools/client/jsonview/Sniffer.sys.mjs
-@@ -38,7 +38,11 @@ export class Sniffer {
+@@ -38,7 +38,20 @@ export class Sniffer {
    getMIMETypeFromContent(request) {
      if (request instanceof Ci.nsIChannel) {
        // JSON View is enabled only for top level loads only.
++      const loadInfo = request.loadInfo;
++      let bcById = null;
++      try {
++        if (loadInfo?.browsingContextID) {
++          bcById = BrowsingContext.get(loadInfo.browsingContextID);
++        }
++      } catch {}
 +      const agentOwned =
-+        (request.loadInfo?.browsingContext?.top?.agentJobOwnerId ?? 0) > 0 ||
-+        (request.loadInfo?.targetBrowsingContext?.top?.agentJobOwnerId ?? 0) > 0;
++        (loadInfo?.browsingContext?.top?.agentJobOwnerId ?? 0) > 0 ||
++        (loadInfo?.targetBrowsingContext?.top?.agentJobOwnerId ?? 0) > 0 ||
++        (loadInfo?.frameBrowsingContext?.top?.agentJobOwnerId ?? 0) > 0 ||
++        (bcById?.top?.agentJobOwnerId ?? 0) > 0;
        if (
 +        !agentOwned &&
          gPrefs.gEnabled &&
@@ -1036,7 +1048,7 @@ diff --git a/browser/components/BrowserContentHandler.sys.mjs b/browser/componen
 diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
 --- a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
 +++ b/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
-@@ -9,6 +9,8 @@ import { BrowserUtils } from "resource://gre/modules/BrowserUtils.sys.mjs";
+@@ -9,8 +9,34 @@ import { BrowserUtils } from "resource://gre/modules/BrowserUtils.sys.mjs";
  
  const lazy = {};
  ChromeUtils.defineESModuleGetters(lazy, {
@@ -1044,12 +1056,58 @@ diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/do
 +    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
    EnableDelayHelper: "resource://gre/modules/PromptUtils.sys.mjs",
  });
++
++function resolveAgentLauncherBC(aLauncher, aContext, aParentWindow = null) {
++  try {
++    if (aLauncher?.browsingContextId) {
++      const bc = BrowsingContext.get(aLauncher.browsingContextId);
++      if (bc) {
++        return bc;
++      }
++    }
++  } catch {}
++  try {
++    const docShell = aContext?.getInterface?.(Ci.nsIDocShell);
++    if (docShell?.browsingContext) {
++      return docShell.browsingContext;
++    }
++  } catch {}
++  try {
++    const domWin = aParentWindow ?? aContext?.getInterface?.(Ci.nsIDOMWindow);
++    if (domWin?.browsingContext) {
++      return domWin.browsingContext;
++    }
++  } catch {}
++  return null;
++}
  
-@@ -327,6 +329,33 @@ export class nsUnknownContentTypeDialog {
+ XPCOMUtils.defineLazyServiceGetter(
+   lazy,
+@@ -188,6 +214,19 @@ export class nsUnknownContentTypeDialog {
+     this.mContext = aContext;
+     this.mReason = aReason;
+
++    const launcherBC = resolveAgentLauncherBC(aLauncher, aContext);
++    if (launcherBC?.top?.agentJobOwnerId) {
++      // Never pop up unknownContentType.xhtml for agent-owned tabs; route
++      // directly through promptForSaveToFileAsync into the session download_root.
++      try {
++        aLauncher.promptForSaveDestination();
++      } catch (ex) {
++        console.error("HelperAppDlg.show: agent save redirect failed", ex);
++        aLauncher.cancel(Cr.NS_BINDING_ABORTED);
++      }
++      return;
++    }
++
+     // Cache some information in case this context goes away:
+     try {
+       let parent = aContext.getInterface(Ci.nsIDOMWindow);
+@@ -327,6 +366,38 @@ export class nsUnknownContentTypeDialog {
      }
  
      (async () => {
-+      const launcherBC = aLauncher?.browsingContext ?? parent?.browsingContext ?? null;
++      const launcherBC = resolveAgentLauncherBC(aLauncher, aContext, parent);
 +      if (launcherBC?.top?.agentJobOwnerId) {
 +        try {
 +          let agentDir = launcherBC.top.downloadFolderOverride || "";
@@ -1057,6 +1115,11 @@ diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/do
 +            agentDir = await lazy.BrandAgentManager.resolveAgentDownloadDirectory?.(launcherBC);
 +          }
 +          if (agentDir) {
++            await IOUtils.makeDirectory(agentDir, {
++              ignoreExisting: true,
++              createAncestors: true,
++              permissions: 0o700,
++            });
 +            let agentFolder = new FileUtils.File(agentDir);
 +            let agentResult = this.validateLeafName(
 +              agentFolder,

@@ -223,12 +223,34 @@ function explicitStageErrorCode(stderr) {
   return null;
 }
 
+function parseStructuredStageError(stderr) {
+  const lines = safeString(stderr).trim().split(/\r?\n/u).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line.startsWith("{") || !line.endsWith("}")) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === "object" && typeof parsed.code === "string" && STAGE_ERROR_CODES.includes(parsed.code)) {
+        return {
+          code: parsed.code,
+          message: typeof parsed.message === "string" ? parsed.message.trim() : "",
+          path: typeof parsed.path === "string" ? parsed.path : undefined,
+        };
+      }
+    } catch {}
+  }
+  return null;
+}
+
 export function classifyStageFileError(exitCode, stderr, uploadRoot) {
   const errorText = safeString(stderr);
-  const detail = errorText.trim();
+  const structured = parseStructuredStageError(errorText);
+  const detail = structured?.message || errorText.trim();
   const lower = detail.toLowerCase();
   const uploadRootItself = /upload[_ -]?root(?:["']?\s*(?::|$)|\s+(?:is\s+)?(?:missing|inaccessible|not|does|permission))/u.test(lower);
-  let agentCode = explicitStageErrorCode(lower);
+  let agentCode = structured?.code ?? explicitStageErrorCode(lower);
   if (!agentCode) {
     if (/symlink|symbolic link/u.test(lower)) {
       agentCode = "symlink_rejected";

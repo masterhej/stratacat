@@ -52,7 +52,43 @@ export const BrandAgentAudit = {
           await IOUtils.remove(childPath, { ignoreAbsent: true }).catch(() => {});
         }
       }
+      for (const key of Array.from(this._dailyBytes.keys())) {
+        if (isAuditFileExpired(`${key}.jsonl`, now, RETENTION_DAYS)) {
+          this._dailyBytes.delete(key);
+        }
+      }
+      for (const key of Array.from(this._dailyFull)) {
+        if (isAuditFileExpired(`${key}.jsonl`, now, RETENTION_DAYS)) {
+          this._dailyFull.delete(key);
+        }
+      }
     } catch {}
+  },
+
+  recordInternalEvent({
+    event = "internal_event",
+    brand = "",
+    session = "",
+    client = "browser",
+    tab = "",
+    url = "",
+    outcome = "ok",
+    errorCode = null,
+    params = {},
+  } = {}) {
+    return this.record({
+      ts: new Date().toISOString(),
+      session,
+      client,
+      brand,
+      tab,
+      method: `internal.${String(event || "event")}`,
+      params,
+      url,
+      outcome,
+      ms: 0,
+      errorCode,
+    });
   },
 
   record(rawEntry) {
@@ -171,12 +207,14 @@ export const BrandAgentAudit = {
     }
   },
 
-  async query({ brand = "", allowedBrands = null, since = null, client = "", method = "", limit = 200 } = {}) {
+  async query({ brand = "", allowedBrands = null, since = null, client = "", method = "", session_id = "", limit = 100, cursor = 0 } = {}) {
     await this.flush();
     if (!this._dir) {
-      return { entries: [] };
+      return { entries: [], total: 0, truncated: false };
     }
-    const cap = Math.max(1, Math.min(2000, Number(limit) || 200));
+    const cap = Math.max(1, Math.min(1000, Number(limit) || 100));
+    const offset = Math.max(0, Math.floor(Number(cursor) || 0));
+    const sessionFilter = String(session_id || "");
     const sinceMs = since != null
       ? (typeof since === "number" ? since : Date.parse(String(since)))
       : null;
@@ -197,12 +235,13 @@ export const BrandAgentAudit = {
         .sort()
         .reverse(); // Newest file first to bound memory and I/O (#37).
     } catch {
-      return { entries: [] };
+      return { entries: [], total: 0, truncated: false };
     }
 
-    const collectedReversed = [];
+    const needed = offset + cap + 1;
+    const matchedReversed = [];
     for (const filePath of files) {
-      if (collectedReversed.length >= cap) {
+      if (matchedReversed.length >= needed) {
         break;
       }
       let text = "";
@@ -212,7 +251,7 @@ export const BrandAgentAudit = {
         continue;
       }
       const lines = text.split("\n");
-      for (let i = lines.length - 1; i >= 0 && collectedReversed.length < cap; i--) {
+      for (let i = lines.length - 1; i >= 0 && matchedReversed.length < needed; i--) {
         const trimmed = lines[i].trim();
         if (!trimmed) {
           continue;
@@ -221,6 +260,9 @@ export const BrandAgentAudit = {
         try {
           parsed = JSON.parse(trimmed);
         } catch {
+          continue;
+        }
+        if (sessionFilter && String(parsed?.session ?? "") !== sessionFilter) {
           continue;
         }
         const matched = filterAuditEntries([parsed], {
@@ -232,12 +274,19 @@ export const BrandAgentAudit = {
           limit: 1,
         });
         if (matched.length) {
-          collectedReversed.push(matched[0]);
+          matchedReversed.push(matched[0]);
         }
       }
     }
-    collectedReversed.reverse();
-    return { entries: collectedReversed };
+    const truncated = matchedReversed.length > offset + cap;
+    const page = matchedReversed.slice(offset, offset + cap);
+    page.reverse();
+    return {
+      entries: page,
+      total: page.length,
+      truncated,
+      ...(truncated ? { next_cursor: offset + page.length } : {}),
+    };
   },
 
   async shutdown() {

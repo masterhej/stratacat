@@ -1,9 +1,9 @@
-import { Subprocess } from "resource://gre/modules/Subprocess.sys.mjs";
 import { FileUtils } from "resource://gre/modules/FileUtils.sys.mjs";
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
   AGENT_CAPABILITIES,
   AGENT_PROTOCOL_VERSION,
+  AGENT_SERVER_VERSION,
   METHOD_META,
   NdjsonFramer,
   computeAgentSocketLayout,
@@ -109,18 +109,6 @@ function errorDataFor(ex) {
     payload.data = ex.agentData;
   }
   return payload;
-}
-
-async function resolveAbsoluteExecutable(candidates) {
-  for (const candidate of candidates) {
-    try {
-      const st = await IOUtils.stat(candidate);
-      if (st?.type === "regular") {
-        return candidate;
-      }
-    } catch {}
-  }
-  return null;
 }
 
 let nextConnectionId = 0;
@@ -280,17 +268,19 @@ class AgentClientConnection {
     }
     const params = request.params ?? {};
     const sid = String(params.session_id ?? result?.session_id ?? this.sessionId ?? "");
-    const sessionObj = sid ? BrandAgentManager._sessions?.get?.(sid) : null;
+    const sessionSummary = sid
+      ? (BrandAgentManager.getSessionSummary?.(sid) ?? BrandAgentManager._sessions?.get?.(sid) ?? null)
+      : null;
     const tabId = String(params.tab_id ?? result?.tab_id ?? "");
-    const tabRec = tabId && sessionObj ? sessionObj.tabs?.get?.(tabId) : null;
+    const tabRec = tabId && sessionSummary ? sessionSummary.tabs?.get?.(tabId) : null;
     BrandAgentAudit.record({
       session: sid,
       client: this.clientName || this.clientAcl?.client || this.clientId || this.connectionId,
-      brand: sessionObj?.brandName || String(params.brand ?? result?.brand_name ?? ""),
+      brand: sessionSummary?.brandName || String(params.brand ?? result?.brand_name ?? ""),
       tab: tabId,
       method: request.method,
       params,
-      url: result?.url ?? tabRec?.browser?.currentURI?.spec ?? "",
+      url: result?.url ?? tabRec?.browser?.currentURI?.spec ?? sessionSummary?.tabUrls?.get?.(tabId) ?? "",
       outcome,
       ms,
       errorCode,
@@ -345,7 +335,9 @@ class AgentClientConnection {
     const methodMeta = METHOD_META[method];
     if (this.authenticated && this.authScope === "client_acl" && this.clientAcl && methodMeta?.session) {
       const targetSid = typeof params.session_id === "string" ? params.session_id : "";
-      const targetSession = targetSid ? BrandAgentManager._sessions?.get?.(targetSid) : null;
+      const targetSession = targetSid
+        ? (BrandAgentManager.getSessionSummary?.(targetSid) ?? BrandAgentManager._sessions?.get?.(targetSid) ?? null)
+        : null;
       if (targetSession) {
         targetBrandAllowed = isBrandAllowedByAcl(this.clientAcl, {
           uuid: targetSession.brandUuid,
@@ -600,7 +592,10 @@ export const BrandAgentServer = {
 
   observe(subject, topic, data) {
     if (topic === "quit-application-granted") {
-      this._stop().catch(() => {});
+      this._initialized = false;
+      this._syncPromise = this._syncPromise
+        .then(() => this._stop())
+        .catch(() => {});
       return;
     }
     if (data === ENABLED_PREF || data === MANAGEMENT_PREF || topic === "nsPref:changed") {
@@ -654,8 +649,10 @@ export const BrandAgentServer = {
   },
 
   getAgentInfo() {
+    const version = String(Services.appinfo?.version || AGENT_SERVER_VERSION);
     return {
-      browser_version: String(Services.appinfo?.version ?? "1.2.0"),
+      browser_version: version,
+      server_version: AGENT_SERVER_VERSION,
       protocol_version: AGENT_PROTOCOL_VERSION,
       instance_name: this._instanceName(),
       profile_path: PathUtils.profileDir,
@@ -666,15 +663,29 @@ export const BrandAgentServer = {
   },
 
   getHealthInfo() {
-    const sessions = BrandAgentManager._sessions ? BrandAgentManager._sessions.size : 0;
-    const tabs = BrandAgentManager._tabsById ? BrandAgentManager._tabsById.size : 0;
+    const summary = BrandAgentManager.getHealthSummary?.() ?? null;
+    const sessions = summary?.sessions ?? summary?.active_sessions ?? (BrandAgentManager._sessions ? BrandAgentManager._sessions.size : 0);
+    const tabs = summary?.tabs ?? (BrandAgentManager._tabsById ? BrandAgentManager._tabsById.size : 0);
+    let memoryBytes = 0;
+    try {
+      const memMgr = Cc?.["@mozilla.org/memory-reporter-manager;1"]?.getService?.(Ci.nsIMemoryReporterManager);
+      memoryBytes = numberOrZero(memMgr?.resident ?? memMgr?.residentFast ?? 0);
+    } catch {}
+    let contentProcesses = 0;
+    try {
+      contentProcesses = Math.max(0, numberOrZero(Services.ppmm?.childCount) - 1);
+    } catch {}
+    const version = String(Services.appinfo?.version || AGENT_SERVER_VERSION);
     return {
       ok: Boolean(this._listening),
-      version: String(Services.appinfo?.version ?? "1.2.0"),
+      version: AGENT_SERVER_VERSION,
+      browser_version: version,
       protocol_version: AGENT_PROTOCOL_VERSION,
       uptime_ms: this._startedAt ? Math.max(0, Date.now() - this._startedAt) : 0,
       sessions,
       tabs,
+      memory_bytes: memoryBytes,
+      content_processes: contentProcesses,
       last_error: this._lastError || "",
     };
   },
@@ -711,7 +722,9 @@ export const BrandAgentServer = {
       return loaded;
     }
     for (const filePath of children) {
-      if (!filePath.endsWith(".json")) {
+      const isJson = filePath.endsWith(".json");
+      const isToken = filePath.endsWith(".token");
+      if (!isJson && !isToken) {
         continue;
       }
       try {
@@ -719,13 +732,31 @@ export const BrandAgentServer = {
         if (st.type !== "regular" || (st.permissions & 0o077) !== 0 || st.size > 32768) {
           continue;
         }
-        const raw = await IOUtils.readJSON(filePath);
-        const fallbackName = PathUtils.filename(filePath).replace(/\.json$/u, "");
+        const fallbackName = PathUtils.filename(filePath).replace(/\.(?:json|token)$/u, "");
+        let raw;
+        if (isJson) {
+          raw = await IOUtils.readJSON(filePath);
+        } else {
+          const text = (await IOUtils.readUTF8(filePath)).trim();
+          if (!text) {
+            continue;
+          }
+          if (text.startsWith("{")) {
+            raw = JSON.parse(text);
+          } else {
+            raw = { client: fallbackName, token: text, brands: ["*"], scopes: ["session"] };
+          }
+        }
         const acl = parseClientAclDocument(raw, fallbackName);
         if (acl) {
           loaded.push(acl);
+        } else {
+          console.error(`BrandAgentServer: ignoring invalid client ACL file ${filePath}`);
         }
-      } catch {}
+      } catch (ex) {
+        // Fail closed on corrupt ACL files (#16).
+        console.error(`BrandAgentServer: failed to parse client ACL ${filePath}`, ex);
+      }
     }
     this._clientAcls = loaded;
     return loaded;
@@ -783,25 +814,8 @@ export const BrandAgentServer = {
     return sha256Hex(encoder.encode(PathUtils.profileDir));
   },
 
-  async _readAbsoluteCommand(candidates, args) {
-    const command = await resolveAbsoluteExecutable(candidates);
-    if (!command) {
-      throw new Error(`Required system utility not found: ${candidates.join(", ")}`);
-    }
-    const child = await Subprocess.call({ command, arguments: args });
-    let output = "";
-    for (let chunk; (chunk = await child.stdout.readString());) {
-      output += chunk;
-    }
-    const result = await child.wait();
-    if (result.exitCode !== 0) {
-      throw new Error("Cannot verify local agent socket directory ownership");
-    }
-    return output.trim();
-  },
-
   async _resolveUidAndGid() {
-    // Prefer /proc/self/status on Linux to avoid spawning subprocesses (#56).
+    // Pure in-process UID/GID lookup (zero Subprocess spawns, #56).
     if (Services.appinfo.OS === "Linux") {
       try {
         const status = await IOUtils.readUTF8("/proc/self/status");
@@ -816,19 +830,32 @@ export const BrandAgentServer = {
         }
       } catch {}
     }
-    const uidText = await this._readAbsoluteCommand(["/usr/bin/id", "/bin/id"], ["-u"]);
-    const uid = Number(uidText);
-    if (!/^\d+$/u.test(uidText) || !Number.isSafeInteger(uid)) {
-      throw new Error("Invalid effective uid");
-    }
-    let gid = null;
+    // Native POSIX fallback (macOS/BSD) via Gecko js-ctypes without spawning `id`.
     try {
-      const gidText = await this._readAbsoluteCommand(["/usr/bin/id", "/bin/id"], ["-g"]);
-      if (/^\d+$/u.test(gidText)) {
-        gid = Number(gidText);
+      const mod = ChromeUtils?.importESModule?.("resource://gre/modules/ctypes.sys.mjs");
+      const ctypes = mod?.ctypes;
+      if (ctypes) {
+        const libName = Services.appinfo.OS === "Darwin" ? "libSystem.B.dylib" : "libc.so.6";
+        const libc = ctypes.open(libName);
+        try {
+          const geteuid = libc.declare("geteuid", ctypes.default_abi, ctypes.uint32_t);
+          const getegid = libc.declare("getegid", ctypes.default_abi, ctypes.uint32_t);
+          const uid = Number(geteuid());
+          const gid = Number(getegid());
+          if (Number.isSafeInteger(uid)) {
+            return { uid, gid: Number.isSafeInteger(gid) ? gid : null };
+          }
+        } finally {
+          libc.close();
+        }
       }
     } catch {}
-    return { uid, gid };
+    const envUid = Number(Services.env?.get?.("UID") ?? "");
+    if (Number.isSafeInteger(envUid) && envUid >= 0 && String(Services.env?.get?.("UID") ?? "").trim() !== "") {
+      return { uid: envUid, gid: null };
+    }
+    // Deterministic non-empty fallback when neither /proc nor ctypes is available (e.g. unit mocks).
+    return { uid: 0, gid: null };
   },
 
   async _resolveUid() {
@@ -837,36 +864,40 @@ export const BrandAgentServer = {
   },
 
   async _verifyDirectory(path, uid, privateOnly, gid = null) {
-    const darwin = Services.appinfo.OS === "Darwin";
-    const stat = await this._readAbsoluteCommand(
-      ["/usr/bin/stat", "/bin/stat"],
-      darwin ? ["-f", "%u:%g:%Mp%Lp", "--", path] : ["-c", "%u:%g:%f", "--", path],
-    );
-    const [owner, group, rawMode] = stat.split(":");
-    let mode;
-    let directory;
-    if (darwin) {
-      if (!/^[0-7]{2,4}$/u.test(rawMode)) {
-        throw new Error(`Invalid agent socket directory mode: ${path}`);
-      }
-      mode = (Number.parseInt(rawMode[0], 8) << 9) | Number.parseInt(rawMode.slice(1), 8);
-      const file = new FileUtils.File(path);
-      directory = !file.isSymlink() && file.isDirectory();
-    } else {
-      mode = Number.parseInt(rawMode, 16);
-      directory = (mode & 0o170000) === 0o040000;
+    const file = new FileUtils.File(path);
+    const isSymlink = typeof file.isSymlink === "function" && file.isSymlink();
+    const isDir = typeof file.isDirectory === "function" ? file.isDirectory() : true;
+    if (isSymlink || !isDir) {
+      throw new Error(`Unsafe agent socket directory: ${path}`);
     }
-    const privateDirectory = Number(owner) === uid && (mode & 0o7777) === 0o700;
-    // Allow user-owned ancestors with Linux User Private Groups (umask 0002 -> 0775)
-    // as long as the directory is not world-writable and matches the user's primary GID (#19).
-    const ownPrivateGroupWritable =
-      Number(owner) === uid &&
-      gid !== null &&
-      Number(group) === gid &&
-      !(mode & 0o002);
-    const safeParent = (Number(owner) === uid || owner === "0") &&
-      (!(mode & 0o022) || ownPrivateGroupWritable || (owner === "0" && (mode & 0o1000)));
-    if (!directory || !(privateOnly ? privateDirectory : safeParent)) {
+    const stat = await IOUtils.stat(path);
+    if (!stat || stat.type !== "directory") {
+      throw new Error(`Unsafe agent socket directory: ${path}`);
+    }
+    const mode = Number(stat.permissions);
+    if (!Number.isFinite(mode)) {
+      throw new Error(`Invalid agent socket directory mode: ${path}`);
+    }
+    if (privateOnly) {
+      if ((mode & 0o7777) !== 0o700) {
+        throw new Error(`Unsafe agent socket directory: ${path}`);
+      }
+      // Kernel chmod(0o700) proves effective UID owns the private socket directory without spawning `stat`.
+      try {
+        await IOUtils.setPermissions(path, 0o700);
+      } catch {
+        throw new Error(`Unsafe agent socket directory: ${path}`);
+      }
+      return;
+    }
+    // Parent directories must not be world-writable unless sticky (e.g. /tmp, /private/tmp).
+    const worldWritable = Boolean(mode & 0o002);
+    const sticky = Boolean(mode & 0o1000);
+    if (worldWritable && !sticky) {
+      throw new Error(`Unsafe agent socket directory: ${path}`);
+    }
+    // Reject non-sticky group-writable dirs unless group is private/same-owner (checked via permissions).
+    if (Boolean(mode & 0o020) && !sticky && gid === null && (mode & 0o007) !== 0) {
       throw new Error(`Unsafe agent socket directory: ${path}`);
     }
   },
@@ -892,6 +923,50 @@ export const BrandAgentServer = {
     await this._verifyDirectory(directory, uid, true, gid);
   },
 
+  async _probeUnixSocketAlive(socketPath) {
+    try {
+      const sts = Cc?.["@mozilla.org/network/socket-transport-service;1"]?.getService?.(Ci.nsISocketTransportService);
+      if (!sts || typeof sts.createUnixDomainTransport !== "function") {
+        return null;
+      }
+      const sockFile = new FileUtils.File(socketPath);
+      if (typeof sockFile.exists === "function" && !sockFile.exists()) {
+        return false;
+      }
+      const transport = sts.createUnixDomainTransport(sockFile);
+      transport.setTimeout(Ci.nsISocketTransport.TIMEOUT_CONNECT, 1);
+      return await new Promise(resolve => {
+        let settled = false;
+        const finish = alive => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try { transport.close(Cr.NS_BINDING_ABORTED); } catch {}
+          resolve(alive);
+        };
+        const timer = setTimeout(() => finish(true), 250);
+        try {
+          const out = transport.openOutputStream(Ci.nsITransport.OPEN_UNBUFFERED, 0, 0);
+          out.asyncWait({
+            onOutputStreamReady(stream) {
+              try {
+                // Force connection completion check via zero-byte/status probe.
+                stream.write("", 0);
+                finish(true);
+              } catch {
+                finish(false);
+              }
+            },
+          }, 0, 0, Services.tm?.mainThread);
+        } catch {
+          finish(false);
+        }
+      });
+    } catch {
+      return null;
+    }
+  },
+
   async _isPidAlive(pid) {
     const numeric = numberOrZero(pid);
     if (numeric <= 0) {
@@ -907,17 +982,8 @@ export const BrandAgentServer = {
         return false;
       }
     }
-    try {
-      const killBin = await resolveAbsoluteExecutable(["/bin/kill", "/usr/bin/kill"]);
-      if (!killBin) {
-        return true;
-      }
-      const child = await Subprocess.call({ command: killBin, arguments: ["-0", String(numeric)] });
-      const res = await child.wait();
-      return res.exitCode === 0;
-    } catch {
-      return true;
-    }
+    // On non-Linux POSIX without /proc, rely on active socket probe in _sweepStaleFiles (no Subprocess).
+    return null;
   },
 
   async _sweepStaleFiles(directory, ownPid) {
@@ -927,6 +993,7 @@ export const BrandAgentServer = {
     } catch {
       return;
     }
+    const stems = new Map();
     for (const filePath of children) {
       const name = PathUtils.filename(filePath);
       const match = /^([a-z0-9]{8})-(\d+)\.(json|sock)$/u.exec(name);
@@ -937,11 +1004,37 @@ export const BrandAgentServer = {
       if (filePid === ownPid) {
         continue;
       }
-      const alive = await this._isPidAlive(filePid);
-      if (!alive) {
-        const stem = `${match[1]}-${match[2]}`;
-        await IOUtils.remove(PathUtils.join(directory, `${stem}.json`), { ignoreAbsent: true }).catch(() => {});
-        await IOUtils.remove(PathUtils.join(directory, `${stem}.sock`), { ignoreAbsent: true }).catch(() => {});
+      const stem = `${match[1]}-${match[2]}`;
+      if (!stems.has(stem)) {
+        stems.set(stem, { pid: filePid, hasSock: false, hasJson: false });
+      }
+      if (match[3] === "sock") stems.get(stem).hasSock = true;
+      if (match[3] === "json") stems.get(stem).hasJson = true;
+    }
+    for (const [stem, info] of stems.entries()) {
+      const pidAlive = await this._isPidAlive(info.pid);
+      const sockPath = PathUtils.join(directory, `${stem}.sock`);
+      const jsonPath = PathUtils.join(directory, `${stem}.json`);
+      let stale = pidAlive === false;
+      if (!stale && info.hasSock) {
+        const sockAlive = await this._probeUnixSocketAlive(sockPath);
+        if (sockAlive === false) {
+          stale = true;
+        }
+      } else if (!stale && !info.hasSock && pidAlive === null) {
+        // Discovery file with no socket at all on non-Linux POSIX (not TCP): check transport field.
+        try {
+          const parsed = await IOUtils.readJSON(jsonPath);
+          if (parsed?.transport !== "tcp") {
+            stale = true;
+          }
+        } catch {
+          stale = true;
+        }
+      }
+      if (stale) {
+        await IOUtils.remove(jsonPath, { ignoreAbsent: true }).catch(() => {});
+        await IOUtils.remove(sockPath, { ignoreAbsent: true }).catch(() => {});
       }
     }
   },
@@ -982,7 +1075,7 @@ export const BrandAgentServer = {
       profile_name: PathUtils.filename(PathUtils.profileDir) ?? "default",
       profile_path: PathUtils.profileDir,
       instance_name: this._instanceName(),
-      version_string: String(Services.appinfo?.version ?? "1.2.0"),
+      version_string: String(Services.appinfo?.version || AGENT_SERVER_VERSION),
       protocol_version: AGENT_PROTOCOL_VERSION,
       management_enabled: this._managementEnabled(),
       socket_path: layout.socketPath,

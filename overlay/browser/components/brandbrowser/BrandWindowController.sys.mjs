@@ -7,6 +7,10 @@ import { SessionStore } from "resource:///modules/sessionstore/SessionStore.sys.
 import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtils.sys.mjs";
 import { BrandDarkModeService } from "resource:///modules/brandbrowser/BrandDarkModeService.sys.mjs";
 import { DARK_SURFACE_PRESETS } from "resource:///modules/brandbrowser/core/BrandDarkModeSchema.mjs";
+import {
+  AGENT_EPHEMERAL_ATTR,
+  AGENT_HANDOFF_ATTR,
+} from "resource:///modules/brandbrowser/core/BrandAgentLifecycle.mjs";
 
 const HTML = "http://www.w3.org/1999/xhtml";
 const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
@@ -16,8 +20,8 @@ const SINGLE_PROFILE_PREF = "stratacat.singleProfileMode";
 const HIDDEN = "brand-hidden";
 const EXTENSION_TAB = "brand-extension-tab";
 const AGENT_STATE = "brand-agent-state";
-const AGENT_EPHEMERAL = "stratacat-agent-ephemeral";
-const AGENT_HANDOFF = "stratacat-agent-handoff";
+const AGENT_EPHEMERAL = AGENT_EPHEMERAL_ATTR;
+const AGENT_HANDOFF = AGENT_HANDOFF_ATTR;
 const AGENT_HOLDER_ATTR = "brand-agent-holder";
 const TAB_AGENT_STATES = new Set(["active", "paused", "handoff", "shared"]);
 const DEFAULT_ACCENT = "#7c5cff";
