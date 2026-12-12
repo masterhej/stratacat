@@ -307,7 +307,11 @@ async function createPrivateTempFile(parent, leaf, mode) {
   return PathUtils.join(parent, `.${leaf}.${randomHexToken(6)}.tmp`);
 }
 
-export async function writePrivateFileAtomic(filePath, data, { mode = 0o600 } = {}) {
+export async function writePrivateFileAtomic(
+  filePath,
+  data,
+  { mode = 0o600, enforceParent0700 = true } = {},
+) {
   requirePathUtils();
   if (typeof IOUtils?.write !== "function") {
     throw agentError("internal_error", "IOUtils.write is unavailable");
@@ -318,7 +322,21 @@ export async function writePrivateFileAtomic(filePath, data, { mode = 0o600 } = 
   if (!parent) {
     throw agentError("invalid_params", "Target file path must have a parent directory");
   }
-  await ensurePrivateDir0700(parent);
+  if (enforceParent0700) {
+    await ensurePrivateDir0700(parent);
+  } else {
+    let parentStat = null;
+    if (typeof IOUtils.stat === "function") {
+      try {
+        parentStat = await IOUtils.stat(parent);
+      } catch {}
+    }
+    if (!parentStat) {
+      await ensurePrivateDir0700(parent);
+    } else if (parentStat.type && parentStat.type !== "directory") {
+      throw agentError("invalid_params", "Parent path exists but is not a directory", { path: parent });
+    }
+  }
   const leaf = PathUtils.filename(target) || "agent-file";
   const tmpPath = await createPrivateTempFile(parent, leaf, mode);
   const bytes = bytesForWrite(data);

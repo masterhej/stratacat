@@ -1338,14 +1338,18 @@ export const BrandCatalog = {
             },
           );
         }
+        const slug = typeof brand.slug === "string" && brand.slug.trim()
+          ? brand.slug.trim()
+          : (old?.slug || id);
         await db.execute(
           `INSERT INTO brands(id,name,slug,user_context_id,group_id,route_id,state,upload_root,download_root,last_dir,created_at,updated_at)
-        VALUES(:id,:name,:id,:context,:group,:route,:state,:upload,:download,:last,:time,:time)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name,group_id=excluded.group_id,route_id=excluded.route_id,
+        VALUES(:id,:name,:slug,:context,:group,:route,:state,:upload,:download,:last,:time,:time)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name,slug=excluded.slug,group_id=excluded.group_id,route_id=excluded.route_id,
         state=excluded.state,upload_root=excluded.upload_root,download_root=excluded.download_root,last_dir=excluded.last_dir,updated_at=excluded.updated_at`,
           {
             id,
             name: brand.name,
+            slug,
             context: brand.userContextId,
             group: brand.group || null,
             route: brand.route ? id : null,
@@ -1400,6 +1404,8 @@ export const BrandCatalog = {
           allowKnownEmbeds: brand.allowKnownEmbeds ?? old?.allowKnownEmbeds,
           allowSessionOrigins: brand.allowSessionOrigins ?? old?.allowSessionOrigins,
           allowEval: brand.allowEval ?? old?.allowEval,
+          allowSensitiveReads: brand.allowSensitiveReads ?? old?.allowSensitiveReads,
+          agentPermissions: brand.agentPermissions ?? old?.agentPermissions,
           maxSessions: brand.maxSessions ?? old?.maxSessions,
           defaultTtlS: brand.defaultTtlS ?? old?.defaultTtlS,
           persistSessionCookies: brand.persistSessionCookies ?? old?.persistSessionCookies,

@@ -217,10 +217,19 @@ function proxyEndpoint(route) {
   const config = routeConfig(route);
   const host = firstDefined(route, ["host", "hostname", "server", "endpointHost"]) ?? firstDefined(config, ["host", "hostname", "server"]);
   const port = firstDefined(route, ["port", "serverPort", "server_port"]) ?? firstDefined(config, ["port", "serverPort", "server_port"]);
-  return {
+  const username = firstDefined(route, ["username", "user"]) ?? firstDefined(config, ["username", "user"]);
+  const password = firstDefined(route, ["password", "pass"]) ?? firstDefined(config, ["password", "pass"]);
+  const endpoint = {
     host: host == null ? null : String(host),
     port: typeof port === "number" && Number.isInteger(port) ? port : typeof port === "string" && /^\d+$/.test(port) ? Number(port) : null,
   };
+  if (username != null) {
+    endpoint.username = String(username);
+  }
+  if (password != null) {
+    endpoint.password = String(password);
+  }
+  return endpoint;
 }
 
 function basePolicy(type, routeId) {
