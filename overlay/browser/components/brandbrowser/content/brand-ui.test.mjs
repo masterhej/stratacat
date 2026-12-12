@@ -14,6 +14,7 @@ import { ENDPOINT_KEYS, normalizeRefererOrigin } from "../core/BrandEndpointPoli
 import * as DarkModeSchema from "../core/BrandDarkModeSchema.mjs";
 import * as AgentProtocol from "../core/BrandAgentProtocol.mjs";
 import * as AgentAuthLogic from "../core/BrandAgentAuthLogic.mjs";
+import { AGENT_EPHEMERAL_ATTR, AGENT_HANDOFF_ATTR } from "../core/BrandAgentLifecycle.mjs";
 import * as BrandSchema from "../core/BrandSchema.mjs";
 
 const { STEALTH_UNDER_RFP_PREF } = DarkModeSchema;
@@ -999,8 +1000,10 @@ function installTestGlobals() {
 }
 
 installTestGlobals();
+globalThis.AGENT_EPHEMERAL_ATTR = AGENT_EPHEMERAL_ATTR;
+globalThis.AGENT_HANDOFF_ATTR = AGENT_HANDOFF_ATTR;
 const controllerSource = readFileSync(CONTROLLER_PATH, "utf8")
-  .replace(/^import \{[^\n]+\n/gm, "")
+  .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
   .replace(/^export\s+/gm, "") +
   "\nglobalThis.__brandUiTestModule = { BrandWindowController, hydrateChromeBeforeShow, initialBrands };";
 vm.runInThisContext(controllerSource, { filename: CONTROLLER_PATH });
