@@ -8,7 +8,9 @@ import { FileUtils } from "resource://gre/modules/FileUtils.sys.mjs";
 import { BrandAgentFileBroker } from "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs";
 import { BrandTunnelManager } from "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs";
 import {
+  ensureBrandDownloadRoot,
   ensureBrandRoots,
+  resolveBrandDownloadRoot,
   resolveBrandUploadRoot,
 } from "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs";
 import {
@@ -1019,6 +1021,14 @@ export const BrandAgentManager = {
         return mutate(session =>
           this.capturePageSnapshot(session, params),
         );
+      case "page.find": {
+        const session = this._session(params.session_id);
+        this._touchSession(session);
+        if (!observerLane) {
+          this._assertSessionMutable(session);
+        }
+        return this.findElements(session, params);
+      }
       case "page.extract":
       case "page.fetch":
         return mutate(session =>
@@ -1031,6 +1041,10 @@ export const BrandAgentManager = {
         return mutate(session =>
           this.capturePageScreenshot(session, params),
         { allowDuringHandoff: true });
+      case "page.save_pdf":
+        return mutate(session =>
+          this.savePagePdf(session, params),
+        );
       case "input.click":
       case "input.hover":
       case "input.drag":
@@ -3408,16 +3422,16 @@ export const BrandAgentManager = {
     }
   },
 
-  _actorContext(session) {
+  _actorContext(session, record = null) {
     return {
       jobOwnerId: session.jobOwnerId,
-      leaseEpoch: session.leaseEpoch,
+      leaseEpoch: record?.leaseEpoch ?? session.leaseEpoch,
     };
   },
 
   async _readPage(session, method, params) {
     const record = this._tab(session, params.tab_id);
-    const context = this._actorContext(session);
+    const context = this._actorContext(session, record);
     if (method === "page.fetch") {
       if (!isOriginAllowed(params.url, originsForTab(session, record))) {
         const blocked = formatBlockAttribution({ url: params.url, stage: "fetch" });
@@ -3528,7 +3542,7 @@ export const BrandAgentManager = {
     }
     const snapshot = await actor.captureSnapshot({
       ...params,
-      ...this._actorContext(session),
+      ...this._actorContext(session, record),
       pending_dialogs: this._pendingDialogsForTab(session, record.id),
     });
     if (snapshot.snapshot_gen != null) {
@@ -3545,12 +3559,127 @@ export const BrandAgentManager = {
     return snapshot;
   },
 
+  async findElements(session, params) {
+    const record = this._tab(session, params.tab_id);
+    if (record.state === "handoff") {
+      throw agentError("handoff_pending", "Tab is currently handed off to a human", {
+        agentData: {
+          tab_id: record.id,
+          handoff_id: record.handoffId ?? null,
+        },
+      });
+    }
+    const actor = this._actorForTab(record);
+    if (!actor) {
+      throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
+    }
+    return actor.findElements(params, {
+      ...this._actorContext(session, record),
+      snapshotGen: record.snapshotGen,
+    });
+  },
+
+  async _ensureSessionDownloadDir(session) {
+    let downloadRoot = "";
+    try {
+      downloadRoot = await ensureBrandDownloadRoot(session.brandUuid);
+    } catch {
+      downloadRoot = resolveBrandDownloadRoot(session.brandUuid) ??
+        BrandCatalog.getCachedBrand(session.brandUuid)?.downloadDir ?? "";
+    }
+    if (!downloadRoot) {
+      throw agentError("download_root_unavailable", "Brand download_root is not configured");
+    }
+    const safeSessionId = String(session.id ?? "").replace(/[^a-zA-Z0-9_-]/gu, "");
+    if (!safeSessionId) {
+      throw agentError("invalid_params", "Invalid session identifier", { rpcCode: -32602 });
+    }
+    const sessionDir = PathUtils.join(downloadRoot, safeSessionId);
+    await IOUtils.makeDirectory(sessionDir, { ignoreExisting: true, permissions: 0o700 });
+    try {
+      await IOUtils.setPermissions(sessionDir, 0o700);
+    } catch {}
+    return sessionDir;
+  },
+
+  async _resolveConfinedArtifactPath(session, relPath, fallbackName) {
+    const sessionDir = await this._ensureSessionDownloadDir(session);
+    let basePath;
+    try {
+      const base = new FileUtils.File(sessionDir);
+      if (typeof base.isSymlink === "function" && base.isSymlink()) {
+        throw agentError("path_outside_root", "Session download directory cannot be a symlink");
+      }
+      base.normalize();
+      basePath = base.path;
+    } catch (ex) {
+      if (ex?.agentCode) {
+        throw ex;
+      }
+      throw agentError("path_outside_root", `Unable to canonicalize download directory: ${ex?.message ?? String(ex)}`);
+    }
+
+    const assertInsideBase = (candidatePath, { rejectSymlink = true } = {}) => {
+      try {
+        const f = new FileUtils.File(candidatePath);
+        if (rejectSymlink && typeof f.isSymlink === "function" && f.isSymlink()) {
+          throw agentError("path_outside_root", "Symlinks are not permitted inside artifact paths");
+        }
+        if (typeof f.exists === "function" ? f.exists() : true) {
+          f.normalize();
+          if (f.path !== basePath && !f.path.startsWith(basePath + "/")) {
+            throw agentError("path_outside_root", "Resolved artifact path escapes download_root");
+          }
+        }
+      } catch (ex) {
+        if (ex?.agentCode) {
+          throw ex;
+        }
+        throw agentError("path_outside_root", `Unable to verify path confinement: ${ex?.message ?? String(ex)}`);
+      }
+    };
+
+    const raw = String(relPath ?? "").trim() || fallbackName;
+    if (!raw || raw.startsWith("/") || raw.includes("\\") || raw.includes("\0")) {
+      throw agentError("path_outside_root", "Artifact path must be a relative path inside download_root", { rpcCode: -32602 });
+    }
+    const segments = raw.split("/");
+    for (const seg of segments) {
+      if (!seg || seg === "." || seg === ".." || /[\x00-\x1f]/u.test(seg)) {
+        throw agentError("path_outside_root", "Artifact path contains disallowed path segments", { rpcCode: -32602 });
+      }
+    }
+    let currentDir = basePath;
+    for (let i = 0; i < segments.length - 1; i++) {
+      currentDir = PathUtils.join(currentDir, segments[i]);
+      assertInsideBase(currentDir, { rejectSymlink: true });
+      let info = null;
+      try {
+        info = await IOUtils.stat(currentDir);
+      } catch {}
+      if (info && info.type !== "directory") {
+        throw agentError("path_outside_root", "Artifact parent path is not a directory");
+      }
+      if (!info) {
+        await IOUtils.makeDirectory(currentDir, { ignoreExisting: true, permissions: 0o700 });
+      }
+      assertInsideBase(currentDir, { rejectSymlink: true });
+    }
+    const targetPath = PathUtils.join(currentDir, segments[segments.length - 1]);
+    assertInsideBase(targetPath, { rejectSymlink: true });
+    return targetPath;
+  },
+
   async capturePageScreenshot(session, {
     tab_id,
     ref = null,
+    full_page = false,
     annotate = false,
     format = "png",
     quality = 0.85,
+    max_width = null,
+    save_to = "inline",
+    filename = null,
   }) {
     const record = this._tab(session, tab_id);
     const inHandoff = record.state === "handoff";
@@ -3582,9 +3711,11 @@ export const BrandAgentManager = {
     const actor = inHandoff ? null : this._actorForTab(record);
     let annotations = [];
     let crop = null;
+    let snapshotRect = null;
+    let fullPageScroll = { x: 0, y: 0 };
     if (ref) {
       const inspected = await actor?.inspectRef({ ref, scrollIntoView: true }, {
-        ...this._actorContext(session),
+        ...this._actorContext(session, record),
         snapshotGen: record.snapshotGen,
       });
       if (inspected?.outcome !== "ready" || !inspected.box) {
@@ -3594,13 +3725,27 @@ export const BrandAgentManager = {
       if (annotate && inspected.interactive) {
         annotations.push({ ref, box: crop });
       }
-    } else if (annotate && actor) {
-      annotations = await actor.collectAnnotations(this._actorContext(session));
+    } else {
+      if (full_page && actor) {
+        const dims = await actor.scrollDimensions(this._actorContext(session, record));
+        if (dims?.outcome === "ready" && dims.width > 0 && dims.height > 0) {
+          const capW = Math.min(16384, Math.max(1, Math.round(dims.width)));
+          const capH = Math.min(16384, Math.max(1, Math.round(dims.height)));
+          fullPageScroll = { x: numberOrZero(dims.scroll_x), y: numberOrZero(dims.scroll_y) };
+          const RectCtor = record.window?.DOMRect ?? globalThis.DOMRect;
+          snapshotRect = RectCtor
+            ? new RectCtor(0, 0, capW, capH)
+            : { x: 0, y: 0, width: capW, height: capH, left: 0, top: 0, right: capW, bottom: capH };
+        }
+      }
+      if (annotate && actor) {
+        annotations = await actor.collectAnnotations(this._actorContext(session, record));
+      }
     }
     if (!canCapture()) {
       throw agentError("lease_revoked", "Document changed before capture");
     }
-    const bitmap = await global.drawSnapshot(null, 1, "white");
+    const bitmap = await global.drawSnapshot(snapshotRect, 1, "white");
     try {
       if (!canCapture()) {
         throw agentError("lease_revoked", "Document changed during capture");
@@ -3616,8 +3761,15 @@ export const BrandAgentManager = {
       }
       const sw = right - sx;
       const sh = bottom - sy;
-      const width = Math.max(1, Math.round(sw));
-      const height = Math.max(1, Math.round(sh));
+      let width = Math.max(1, Math.round(sw));
+      let height = Math.max(1, Math.round(sh));
+      let scale = 1;
+      const requestedMaxWidth = Number.isInteger(max_width) && max_width >= 16 ? max_width : null;
+      if (requestedMaxWidth && width > requestedMaxWidth) {
+        scale = requestedMaxWidth / width;
+        width = requestedMaxWidth;
+        height = Math.max(1, Math.round(sh * scale));
+      }
       const hostWindow = record.window ?? Services.wm.getMostRecentBrowserWindow();
       const hostDoc = hostWindow?.document ?? null;
       let canvas;
@@ -3639,12 +3791,16 @@ export const BrandAgentManager = {
         } catch (ex) {
           canDrawLabels = false;
         }
+        const offsetX = snapshotRect ? fullPageScroll.x : 0;
+        const offsetY = snapshotRect ? fullPageScroll.y : 0;
         for (const node of annotations) {
-          const x = node.box.x - sx;
-          const y = node.box.y - sy;
+          const x = (node.box.x + offsetX - sx) * scale;
+          const y = (node.box.y + offsetY - sy) * scale;
+          const w = node.box.width * scale;
+          const h = node.box.height * scale;
           context.strokeStyle = "#e52a4d";
           context.lineWidth = 2;
-          context.strokeRect(x, y, node.box.width, node.box.height);
+          context.strokeRect(x, y, w, h);
           if (canDrawLabels) {
             context.fillStyle = "#a61634";
             context.fillRect(x, y, context.measureText(node.ref).width + 6, 16);
@@ -3653,13 +3809,45 @@ export const BrandAgentManager = {
           }
         }
       }
-      const mimeType = format == "webp" ? "image/webp" : "image/png";
+      const mimeType = format === "jpeg"
+        ? "image/jpeg"
+        : format === "webp"
+          ? "image/webp"
+          : "image/png";
+      const encQuality = Math.min(1, Math.max(0.1, Number(quality) || 0.85));
       const blob = canvas.convertToBlob
-        ? await canvas.convertToBlob({ type: mimeType, quality: Number(quality) || 0.85 })
-        : await new Promise((resolve) => canvas.toBlob(resolve, mimeType, Number(quality) || 0.85));
+        ? await canvas.convertToBlob({ type: mimeType, quality: encQuality })
+        : await new Promise((resolve) => canvas.toBlob(resolve, mimeType, encQuality));
       const bytes = new Uint8Array(await blob.arrayBuffer());
+      const resolvedMime = blob.type || mimeType;
+      if (save_to === "download_root") {
+        const ext = format === "jpeg" ? "jpg" : format === "webp" ? "webp" : "png";
+        const defaultName = `screenshot-${Date.now()}.${ext}`;
+        const targetPath = await this._resolveConfinedArtifactPath(session, filename, defaultName);
+        const tmpPath = `${targetPath}.tmp-${randomHexToken(6)}`;
+        await IOUtils.write(tmpPath, bytes);
+        try {
+          await IOUtils.setPermissions(tmpPath, 0o600);
+        } catch {}
+        if (typeof IOUtils.move === "function") {
+          await IOUtils.move(tmpPath, targetPath);
+        } else {
+          await IOUtils.write(targetPath, bytes);
+          try { await IOUtils.remove?.(tmpPath, { ignoreAbsent: true }); } catch {}
+        }
+        try {
+          await IOUtils.setPermissions(targetPath, 0o600);
+        } catch {}
+        return {
+          mime_type: resolvedMime,
+          width,
+          height,
+          bytes: bytes.byteLength,
+          path: targetPath,
+        };
+      }
       return {
-        mime_type: blob.type || mimeType,
+        mime_type: resolvedMime,
         width,
         height,
         data_base64: base64EncodeBytes(bytes),
@@ -3669,6 +3857,59 @@ export const BrandAgentManager = {
         bitmap.close();
       } catch (ex) {}
     }
+  },
+
+  async savePagePdf(session, {
+    tab_id,
+    path_in_download_root,
+    print_backgrounds = true,
+  }) {
+    const record = this._tab(session, tab_id);
+    const bc = record.browser?.browsingContext;
+    const global = bc?.currentWindowGlobal;
+    if (!bc || typeof bc.print !== "function" || !global) {
+      throw agentError("pdf_unavailable", "Print-to-PDF backend is unavailable for this tab");
+    }
+    const canPrint = () =>
+      record.browser?.browsingContext?.currentWindowGlobal === global &&
+      global.browsingContext.agentJobOwnerId === session.jobOwnerId &&
+      this.isWindowAuthorized(global);
+    if (!canPrint()) {
+      throw agentError("origin_not_allowed", "The tab document is outside this lease");
+    }
+    const targetPath = await this._resolveConfinedArtifactPath(session, path_in_download_root, `page-${Date.now()}.pdf`);
+    if (!canPrint()) {
+      throw agentError("lease_revoked", "Document changed before PDF render");
+    }
+    const pss = Cc["@mozilla.org/gfx/printsettings-service;1"].getService(Ci.nsIPrintSettingsService);
+    const settings = pss.createNewPrintSettings();
+    settings.outputDestination = Ci.nsIPrintSettings.kOutputDestinationFile;
+    settings.outputFormat = Ci.nsIPrintSettings.kOutputFormatPDF;
+    settings.toFileName = targetPath;
+    settings.printSilent = true;
+    settings.showPrintProgress = false;
+    settings.printBGColors = Boolean(print_backgrounds);
+    settings.printBGImages = Boolean(print_backgrounds);
+    await bc.print(settings);
+    if (!canPrint()) {
+      try {
+        await IOUtils.remove?.(targetPath, { ignoreAbsent: true });
+      } catch {}
+      throw agentError("lease_revoked", "Document changed during PDF render");
+    }
+    try {
+      await IOUtils.setPermissions(targetPath, 0o600);
+    } catch {}
+    let bytes = 0;
+    try {
+      const stat = await IOUtils.stat(targetPath);
+      bytes = Number(stat.size) || 0;
+    } catch {}
+    return {
+      ok: true,
+      path: targetPath,
+      bytes,
+    };
   },
 
   async performInput(session, action, params, chooserGrant = null) {
@@ -3686,7 +3927,7 @@ export const BrandAgentManager = {
       record,
       () => actor.performInput(action, params, {
         chooserGrant,
-        ...this._actorContext(session),
+        ...this._actorContext(session, record),
         snapshotGen: record.snapshotGen,
       }),
       { allowSuspended: true },
@@ -3733,12 +3974,12 @@ export const BrandAgentManager = {
     if (data.length !== asset.size) {
       throw agentError("asset_changed", "Staged asset size changed");
     }
-    let type = "";
+    let type = "application/octet-stream";
     try {
       type = Cc["@mozilla.org/mime;1"].getService(Ci.nsIMIMEService)
-        .getTypeFromFile(new FileUtils.File(asset.path));
+        .getTypeFromFile(new FileUtils.File(asset.path)) || "application/octet-stream";
     } catch {
-      // Files without a registered MIME type use the File API default.
+      // Files without a registered MIME type use the default binary type.
     }
     return { name: asset.name, bytes: data, type };
   },
@@ -3766,7 +4007,7 @@ export const BrandAgentManager = {
       throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
     }
     const inspected = await actor.inspectRef({ ref: params.ref }, {
-      ...this._actorContext(session),
+      ...this._actorContext(session, record),
       snapshotGen: record.snapshotGen,
     });
     if (inspected?.outcome !== "ready") {
@@ -3813,16 +4054,50 @@ export const BrandAgentManager = {
   },
 
   async _uploadStagedFiles(session, record, actor, inspected, params, assets) {
-    const files = assets.map(({ asset_id, name, size, sha256 }) => ({ asset_id, name, size, sha256 }));
-    if (inspected.is_file_input && assets.reduce((total, asset) => total + asset.size, 0) <= MAX_DIRECT_UPLOAD_BYTES) {
+    const totalBytes = assets.reduce((total, asset) => total + asset.size, 0);
+    const inferMime = asset => {
+      try {
+        return Cc["@mozilla.org/mime;1"].getService(Ci.nsIMIMEService)
+          .getTypeFromFile(new FileUtils.File(asset.path)) || "application/octet-stream";
+      } catch {
+        return "application/octet-stream";
+      }
+    };
+    const files = assets.map(asset => ({
+      asset_id: asset.asset_id,
+      name: asset.name,
+      bytes: asset.size,
+      size: asset.size,
+      mime: inferMime(asset),
+      sha256: asset.sha256,
+    }));
+    if (params.drop) {
+      if (totalBytes > MAX_DIRECT_UPLOAD_BYTES) {
+        throw agentError("staging_quota", "Total drop upload size exceeds direct upload limit");
+      }
+      const payloads = await Promise.all(assets.map(asset => this._assetPayload(asset)));
+      const dropRec = this._tab(session, params.tab_id);
+      this._assertSessionMutable(session, dropRec);
+      const dropped = await this._raceWithTabSignals(
+        session,
+        record,
+        () => actor.directUpload({ ref: params.ref, assets: payloads, drop: true }, {
+          ...this._actorContext(session, record),
+          snapshotGen: record.snapshotGen,
+        }),
+        { allowSuspended: true },
+      );
+      return dropped?.outcome === "done" ? { outcome: "done", dropped: true, files } : dropped;
+    }
+    if (inspected.is_file_input && totalBytes <= MAX_DIRECT_UPLOAD_BYTES) {
       const payloads = await Promise.all(assets.map(asset => this._assetPayload(asset)));
       const directRec = this._tab(session, params.tab_id);
       this._assertSessionMutable(session, directRec);
       const direct = await this._raceWithTabSignals(
         session,
         record,
-        () => actor.directUpload({ ref: params.ref, assets: payloads }, {
-          ...this._actorContext(session),
+        () => actor.directUpload({ ref: params.ref, assets: payloads, drop: false }, {
+          ...this._actorContext(session, record),
           snapshotGen: record.snapshotGen,
         }),
         { allowSuspended: true },

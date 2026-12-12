@@ -363,11 +363,11 @@ export function encodeNdjsonFrame(value) {
 }
 
 export function parseFrameRef(ref) {
-  const match = /^@f(\d+)e(\d+)$/u.exec(String(ref ?? ""));
+  const match = /^@(?:f(\d+))?e(\d+)$/u.exec(String(ref ?? ""));
   if (!match) {
     return null;
   }
-  const frameIndex = Number(match[1]);
+  const frameIndex = match[1] == null ? 0 : Number(match[1]);
   const elementIndex = Number(match[2]);
   if (!Number.isSafeInteger(frameIndex) || !Number.isSafeInteger(elementIndex)) {
     return null;
@@ -384,15 +384,17 @@ export function parseFrameRefOrThrow(ref) {
 }
 
 export function formatFrameRef(frameIndex, elementIndex) {
+  const f = Number(frameIndex);
+  const e = Number(elementIndex);
   if (
-    !Number.isSafeInteger(Number(frameIndex)) ||
-    !Number.isSafeInteger(Number(elementIndex)) ||
-    Number(frameIndex) < 0 ||
-    Number(elementIndex) < 0
+    !Number.isSafeInteger(f) ||
+    !Number.isSafeInteger(e) ||
+    f < 0 ||
+    e < 0
   ) {
     throw new RangeError("Frame and element indexes must be non-negative integers");
   }
-  return `@f${Number(frameIndex)}e${Number(elementIndex)}`;
+  return f === 0 ? `@e${e}` : `@f${f}e${e}`;
 }
 
 export class RpcValidationError extends Error {
@@ -469,13 +471,14 @@ function optionalString(params, key, errors) {
   }
 }
 
-function optionalNumber(params, key, errors, { min = -Infinity, integer = false } = {}) {
+function optionalNumber(params, key, errors, { min = -Infinity, max = Infinity, integer = false } = {}) {
   if (params[key] == null) {
     return;
   }
   const numeric = params[key];
-  if (!Number.isFinite(numeric) || numeric < min || (integer && !Number.isInteger(numeric))) {
-    errors.push(`${key} must be a${integer ? "n integer" : " number"} >= ${min}`);
+  if (!Number.isFinite(numeric) || numeric < min || numeric > max || (integer && !Number.isInteger(numeric))) {
+    const range = Number.isFinite(max) ? `between ${min} and ${max}` : `>= ${min}`;
+    errors.push(`${key} must be a${integer ? "n integer" : " number"} ${range}`);
   }
 }
 
@@ -496,7 +499,7 @@ const BATCH_PARAMETERS = new Map(Object.entries({
   hover: ["ref", "x", "y", "steps", "modifiers"],
   drag: ["from_ref", "from_x", "from_y", "to_ref", "to_x", "to_y", "steps", "button", "modifiers"],
   scroll: ["ref", "x", "y", "delta_x", "delta_y", "modifiers"],
-  fill: ["ref", "text", "clear"],
+  fill: ["ref", "text", "clear", "mode", "delay_ms", "press_sequentially"],
   insert_text: ["ref", "text"],
   press_key: ["ref", "key", "modifiers"],
   select_option: ["ref", "value", "values", "label", "index"],
@@ -729,10 +732,30 @@ export function validateRpcParams(method, params = {}) {
       break;
     }
     case "page.screenshot":
-      if (params.format != null && !["png", "webp", "jpeg"].includes(params.format)) {
-        errors.push("format must be png, webp, or jpeg");
-      }
+      optionalChoice(params, "format", ["png", "webp", "jpeg"], errors);
+      optionalBoolean(params, "full_page", errors);
+      optionalBoolean(params, "annotate", errors);
+      optionalNumber(params, "quality", errors, { min: 0.1, max: 1 });
+      optionalNumber(params, "max_width", errors, { min: 16, integer: true });
+      optionalChoice(params, "save_to", ["inline", "download_root"], errors);
+      optionalString(params, "filename", errors);
       validateSessionAndTab(params, errors, { tab: true });
+      break;
+    case "page.save_pdf":
+      validateSessionAndTab(params, errors, { tab: true });
+      requireString(params, "path_in_download_root", errors);
+      optionalBoolean(params, "print_backgrounds", errors);
+      break;
+    case "page.find":
+      validateSessionAndTab(params, errors, { tab: true });
+      optionalString(params, "text", errors);
+      optionalString(params, "role", errors);
+      optionalString(params, "name", errors);
+      optionalString(params, "selector", errors);
+      optionalNumber(params, "limit", errors, { min: 1, max: 100, integer: true });
+      if (![params.text, params.role, params.name, params.selector].some(v => typeof v === "string" && v.trim().length > 0)) {
+        errors.push("page.find requires at least one non-empty text, role, name, or selector");
+      }
       break;
     case "page.fetch":
       validateSessionAndTab(params, errors, { tab: true });
@@ -747,6 +770,9 @@ export function validateRpcParams(method, params = {}) {
       optionalChoice(params, "mode", ["markdown", "links", "forms", "tables", "text", "structured", "all"], errors);
       optionalNumber(params, "max_chars", errors, { integer: true, min: 1 });
       optionalNumber(params, "offset", errors, { integer: true, min: 0 });
+      if (params.mode_budgets != null && !isObject(params.mode_budgets)) {
+        errors.push("mode_budgets must be an object");
+      }
       break;
     case "input.batch":
       optionalNumber(params, "timeout_ms", errors, { integer: true, min: 1 });
@@ -770,9 +796,20 @@ export function validateRpcParams(method, params = {}) {
       break;
     case "page.snapshot":
       optionalChoice(params, "format", ["json", "compact"], errors);
+      optionalBoolean(params, "interactive_only", errors);
+      optionalBoolean(params, "viewport_only", errors);
+      optionalBoolean(params, "include_boxes", errors);
       optionalNumber(params, "max_nodes", errors, { min: 1, integer: true });
+      optionalNumber(params, "max_bytes", errors, { min: 1, integer: true });
+      optionalNumber(params, "diff_from_gen", errors, { min: 0, integer: true });
       if (params.max_nodes > 3000) {
         errors.push("max_nodes cannot exceed 3000");
+      }
+      if (params.roles != null && (!Array.isArray(params.roles) || params.roles.some(r => typeof r !== "string"))) {
+        errors.push("roles must be an array of strings");
+      }
+      if (params.fields != null && (!Array.isArray(params.fields) || params.fields.some(f => typeof f !== "string"))) {
+        errors.push("fields must be an array of strings");
       }
       validateSessionAndTab(params, errors, { tab: true });
       break;
@@ -809,6 +846,10 @@ export function validateRpcParams(method, params = {}) {
       if (typeof params.text !== "string") {
         errors.push("text must be a string");
       }
+      optionalBoolean(params, "clear", errors);
+      optionalChoice(params, "mode", ["auto", "composition", "type", "setter"], errors);
+      optionalBoolean(params, "press_sequentially", errors);
+      optionalNumber(params, "delay_ms", errors, { min: 0, max: 500, integer: true });
       validateSessionAndTab(params, errors, { tab: true });
       requireString(params, "ref", errors);
       break;
@@ -846,6 +887,7 @@ export function validateRpcParams(method, params = {}) {
           errors.push("upload paths and asset IDs must be arrays of non-empty strings");
         }
       }
+      optionalBoolean(params, "drop", errors);
       validateSessionAndTab(params, errors, { tab: true });
       requireString(params, "ref", errors);
       break;

@@ -442,6 +442,30 @@
       "description": "Unable to capture screenshot bitmap for this tab."
     },
     {
+      "code": "pdf_unavailable",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Ensure the tab has a live web document before invoking page.save_pdf.",
+      "description": "Print-to-PDF backend is unavailable for this tab."
+    },
+    {
+      "code": "download_root_unavailable",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Configure or verify the brand download_root directory permissions.",
+      "description": "Brand download_root directory is not configured or accessible."
+    },
+    {
+      "code": "staging_quota",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Reduce total staged upload size or file count for this session.",
+      "description": "Session file staging or direct upload byte quota exceeded."
+    },
+    {
       "code": "job_owner_exhausted",
       "rpc_code": -32000,
       "retryable": false,

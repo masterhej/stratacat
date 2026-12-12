@@ -1,10 +1,20 @@
 import {
+  formatFrameRef,
   isNavigationAllowed,
   isOriginAllowed,
   isSubframeAllowed,
+  parseFrameRef,
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 import { detectChallengeInDocument } from "resource:///modules/brandbrowser/core/BrandAgentChallenges.mjs";
 import { formatBlockAttribution } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
+import {
+  DIRECT_VALUE_INPUT_TYPES,
+  classifySensitiveField,
+  cleanExtractedMarkdown,
+  formatRedactedMarker,
+  sliceExtractText,
+  validateDirectInputValue,
+} from "resource:///modules/brandbrowser/core/BrandAgentSnapshot.mjs";
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 
 let contentPolicyRegistered = false;
@@ -302,7 +312,7 @@ function readableMarkdown(root, refs, limit) {
           const text = compactText(node.innerText || accessibleName(node), limit);
           append(`[${text}](${node.href})${ref ? " " + ref : ""}`);
         }
-      } else if (node.matches("button,input,textarea,select")) {
+      } else if (node.matches("button,input,textarea,select") || (node.isContentEditable && isSensitiveField(node))) {
         if (isElementVisible(node)) {
           append(`[${inferredRole(node)} ${accessibleName(node)}]${ref ? " " + ref : ""}`);
         }
@@ -374,12 +384,14 @@ function isEditableElement(element) {
   }
   const type = (element.getAttribute("type") ?? "text").toLowerCase();
   return !element.disabled && !element.readOnly && [
+    "color",
     "date",
     "datetime-local",
     "email",
     "month",
     "number",
     "password",
+    "range",
     "search",
     "tel",
     "text",
@@ -502,9 +514,201 @@ function inputValue(element) {
   return "value" in element ? String(element.value ?? "") : (element.textContent ?? "");
 }
 
+function sensitiveKindFor(element) {
+  if (!element || element.nodeType !== 1) {
+    return null;
+  }
+  const tag = element.localName?.toLowerCase() ?? "";
+  if (tag !== "input" && tag !== "textarea" && !element.isContentEditable) {
+    return null;
+  }
+  return classifySensitiveField({
+    tag,
+    type: tag === "input" ? (element.type || element.getAttribute?.("type") || "text") : "",
+    autocomplete: element.getAttribute?.("autocomplete") ?? "",
+    name: element.getAttribute?.("name") ?? element.name ?? "",
+    id: element.id ?? "",
+    ariaLabel: element.getAttribute?.("aria-label") ?? "",
+    labels: labelsFor(element),
+  });
+}
+
 function isSensitiveField(element) {
-  return element?.localName === "input" && (element.type === "password" ||
-    /(?:^|\s)(?:current|new)-password(?:\s|$)/iu.test(element.getAttribute("autocomplete") ?? ""));
+  return Boolean(sensitiveKindFor(element));
+}
+
+function safeVisibleText(root, maxChars = 65536) {
+  if (!root || root.nodeType !== 1 || isSensitiveField(root)) {
+    return "";
+  }
+  const chunks = [];
+  let len = 0;
+  const walk = node => {
+    if (!node || len >= maxChars) {
+      return;
+    }
+    if (node.nodeType === 3) {
+      const s = String(node.data ?? "");
+      if (s) {
+        chunks.push(s.slice(0, maxChars - len));
+        len += s.length;
+      }
+      return;
+    }
+    if (node.nodeType !== 1) {
+      return;
+    }
+    const tag = node.localName?.toLowerCase() ?? "";
+    if (["script", "style", "noscript", "template", "head", "textarea", "input", "select"].includes(tag)) {
+      return;
+    }
+    if (isSensitiveField(node)) {
+      return;
+    }
+    try {
+      const style = node.ownerDocument?.defaultView?.getComputedStyle?.(node);
+      if (style && hidesSubtree(node, style)) {
+        return;
+      }
+    } catch {}
+    const kids = node.childNodes?.length
+      ? Array.from(node.childNodes)
+      : (node.children?.length ? Array.from(node.children) : (node.firstChild ? [node.firstChild] : []));
+    for (const child of kids) {
+      walk(child);
+      if (len >= maxChars) {
+        return;
+      }
+    }
+    if (node.shadowRoot?.mode === "open") {
+      for (const sc of Array.from(node.shadowRoot.children ?? [])) {
+        walk(sc);
+        if (len >= maxChars) {
+          return;
+        }
+      }
+    }
+  };
+  walk(root);
+  return chunks.join(" ").replace(/\s+/gu, " ").trim();
+}
+
+function ensureRefState(actor, leaseEpoch = 0) {
+  if (!actor._refs) {
+    actor._refs = new Map();
+  }
+  if (!actor._stableRefs) {
+    actor._stableRefs = new Map();
+  }
+  if (!actor._elementIds) {
+    actor._elementIds = new WeakMap();
+  }
+  if (!actor._usedElementIndices) {
+    actor._usedElementIndices = new Set();
+  }
+  if (!Number.isSafeInteger(actor._nextLocalElementIndex) || actor._nextLocalElementIndex < 1) {
+    actor._nextLocalElementIndex = 1;
+  }
+  if (actor._refRegistry === undefined) {
+    actor._refRegistry = typeof FinalizationRegistry === "function"
+      ? new FinalizationRegistry(refKey => {
+          const entry = actor._stableRefs?.get(refKey);
+          if (entry && !entry.weak?.deref?.()) {
+            actor._stableRefs.delete(refKey);
+          }
+        })
+      : null;
+  }
+  const epoch = numberOrZero(leaseEpoch);
+  if (epoch > 0) {
+    if (actor._leaseEpoch && actor._leaseEpoch !== epoch) {
+      actor._refs.clear();
+      actor._stableRefs.clear();
+      actor._elementIds = new WeakMap();
+      actor._usedElementIndices.clear();
+      actor._nextLocalElementIndex = 1;
+    }
+    actor._leaseEpoch = epoch;
+  }
+}
+
+const UNSAFE_PROP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function extractStructuredData(doc, root, maxChars) {
+  const jsonLd = [];
+  const meta = Object.create(null);
+  const microdata = [];
+  let remaining = Math.max(1, maxChars);
+  const take = value => {
+    const text = String(value ?? "").slice(0, remaining);
+    remaining = Math.max(0, remaining - Math.max(1, text.length));
+    return text;
+  };
+  const setSafe = (target, rawKey, rawVal) => {
+    const safeKey = take(rawKey);
+    if (!safeKey || UNSAFE_PROP_KEYS.has(safeKey)) {
+      return;
+    }
+    Object.defineProperty(target, safeKey, {
+      value: take(rawVal),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  };
+  try {
+    for (const script of Array.from(doc?.querySelectorAll?.('script[type="application/ld+json"]') ?? [])) {
+      if (!remaining) break;
+      const raw = String(script.textContent ?? "").trim();
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        const serialized = JSON.stringify(parsed);
+        if (serialized.length <= remaining) {
+          remaining -= serialized.length;
+          jsonLd.push(parsed);
+        } else {
+          jsonLd.push({ truncated: true, preview: take(serialized) });
+        }
+      } catch {
+        jsonLd.push({ raw: take(raw) });
+      }
+    }
+  } catch {}
+  try {
+    for (const el of Array.from(doc?.querySelectorAll?.('meta[property^="og:"], meta[name^="twitter:"], meta[name="description"]') ?? [])) {
+      if (!remaining) break;
+      const key = el.getAttribute("property") || el.getAttribute("name");
+      const content = el.getAttribute("content");
+      if (key && content) {
+        setSafe(meta, key, content);
+      }
+    }
+    const canonical = doc?.querySelector?.('link[rel="canonical"]')?.getAttribute?.("href");
+    if (canonical && remaining) {
+      setSafe(meta, "canonical", canonical);
+    }
+  } catch {}
+  try {
+    for (const scope of Array.from((root ?? doc)?.querySelectorAll?.("[itemscope][itemtype]") ?? [])) {
+      if (!remaining) break;
+      const props = Object.create(null);
+      const item = { type: take(scope.getAttribute("itemtype")), props };
+      for (const prop of Array.from(scope.querySelectorAll?.("[itemprop]") ?? [])) {
+        if (!remaining) break;
+        const propName = prop.getAttribute("itemprop");
+        const val = prop.getAttribute("content") ?? prop.getAttribute("href") ?? prop.innerText ?? prop.textContent ?? "";
+        if (propName) {
+          setSafe(props, propName, compactText(val, 240));
+        }
+      }
+      microdata.push({ type: item.type, props: { ...props } });
+    }
+  } catch {}
+  return {
+    data: { json_ld: jsonLd, meta: { ...meta }, microdata },
+    truncated: remaining === 0,
+  };
 }
 
 function outboundValue(element, wasSensitive = false) {
@@ -543,9 +747,12 @@ export class BrandAgentChild extends JSWindowActorChild {
   constructor() {
     super();
     this._refs = new Map();
+    this._stableRefs = new Map();
     this._elementIds = new WeakMap();
     this._usedElementIndices = new Set();
     this._nextLocalElementIndex = 1;
+    this._leaseEpoch = 0;
+    this._refRegistry = undefined;
     this._heldMouseButtons = 0;
     this._heldModifierKeys = new Set();
     this._consoleCaptureActive = false;
@@ -731,6 +938,9 @@ export class BrandAgentChild extends JSWindowActorChild {
     if (!args.jobOwnerId || this.browsingContext?.top?.agentJobOwnerId !== args.jobOwnerId) {
       return { outcome: "lease_revoked" };
     }
+    if (args.leaseEpoch) {
+      ensureRefState(this, args.leaseEpoch);
+    }
     registerContentPolicy();
     this._ensureConsoleCapture();
     switch (message.name) {
@@ -766,6 +976,8 @@ export class BrandAgentChild extends JSWindowActorChild {
         return this.scroll(args);
       case "BrandAgent:Fill":
         return this.fill(args);
+      case "BrandAgent:PressSequentially":
+        return this.pressSequentially(args);
       case "BrandAgent:InsertText":
         return this.insertText(args);
       case "BrandAgent:PressKey":
@@ -782,6 +994,10 @@ export class BrandAgentChild extends JSWindowActorChild {
         return { outcome: "ready", challenge: detectChallengeInDocument(this.win?.document) };
       case "BrandAgent:MatchSelector":
         return this.matchSelector(args);
+      case "BrandAgent:FindElements":
+        return this.findElements(args);
+      case "BrandAgent:ScrollDimensions":
+        return this.scrollDimensions();
       case "BrandAgent:BindFrameElement":
         return this.bindFrameElement(args);
       case "BrandAgent:ReleaseInput":
@@ -791,36 +1007,72 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
   }
 
-  _refFor(element, frameIndex, elementIndex, snapshotGen, refs) {
-    const ref = `@f${frameIndex}e${elementIndex}`;
-    refs?.set(ref, {
+  _refFor(element, frameIndex, elementIndex, snapshotGen, refs, leaseEpoch = 0) {
+    ensureRefState(this, leaseEpoch);
+    const ref = formatFrameRef(frameIndex, elementIndex);
+    if (!refs) {
+      return ref;
+    }
+    const entry = {
       weak: new WeakRef(element),
       innerWindowId: this.innerWindowId,
       snapshotGen,
       frameIndex,
       elementIndex,
-    });
+      leaseEpoch: numberOrZero(leaseEpoch || this._leaseEpoch),
+    };
+    refs.set(ref, entry);
+    if (!this._stableRefs.has(ref)) {
+      try {
+        this._refRegistry?.register(element, ref);
+      } catch {}
+    }
+    this._stableRefs.set(ref, entry);
     return ref;
   }
 
-  resolveRef(ref, { expectedSnapshotGen = 0 } = {}) {
-    const entry = this._refs.get(expectedSnapshotGen)?.get(String(ref ?? ""));
+  resolveRef(ref, { expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    ensureRefState(this, leaseEpoch);
+    const raw = String(ref ?? "");
+    const parsed = parseFrameRef(raw);
+    const canonical = parsed ? formatFrameRef(parsed.frameIndex, parsed.elementIndex) : raw;
+    const entry =
+      this._stableRefs.get(canonical) ??
+      this._stableRefs.get(raw) ??
+      this._refs.get(expectedSnapshotGen)?.get(canonical) ??
+      this._refs.get(expectedSnapshotGen)?.get(raw) ??
+      null;
     const element = entry?.weak?.deref?.() ?? null;
+    const targetEpoch = numberOrZero(leaseEpoch || this._leaseEpoch);
     if (
       !entry ||
       !element ||
       !element.isConnected ||
       entry.innerWindowId !== this.innerWindowId ||
-      (expectedSnapshotGen && entry.snapshotGen !== expectedSnapshotGen)
+      (targetEpoch && entry.leaseEpoch && entry.leaseEpoch !== targetEpoch)
     ) {
+      if (entry && (!element || !element.isConnected || entry.innerWindowId !== this.innerWindowId)) {
+        this._stableRefs.delete(canonical);
+      }
       return { element: null, outcome: "stale_ref" };
     }
     return { element, entry, outcome: "ready" };
   }
 
-  extractPage({ scope_ref, expectedSnapshotGen, mode = "markdown", max_chars = 16000 }) {
+  extractPage({
+    scope_ref,
+    expectedSnapshotGen = 0,
+    leaseEpoch = 0,
+    mode = "markdown",
+    max_chars = 20000,
+    offset = 0,
+    mode_budgets = null,
+  } = {}) {
+    ensureRefState(this, leaseEpoch);
     const doc = this.win?.document;
-    const root = scope_ref ? this.resolveRef(scope_ref, { expectedSnapshotGen }).element : doc?.body ?? doc?.documentElement;
+    const root = scope_ref
+      ? this.resolveRef(scope_ref, { expectedSnapshotGen, leaseEpoch }).element
+      : doc?.body ?? doc?.documentElement;
     if (!root) {
       return { outcome: scope_ref ? "stale_ref" : "navigated" };
     }
@@ -838,53 +1090,132 @@ export class BrandAgentChild extends JSWindowActorChild {
     } catch {
       // Sandboxed documents may have no cookie access.
     }
-    const result = { outcome: "done", url: doc.location.href, title: doc.title, cookie_names: [...new Set(cookieNames)] };
+    const result = {
+      outcome: "done",
+      url: doc.location.href,
+      title: doc.title,
+      cookie_names: [...new Set(cookieNames)],
+    };
     const refs = new WeakMap();
-    for (const [ref, entry] of this._refs.get(expectedSnapshotGen) ?? []) {
-      const element = entry.weak.deref();
-      if (element) {
+    for (const [ref, entry] of this._stableRefs ?? []) {
+      const element = entry?.weak?.deref?.();
+      if (element && element.isConnected && entry.innerWindowId === this.innerWindowId) {
         refs.set(element, ref);
       }
     }
-    const modes = mode === "all" ? ["markdown", "text", "links", "forms", "tables"] : [mode];
-    const limit = Math.floor(clamp(max_chars, 256, 100000) / modes.length);
+    for (const [ref, entry] of this._refs?.get?.(expectedSnapshotGen) ?? []) {
+      const element = entry?.weak?.deref?.();
+      if (element && !refs.has(element)) {
+        refs.set(element, ref);
+      }
+    }
+
+    const requestedMaxChars = Number.isInteger(max_chars) && max_chars >= 1 ? max_chars : 20000;
+    const requestedOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0;
+    const modes = mode === "all"
+      ? (mode_budgets && typeof mode_budgets === "object"
+          ? Object.keys(mode_budgets).filter(k => ["markdown", "text", "links", "forms", "tables", "structured"].includes(k))
+          : ["markdown", "text", "links", "forms", "tables"])
+      : [mode];
+    if (!modes.length) {
+      modes.push("markdown", "text", "links", "forms", "tables");
+    }
+
+    const perModeLimit = kind => {
+      if (mode === "all" && mode_budgets && Number.isInteger(mode_budgets[kind]) && mode_budgets[kind] >= 1) {
+        return mode_budgets[kind];
+      }
+      return Math.max(1, Math.floor(requestedMaxChars / modes.length));
+    };
+
+    const MAX_CAPTURE_CEILING = 500000;
+    let anyTruncated = false;
+    let totalChars = 0;
+    let nextOffset = undefined;
+
     for (const kind of modes) {
-      let remaining = limit;
-      // Charge empty fields as well so empty controls and cells cannot defeat the limit.
-      const take = value => {
-        const text = String(value ?? "").slice(0, remaining);
-        remaining = Math.max(0, remaining - Math.max(1, text.length));
-        return text;
-      };
+      const limit = perModeLimit(kind);
       if (kind === "text") {
-        result.text = take(root.innerText ?? root.textContent);
+        const raw = String(root.innerText ?? root.textContent ?? "");
+        const full = raw.length > MAX_CAPTURE_CEILING ? raw.slice(0, MAX_CAPTURE_CEILING) : raw;
+        const sliced = sliceExtractText(full, { maxChars: limit, offset: mode === "text" ? requestedOffset : 0 });
+        result.text = sliced.text;
+        totalChars += sliced.total_chars;
+        if (sliced.truncated || raw.length > MAX_CAPTURE_CEILING) {
+          anyTruncated = true;
+          if (mode === "text" && sliced.next_offset != null) {
+            nextOffset = sliced.next_offset;
+          }
+        }
         continue;
       }
       if (kind === "markdown") {
-        result.markdown = readableMarkdown(root, refs, limit);
+        const rawMd = readableMarkdown(root, refs, MAX_CAPTURE_CEILING);
+        const cleaned = cleanExtractedMarkdown(rawMd);
+        const sliced = sliceExtractText(cleaned, { maxChars: limit, offset: mode === "markdown" ? requestedOffset : 0 });
+        result.markdown = sliced.text;
+        totalChars += sliced.total_chars;
+        if (sliced.truncated || rawMd.length >= MAX_CAPTURE_CEILING) {
+          anyTruncated = true;
+          if (mode === "markdown" && sliced.next_offset != null) {
+            nextOffset = sliced.next_offset;
+          }
+        }
         continue;
       }
+      if (kind === "structured") {
+        const extracted = extractStructuredData(doc, root, limit);
+        result.structured = extracted.data;
+        const serializedLen = JSON.stringify(extracted.data).length;
+        totalChars += serializedLen;
+        if (extracted.truncated) {
+          anyTruncated = true;
+        }
+        continue;
+      }
+
+      let remaining = limit;
+      let kindTruncated = false;
+      const take = value => {
+        const str = String(value ?? "");
+        if (str.length > remaining) {
+          kindTruncated = true;
+        }
+        const text = str.slice(0, remaining);
+        remaining = Math.max(0, remaining - Math.max(1, text.length));
+        return text;
+      };
       const selector = { links: "a[href]", forms: "input,textarea,select,button", tables: "table" }[kind];
       const entries = result[kind] = [];
       const matches = doc.createTreeWalker(root, this.win.NodeFilter.SHOW_ELEMENT);
       for (let el = root; el; el = matches.nextNode()) {
-        if (!remaining) {
-          break;
-        }
         if (!el.matches(selector) || !isElementVisible(el)) {
           continue;
+        }
+        if (!remaining) {
+          kindTruncated = true;
+          break;
         }
         if (kind === "links") {
           entries.push({ text: take(el.innerText || accessibleName(el)), href: take(el.href) });
         } else if (kind === "forms") {
           const options = [];
           const field = {
-            ref: refs.get(el) ?? null, tag: el.localName, label: take(accessibleName(el)),
-            type: take(el.type), name: take(el.name), value: take(outboundValue(el)),
-            checked: !!el.checked, options,
+            ref: refs.get(el) ?? null,
+            tag: el.localName,
+            label: take(accessibleName(el)),
+            type: take(el.type),
+            name: take(el.name),
+            value: take(outboundValue(el)),
+            checked: !!el.checked,
+            options,
           };
+          if (fileInput(el)) {
+            field.files = Array.from(el.files ?? [], f => take(f.name)).filter(Boolean);
+          }
           for (const option of el.options ?? []) {
             if (!remaining) {
+              kindTruncated = true;
               break;
             }
             options.push({ label: take(option.label), value: take(option.value), selected: option.selected });
@@ -895,12 +1226,14 @@ export class BrandAgentChild extends JSWindowActorChild {
           entries.push({ caption: take(el.caption?.innerText), rows });
           for (const row of el.rows ?? []) {
             if (!remaining) {
+              kindTruncated = true;
               break;
             }
             remaining--;
             const cells = [];
             for (const cell of row.cells) {
               if (!remaining) {
+                kindTruncated = true;
                 break;
               }
               cells.push(take(cell.innerText));
@@ -909,6 +1242,16 @@ export class BrandAgentChild extends JSWindowActorChild {
           }
         }
       }
+      totalChars += JSON.stringify(entries).length;
+      if (kindTruncated) {
+        anyTruncated = true;
+      }
+    }
+
+    result.total_chars = totalChars;
+    result.truncated = anyTruncated;
+    if (nextOffset != null) {
+      result.next_offset = nextOffset;
     }
     return result;
   }
@@ -1027,12 +1370,14 @@ export class BrandAgentChild extends JSWindowActorChild {
     firstElementIndex = 1,
     snapshotGen = 1,
     previousGen = 0,
+    leaseEpoch = 0,
     scopeRef = null,
     interactive_only = false,
     interactiveOnly = interactive_only,
-    maxNodes = 1200,
-    maxDepth = 14,
+    maxNodes = 2400,
+    maxDepth = 16,
   } = {}) {
+    ensureRefState(this, leaseEpoch);
     const win = this.win;
     const document = win?.document ?? this.document;
     if (!document) {
@@ -1047,13 +1392,14 @@ export class BrandAgentChild extends JSWindowActorChild {
       };
     }
     const root = scopeRef
-      ? this.resolveRef(scopeRef, { expectedSnapshotGen: previousGen }).element
+      ? this.resolveRef(scopeRef, { expectedSnapshotGen: previousGen, leaseEpoch }).element
       : document.documentElement;
     if (scopeRef && (!root || !isElementVisible(root))) {
       return { outcome: "stale_ref" };
     }
-    // Generation zero is the read-only screenshot annotation pass. Keep the
-    // last published bindings until the parent accepts a new scoped snapshot.
+    // Generation zero is the read-only screenshot annotation pass.
+    // Stable WeakRef bindings in _stableRefs persist across snapshots until the
+    // element detaches, the document navigates, or leaseEpoch changes (#21).
     const refs = snapshotGen ? new Map() : null;
     if (refs) {
       for (const gen of this._refs.keys()) {
@@ -1065,11 +1411,12 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
     const state = {
       scopeElement: scopeRef ? root : null,
-      nextElementIndex: firstElementIndex,
+      nextElementIndex: Math.max(this._nextLocalElementIndex, Number(firstElementIndex) || 1),
       nodes: 0,
       refs,
+      leaseEpoch: numberOrZero(leaseEpoch || this._leaseEpoch),
       maxNodes,
-      maxDepth: Math.max(1, Number(maxDepth) || 14),
+      maxDepth: Math.max(1, Number(maxDepth) || 16),
       truncated: maxNodes === 0,
       frames: [],
       frameOrdinal: 0,
@@ -1164,11 +1511,14 @@ export class BrandAgentChild extends JSWindowActorChild {
     const role = inferredRole(element);
     const interactive = isInteractiveElement(element);
     const isFrame = tag === "iframe" || tag === "frame";
-    const text = compactText(
-      !element.childElementCount || interactive || explicitRole(element) || ["button", "a", "summary", "option", "label"].includes(tag)
-        ? element.innerText ?? element.textContent ?? ""
-        : "",
-    );
+    const sensitiveKind = sensitiveKindFor(element);
+    const text = sensitiveKind
+      ? ""
+      : compactText(
+          !element.childElementCount || interactive || explicitRole(element) || ["button", "a", "summary", "option", "label"].includes(tag)
+            ? element.innerText ?? element.textContent ?? ""
+            : "",
+        );
     const meaningful =
       interactive || text || role !== "generic" ||
       explicitRole(element) ||
@@ -1185,6 +1535,7 @@ export class BrandAgentChild extends JSWindowActorChild {
         : null;
     }
 
+    ensureRefState(this, state.leaseEpoch);
     let elementIndex = this._elementIds.get(element);
     if (elementIndex === undefined) {
       while (this._usedElementIndices.has(state.nextElementIndex)) {
@@ -1199,7 +1550,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     } else if (state.refs) {
       this._usedElementIndices.add(elementIndex);
     }
-    const ref = this._refFor(element, frameIndex, elementIndex, snapshotGen, state.refs);
+    const ref = this._refFor(element, frameIndex, elementIndex, snapshotGen, state.refs, state.leaseEpoch);
     const type = tag == "input" ? (element.getAttribute("type") ?? "text").toLowerCase() : "";
     const node = {
       ref,
@@ -1229,9 +1580,13 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
     if (tag == "input" || tag == "textarea" || tag == "select") {
       node.input_type = type;
-      if (isSensitiveField(element)) {
+      if (sensitiveKind) {
         node.value_redacted = true;
         node.value = "";
+        node.redacted_marker = formatRedactedMarker(sensitiveKind, inputValue(element));
+      } else if (tag === "input" && type === "file") {
+        node.value = "";
+        node.files = Array.from(element.files ?? [], f => f.name).filter(Boolean);
       } else {
         node.value = tag == "select"
           ? Array.from(element.selectedOptions ?? [], option => option.value)
@@ -1244,7 +1599,13 @@ export class BrandAgentChild extends JSWindowActorChild {
       node.multiple = !!element.multiple;
     }
     if (element.isContentEditable) {
-      node.value = outboundValue(element);
+      if (sensitiveKind) {
+        node.value_redacted = true;
+        node.value = "";
+        node.redacted_marker = formatRedactedMarker(sensitiveKind, inputValue(element));
+      } else {
+        node.value = outboundValue(element);
+      }
     }
     if (element.getAttribute("aria-expanded") != null) {
       node.expanded = element.getAttribute("aria-expanded") == "true";
@@ -1309,7 +1670,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
   }
 
-  async prepareTarget({ ref = null, x = null, y = null, expectedSnapshotGen = 0, verified = null, useViewportCenter = false } = {}) {
+  async prepareTarget({ ref = null, x = null, y = null, expectedSnapshotGen = 0, leaseEpoch = 0, verified = null, useViewportCenter = false } = {}) {
     const win = this.win;
     if (!win) {
       return { outcome: "navigated", detail: "content window is gone" };
@@ -1319,7 +1680,7 @@ export class BrandAgentChild extends JSWindowActorChild {
       ? { x: win.innerWidth / 2, y: win.innerHeight / 2 }
       : { x, y };
     if (ref) {
-      const resolved = this.resolveRef(ref, { expectedSnapshotGen });
+      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
       if (!resolved.element) {
         return { outcome: "stale_ref" };
       }
@@ -1759,25 +2120,107 @@ export class BrandAgentChild extends JSWindowActorChild {
     return { element, outcome: "ready" };
   }
 
-  async fill({ ref, text = "", clear = true, expectedSnapshotGen = 0 } = {}) {
-    const resolved = this.resolveRef(ref, { expectedSnapshotGen });
+  async fill({
+    ref,
+    text = "",
+    clear = true,
+    mode = "auto",
+    delay_ms = 0,
+    press_sequentially = false,
+    expectedSnapshotGen = 0,
+    leaseEpoch = 0,
+  } = {}) {
+    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
     if (!resolved.element) {
       return { outcome: "stale_ref" };
     }
     const sensitive = isSensitiveField(resolved.element);
-    const focused = this._focusEditable(resolved.element);
+    const element = resolved.element;
+    const tag = element.localName?.toLowerCase() ?? "";
+    const inputType = tag === "input" ? (element.getAttribute?.("type") ?? element.type ?? "text").toLowerCase() : "";
+
+    // Date/time/datetime-local/month/week/color/range inputs ignore TIP composition (#20).
+    if ((tag === "input" && DIRECT_VALUE_INPUT_TYPES.has(inputType)) || mode === "setter") {
+      const focused = this._focusEditable(element);
+      if (focused.outcome !== "ready") {
+        return { outcome: focused.outcome };
+      }
+      const strValue = String(text ?? "");
+      let normalized = strValue;
+      if (tag === "input" && DIRECT_VALUE_INPUT_TYPES.has(inputType)) {
+        if (strValue !== "" || inputType === "color" || inputType === "range") {
+          const check = validateDirectInputValue(inputType, strValue, {
+            min: element.getAttribute?.("min"),
+            max: element.getAttribute?.("max"),
+          });
+          if (!check.ok) {
+            return {
+              outcome: "invalid_format",
+              expected: check.expected,
+              detail: check.detail,
+              value_after: outboundValue(element, sensitive),
+            };
+          }
+          normalized = check.normalized;
+        }
+      }
+      try {
+        const win = this.win;
+        if (element.isContentEditable && tag !== "input" && tag !== "textarea") {
+          element.textContent = normalized;
+        } else {
+          const proto = tag === "textarea"
+            ? win?.HTMLTextAreaElement?.prototype
+            : tag === "input"
+              ? win?.HTMLInputElement?.prototype
+              : null;
+          const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : null;
+          if (nativeSetter) {
+            nativeSetter.call(element, normalized);
+          } else {
+            element.value = normalized;
+          }
+        }
+        element.dispatchEvent(new win.Event("input", { bubbles: true, cancelable: false, composed: true }));
+        element.dispatchEvent(new win.Event("change", { bubbles: true, cancelable: false, composed: true }));
+        await this._nextFrame(win);
+        const valueAfter = inputValue(element);
+        const matches = inputType === "range"
+          ? Number(valueAfter) === Number(normalized)
+          : valueAfter === normalized;
+        return {
+          outcome: matches ? "done" : "value_mismatch",
+          value_after: outboundValue(element, sensitive),
+        };
+      } catch (ex) {
+        return inputFailure(element, sensitive, ex);
+      }
+    }
+
+    if (mode === "type" || press_sequentially) {
+      return this.pressSequentially({
+        ref,
+        text,
+        clear,
+        delay_ms,
+        expectedSnapshotGen,
+        leaseEpoch,
+      });
+    }
+
+    const focused = this._focusEditable(element);
     if (focused.outcome !== "ready") {
       return { outcome: focused.outcome };
     }
-    const element = focused.element;
     const expected = clear ? String(text) : expectedInsertion(element, String(text));
     try {
       const tip = this._textInputProcessor();
       if (clear) {
-        const modifiers = this._modifierState(["Control"]);
-        this._heldModifierKeys.add("Control");
+        const selectAllMod = globalThis.Services?.appinfo?.OS === "Darwin" ? "Meta" : "Control";
+        const modifiers = this._modifierState([selectAllMod]);
+        this._heldModifierKeys.add(selectAllMod);
         try {
-          this._dispatchKey(tip, "Control", modifiers, "down");
+          this._dispatchKey(tip, selectAllMod, modifiers, "down");
           this._dispatchKey(tip, "a", modifiers, "down");
           this._dispatchKey(tip, "a", modifiers, "up");
         } finally {
@@ -1800,10 +2243,77 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
   }
 
-  async insertText({ ref = null, text = "", expectedSnapshotGen = 0 } = {}) {
+  async pressSequentially({
+    ref = null,
+    text = "",
+    clear = false,
+    delay_ms = 0,
+    expectedSnapshotGen = 0,
+    leaseEpoch = 0,
+  } = {}) {
     let element = null;
     if (ref) {
-      const resolved = this.resolveRef(ref, { expectedSnapshotGen });
+      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
+      if (!resolved.element) {
+        return { outcome: "stale_ref" };
+      }
+      element = resolved.element;
+    } else {
+      element = this.win?.document?.activeElement;
+    }
+    const sensitive = isSensitiveField(element);
+    const focused = this._focusEditable(element);
+    if (focused.outcome !== "ready") {
+      return { outcome: focused.outcome };
+    }
+    const chars = Array.from(String(text ?? ""));
+    const delayMs = clamp(Math.floor(Number(delay_ms) || 0), 0, 500);
+    const targetEpoch = numberOrZero(leaseEpoch || this._leaseEpoch);
+    try {
+      const tip = this._textInputProcessor();
+      if (clear) {
+        const selectAllMod = globalThis.Services?.appinfo?.OS === "Darwin" ? "Meta" : "Control";
+        const modifiers = this._modifierState([selectAllMod]);
+        this._heldModifierKeys.add(selectAllMod);
+        try {
+          this._dispatchKey(tip, selectAllMod, modifiers, "down");
+          this._dispatchKey(tip, "a", modifiers, "down");
+          this._dispatchKey(tip, "a", modifiers, "up");
+        } finally {
+          this._releaseModifiers(tip);
+        }
+        this._dispatchKey(tip, "Backspace", this._modifierState([]), "down");
+        this._dispatchKey(tip, "Backspace", this._modifierState([]), "up");
+      }
+      for (let i = 0; i < chars.length; i++) {
+        if (!element.isConnected || (targetEpoch && this._leaseEpoch && this._leaseEpoch !== targetEpoch)) {
+          return { outcome: "stale_ref", chars_typed: i, value_after: "" };
+        }
+        const rawCh = chars[i];
+        const keyName = rawCh === "\n" ? "Enter" : rawCh === "\t" ? "Tab" : rawCh;
+        const needsShift = keyName.length === 1 && keyName !== keyName.toLowerCase() && keyName === keyName.toUpperCase();
+        const modState = this._modifierState(needsShift ? ["Shift"] : []);
+        this._dispatchKey(tip, keyName, modState, "down");
+        this._dispatchKey(tip, keyName, modState, "up");
+        if (delayMs > 0 && i + 1 < chars.length) {
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+        }
+      }
+      await this._nextFrame(this.win);
+      return {
+        outcome: "done",
+        chars_typed: chars.length,
+        value_after: outboundValue(element, sensitive),
+      };
+    } catch (ex) {
+      return inputFailure(element, sensitive, ex);
+    }
+  }
+
+  async insertText({ ref = null, text = "", expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    let element = null;
+    if (ref) {
+      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
       if (!resolved.element) {
         return { outcome: "stale_ref" };
       }
@@ -1831,9 +2341,9 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
   }
 
-  async pressKey({ key, modifiers = [], ref = null, expectedSnapshotGen = 0 } = {}) {
+  async pressKey({ key, modifiers = [], ref = null, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
     if (ref) {
-      const resolved = this.resolveRef(ref, { expectedSnapshotGen });
+      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
       if (!resolved.element) {
         return { outcome: "stale_ref" };
       }
@@ -1871,8 +2381,8 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
   }
 
-  async selectOption({ ref, value, label, index, values, expectedSnapshotGen = 0 } = {}) {
-    const resolved = this.resolveRef(ref, { expectedSnapshotGen });
+  async selectOption({ ref, value, label, index, values, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
     const select = resolved.element;
     if (!select) {
       return { outcome: "stale_ref" };
@@ -1909,42 +2419,96 @@ export class BrandAgentChild extends JSWindowActorChild {
     };
   }
 
-  async directUpload({ ref, assets = [], expectedSnapshotGen = 0 } = {}) {
-    const resolved = this.resolveRef(ref, { expectedSnapshotGen });
-    const input = resolved.element;
-    if (!input) {
+  async directUpload({ ref, assets = [], drop = false, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
+    const target = resolved.element;
+    if (!target) {
       return { outcome: "stale_ref" };
     }
-    if (!fileInput(input)) {
+    const win = this.win;
+    const toContentBytes = rawBytes => {
+      try {
+        return typeof win?.Uint8Array === "function" ? new win.Uint8Array(rawBytes) : rawBytes;
+      } catch {
+        return rawBytes;
+      }
+    };
+    if (drop) {
+      try {
+        const files = [];
+        for (const asset of assets) {
+          files.push(new win.File([toContentBytes(asset.bytes)], asset.name, { type: asset.type || "application/octet-stream" }));
+        }
+        const dt = new win.DataTransfer();
+        for (const file of files) {
+          dt.items.add(file);
+        }
+        const DragEv = win.DragEvent ?? win.Event;
+        for (const evType of ["dragenter", "dragover", "drop"]) {
+          const ev = new DragEv(evType, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            dataTransfer: dt,
+          });
+          if (!ev.dataTransfer) {
+            try {
+              Object.defineProperty(ev, "dataTransfer", { value: dt });
+            } catch {}
+          }
+          target.dispatchEvent(ev);
+        }
+        await this._nextFrame(win);
+        return {
+          outcome: "done",
+          dropped: true,
+          files: files.map(file => ({
+            name: file.name,
+            bytes: file.size,
+            size: file.size,
+            mime: file.type,
+            type: file.type,
+          })),
+        };
+      } catch (ex) {
+        return { outcome: "input_failed", detail: ex?.message ?? String(ex) };
+      }
+    }
+    if (!fileInput(target)) {
       return { outcome: "not_file_input" };
     }
-    if (typeof input.mozSetFileArray != "function") {
+    if (typeof target.mozSetFileArray != "function") {
       return { outcome: "unsupported", detail: "mozSetFileArray is unavailable" };
     }
     try {
-      const win = this.win;
       const files = [];
       for (const asset of assets) {
-        const file = new win.File([asset.bytes], asset.name, { type: asset.type || "" });
+        const file = new win.File([toContentBytes(asset.bytes)], asset.name, { type: asset.type || "application/octet-stream" });
         files.push(file);
       }
-      if (!input.multiple && files.length > 1) {
+      if (!target.multiple && files.length > 1) {
         return { outcome: "multiple_not_allowed" };
       }
-      input.mozSetFileArray(files);
-      input.dispatchEvent(new win.Event("input", { bubbles: true, cancelable: false, composed: true }));
-      input.dispatchEvent(new win.Event("change", { bubbles: true, cancelable: false, composed: true }));
+      target.mozSetFileArray(files);
+      target.dispatchEvent(new win.Event("input", { bubbles: true, cancelable: false, composed: true }));
+      target.dispatchEvent(new win.Event("change", { bubbles: true, cancelable: false, composed: true }));
       return {
         outcome: "done",
-        files: Array.from(input.files ?? []).map((file) => ({ name: file.name, size: file.size, type: file.type })),
+        files: Array.from(target.files ?? []).map((file) => ({
+          name: file.name,
+          bytes: file.size,
+          size: file.size,
+          mime: file.type,
+          type: file.type,
+        })),
       };
     } catch (ex) {
       return { outcome: "input_failed", detail: ex?.message ?? String(ex) };
     }
   }
 
-  inspectRef({ ref, scrollIntoView = false, expectedSnapshotGen = 0 } = {}) {
-    const resolved = this.resolveRef(ref, { expectedSnapshotGen });
+  inspectRef({ ref, scrollIntoView = false, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
     const element = resolved.element;
     if (!element) {
       return { outcome: "stale_ref" };
@@ -1952,13 +2516,15 @@ export class BrandAgentChild extends JSWindowActorChild {
     if (scrollIntoView) {
       this.scrollElementIntoView(element);
     }
+    const sensitiveKind = sensitiveKindFor(element);
     return {
       outcome: "ready",
       tag: element.localName?.toLowerCase() ?? "",
       role: inferredRole(element),
       name: accessibleName(element),
-      text: compactText(element.innerText ?? element.textContent ?? ""),
-      value: outboundValue(element),
+      text: sensitiveKind ? "" : compactText(element.innerText ?? element.textContent ?? ""),
+      value: outboundValue(element, Boolean(sensitiveKind)),
+      ...(sensitiveKind ? { value_redacted: true, redacted_marker: formatRedactedMarker(sensitiveKind, inputValue(element)) } : {}),
       checked: !!element.checked,
       disabled: !!element.disabled,
       visible: isElementVisible(element),
@@ -1973,7 +2539,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     };
   }
 
-  pageState({ ref = null, expectedSnapshotGen = 0 } = {}) {
+  pageState({ ref = null, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
     const document = this.win?.document;
     const state = {
       outcome: "ready",
@@ -1985,7 +2551,7 @@ export class BrandAgentChild extends JSWindowActorChild {
       inner_window_id: this.innerWindowId,
     };
     if (ref) {
-      state.element = this.inspectRef({ ref, expectedSnapshotGen });
+      state.element = this.inspectRef({ ref, expectedSnapshotGen, leaseEpoch });
     }
     return state;
   }
@@ -2017,12 +2583,17 @@ export class BrandAgentChild extends JSWindowActorChild {
     return false;
   }
 
-  _mintOnDemandRef(element, frameIndex = 0, expectedSnapshotGen = 0, firstElementIndex = 0) {
+  _mintOnDemandRef(element, frameIndex = 0, expectedSnapshotGen = 0, firstElementIndex = 0, leaseEpoch = 0) {
+    ensureRefState(this, leaseEpoch);
     let elementIndex = this._elementIds.get(element);
     if (elementIndex === undefined) {
       let candidate = Math.max(this._nextLocalElementIndex, Number(firstElementIndex) || 1);
       const genMap = this._refs.get(expectedSnapshotGen);
-      while (this._usedElementIndices.has(candidate) || genMap?.has(`@f${frameIndex}e${candidate}`)) {
+      while (
+        this._usedElementIndices.has(candidate) ||
+        this._stableRefs.has(formatFrameRef(frameIndex, candidate)) ||
+        genMap?.has(formatFrameRef(frameIndex, candidate))
+      ) {
         candidate++;
       }
       elementIndex = candidate;
@@ -2035,11 +2606,138 @@ export class BrandAgentChild extends JSWindowActorChild {
       genMap = new Map();
       this._refs.set(expectedSnapshotGen, genMap);
     }
-    const ref = this._refFor(element, frameIndex, elementIndex, expectedSnapshotGen, genMap);
-    return ref;
+    return this._refFor(element, frameIndex, elementIndex, expectedSnapshotGen, genMap, leaseEpoch);
   }
 
-  bindFrameElement({ browsingContextId = 0, frameIndex = 0, expectedSnapshotGen = 0, firstElementIndex = 0 } = {}) {
+  scrollDimensions() {
+    const win = this.win;
+    const doc = win?.document;
+    const se = doc?.scrollingElement ?? doc?.documentElement;
+    const body = doc?.body;
+    const width = Math.max(
+      numberOrZero(win?.innerWidth),
+      numberOrZero(se?.scrollWidth),
+      numberOrZero(body?.scrollWidth),
+    );
+    const height = Math.max(
+      numberOrZero(win?.innerHeight),
+      numberOrZero(se?.scrollHeight),
+      numberOrZero(body?.scrollHeight),
+    );
+    return {
+      outcome: "ready",
+      width,
+      height,
+      viewport_width: numberOrZero(win?.innerWidth),
+      viewport_height: numberOrZero(win?.innerHeight),
+      scroll_x: numberOrZero(win?.scrollX),
+      scroll_y: numberOrZero(win?.scrollY),
+    };
+  }
+
+  findElements({
+    text = null,
+    role = null,
+    name = null,
+    selector = null,
+    limit = 10,
+    frameIndex = 0,
+    expectedSnapshotGen = 0,
+    leaseEpoch = 0,
+  } = {}) {
+    ensureRefState(this, leaseEpoch);
+    const doc = this.win?.document;
+    if (!doc) {
+      return { outcome: "navigated", matches: [] };
+    }
+    const maxMatches = clamp(Math.floor(Number(limit) || 10), 1, 100);
+    const wantedRole = role != null && String(role).trim() ? String(role).trim().toLowerCase() : null;
+    const wantedName = name != null && String(name).trim() ? String(name).trim().toLowerCase() : null;
+    const wantedText = text != null && String(text).trim() ? String(text).trim().toLowerCase() : null;
+    const wantedSelector = selector != null && String(selector).trim() ? String(selector).trim() : null;
+    if (!wantedRole && !wantedName && !wantedText && !wantedSelector) {
+      return { outcome: "ready", matches: [] };
+    }
+    const textOnly = Boolean(wantedText && !wantedRole && !wantedName && !wantedSelector);
+
+    const matches = [];
+    this._walkElements(doc.documentElement ?? doc.body, el => {
+      if (matches.length >= maxMatches) {
+        return true;
+      }
+      const tag = el.localName?.toLowerCase() ?? "";
+      if (["script", "style", "noscript", "template", "meta", "link", "base", "html", "head"].includes(tag)) {
+        return false;
+      }
+      if (!isElementVisible(el)) {
+        return false;
+      }
+      if (wantedSelector) {
+        try {
+          if (typeof el.matches !== "function" || !el.matches(wantedSelector)) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      const elRole = inferredRole(el);
+      if (wantedRole && elRole !== wantedRole) {
+        return false;
+      }
+      const sensitiveKind = sensitiveKindFor(el);
+      const accName = accessibleName(el);
+      if (wantedName) {
+        const hay = `${accName} ${el.getAttribute?.("placeholder") ?? ""} ${el.getAttribute?.("title") ?? ""}`.toLowerCase();
+        if (!hay.includes(wantedName)) {
+          return false;
+        }
+      }
+      if (wantedText) {
+        const ownText = sensitiveKind ? "" : safeVisibleText(el, 8192).toLowerCase();
+        if (!ownText.includes(wantedText) && !accName.toLowerCase().includes(wantedText)) {
+          return false;
+        }
+        if (textOnly && !sensitiveKind) {
+          const subChildren = [
+            ...Array.from(el.children ?? []),
+            ...(el.shadowRoot?.mode === "open" ? Array.from(el.shadowRoot.children ?? []) : []),
+          ];
+          for (const child of subChildren) {
+            if (sensitiveKindFor(child)) {
+              continue;
+            }
+            const childText = safeVisibleText(child, 8192).toLowerCase();
+            if (childText.includes(wantedText) && isElementVisible(child)) {
+              return false;
+            }
+          }
+        }
+      }
+      const ref = this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, 1, leaseEpoch);
+      const item = {
+        ref,
+        role: elRole,
+        name: sensitiveKind ? accName : (accName || compactText(safeVisibleText(el, 256), 80)),
+        tag,
+        interactive: isInteractiveElement(el),
+      };
+      if (sensitiveKind) {
+        item.redacted_marker = formatRedactedMarker(sensitiveKind, inputValue(el));
+      } else if (tag === "input" && (el.getAttribute("type") ?? "").toLowerCase() === "file") {
+        const fileNames = Array.from(el.files ?? [], f => f.name).filter(Boolean);
+        if (fileNames.length) {
+          item.files = fileNames;
+        }
+      }
+      matches.push(item);
+      return false;
+    });
+
+    return { outcome: "ready", matches };
+  }
+
+  bindFrameElement({ browsingContextId = 0, frameIndex = 0, expectedSnapshotGen = 0, firstElementIndex = 0, leaseEpoch = 0 } = {}) {
     const doc = this.win?.document;
     const targetId = numberOrZero(browsingContextId);
     if (!doc || !targetId) {
@@ -2064,7 +2762,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     if (!found) {
       return { outcome: "not_found" };
     }
-    const hostRef = this._mintOnDemandRef(found, frameIndex, expectedSnapshotGen, firstElementIndex);
+    const hostRef = this._mintOnDemandRef(found, frameIndex, expectedSnapshotGen, firstElementIndex, leaseEpoch);
     return {
       outcome: "ready",
       hostRef,
@@ -2083,6 +2781,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     frameIndex = 0,
     expectedSnapshotGen = 0,
     firstElementIndex = 0,
+    leaseEpoch = 0,
   } = {}) {
     const doc = this.win?.document;
     if (!doc) {
@@ -2090,7 +2789,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
     let scopeRoot = doc.documentElement ?? doc.body;
     if (in_ref && in_ref !== "body") {
-      const resolved = this.resolveRef(in_ref, { expectedSnapshotGen });
+      const resolved = this.resolveRef(in_ref, { expectedSnapshotGen, leaseEpoch });
       if (!resolved.element) {
         return { outcome: "stale_ref", matched: false };
       }
@@ -2207,7 +2906,7 @@ export class BrandAgentChild extends JSWindowActorChild {
       if (value != null && inputValue(el) !== String(value)) {
         continue;
       }
-      const ref = this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, firstElementIndex);
+      const ref = this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, firstElementIndex, leaseEpoch);
       return { ...baseResult, matched: true, ref };
     }
     return { ...baseResult, matched: false };

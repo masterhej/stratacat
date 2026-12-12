@@ -152,8 +152,9 @@
           "mime_type": { "type": "string" },
           "width": { "type": "integer" },
           "height": { "type": "integer" },
+          "bytes": { "type": "integer" },
           "path": { "type": "string" },
-          "base64": { "type": "string" }
+          "data_base64": { "type": "string" }
         }
       }
     },

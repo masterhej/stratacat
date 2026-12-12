@@ -1380,6 +1380,30 @@ export const CONTRACT_ERROR_CATALOG = Object.freeze({
     "hint": "Wait for the document to render and retry screenshot capture.",
     "description": "Unable to capture screenshot bitmap for this tab."
   },
+  "pdf_unavailable": {
+    "code": "pdf_unavailable",
+    "rpc_code": -32000,
+    "retryable": true,
+    "cli_exit": 5,
+    "hint": "Ensure the tab has a live web document before invoking page.save_pdf.",
+    "description": "Print-to-PDF backend is unavailable for this tab."
+  },
+  "download_root_unavailable": {
+    "code": "download_root_unavailable",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 4,
+    "hint": "Configure or verify the brand download_root directory permissions.",
+    "description": "Brand download_root directory is not configured or accessible."
+  },
+  "staging_quota": {
+    "code": "staging_quota",
+    "rpc_code": -32000,
+    "retryable": false,
+    "cli_exit": 4,
+    "hint": "Reduce total staged upload size or file count for this session.",
+    "description": "Session file staging or direct upload byte quota exceeded."
+  },
   "job_owner_exhausted": {
     "code": "job_owner_exhausted",
     "rpc_code": -32000,

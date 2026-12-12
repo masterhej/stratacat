@@ -71,6 +71,9 @@
 | `tab_unavailable` | `-32000` | yes | `5` | Re-open or re-claim a live tab. |
 | `agent_lease_unavailable` | `-32000` | no | `3` | Verify this Stratacat binary was built with the BrowsingContext agent lease patch. |
 | `screenshot_unavailable` | `-32000` | yes | `5` | Wait for the document to render and retry screenshot capture. |
+| `pdf_unavailable` | `-32000` | yes | `5` | Ensure the tab has a live web document before invoking page.save_pdf. |
+| `download_root_unavailable` | `-32000` | no | `4` | Configure or verify the brand download_root directory permissions. |
+| `staging_quota` | `-32000` | no | `4` | Reduce total staged upload size or file count for this session. |
 | `job_owner_exhausted` | `-32000` | no | `3` | Restart Stratacat to reset job owner identifiers. |
 | `template_not_found` | `-32000` | no | `2` | Create the template JSON under ~/.config/stratacat/brand-templates/<name>.json. |
 | `internal_error` | `-32603` | yes | `1` | Check browser stderr logs for the underlying error. |

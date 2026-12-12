@@ -216,6 +216,16 @@ export function resolveBrandUploadRoot(brandUuid) {
   return uploadRootForBrand(brand);
 }
 
+export function resolveBrandDownloadRoot(brandUuid) {
+  const brand = typeof brandUuid == "object" && brandUuid
+    ? brandUuid
+    : BrandCatalog.getCachedBrand(String(brandUuid ?? ""));
+  if (!brand || BrandCatalog.isDeletionPendingCached(brand.uuid)) {
+    return null;
+  }
+  return downloadRootForBrand(brand);
+}
+
 function coreBrand(brand) {
   return {
     uuid: brand.uuid,

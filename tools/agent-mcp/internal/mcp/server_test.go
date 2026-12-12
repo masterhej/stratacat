@@ -358,7 +358,8 @@ func TestOptimalToolContracts(t *testing.T) {
 		"to_ref": "string", "to_x": "number", "to_y": "number",
 		"delta_x": "number", "delta_y": "number", "button": "string",
 		"click_count": "integer", "modifiers": "array", "steps": "integer",
-		"text": "string", "clear": "boolean", "key": "string", "value": "string",
+		"text": "string", "clear": "boolean", "mode": "string", "delay_ms": "integer",
+		"press_sequentially": "boolean", "key": "string", "value": "string",
 		"values": "array", "label": "string", "index": "integer", "state": "string",
 		"url_pattern": "string", "timeout_ms": "integer",
 	}

@@ -992,18 +992,23 @@ add_task(async function compactSnapshotUsesSameGenerationAndRefBindings() {
     async _collectTree(gen, frames, interactive, budget) {
       Assert.equal(budget, 37);
       return { title: "Form", url: "https://form.example", tree: {
-        role: "document", children: [{ role: "textbox", name: "Display Name", ref: "@f0e1", value: "Ada" }],
+        role: "document", children: [{ role: "textbox", name: "Display Name", ref: "@e1", value: "Ada" }],
       } };
     },
   };
   const snapshot = params => BrandAgentParent.prototype.captureSnapshot.call(actor, { ...params, max_nodes: 37 });
-  const first = await snapshot({});
-  const compact = await snapshot({ format: "compact", diff_from_gen: first.snapshot_gen, pending_dialogs: [1] });
-  Assert.ok(compact.unchanged);
-  Assert.equal(compact.refs_count, 1);
-  Assert.equal(compact.compact_tree, '[document]\n  @f0e1 [textbox] "Display Name" val="Ada"');
-  Assert.deepEqual(compact.pending_dialogs, [1]);
-  Assert.ok(!("tree" in compact));
+  const first = await snapshot({ format: "compact", pending_dialogs: [1] });
+  Assert.equal(first.refs_count, 1);
+  Assert.equal(first.compact_tree, '[document]\n  @e1 [textbox] "Display Name" val="Ada"');
+  Assert.deepEqual(first.pending_dialogs, [1]);
+  Assert.ok(!("tree" in first));
+  Assert.ok(!("snapshotGen" in first));
+  const diff = await snapshot({ format: "compact", diff_from_gen: first.snapshot_gen, pending_dialogs: [1] });
+  Assert.ok(diff.unchanged);
+  Assert.equal(diff.refs_count, 1);
+  Assert.ok(!("compact_tree" in diff));
+  Assert.ok(!("tree" in diff));
+  Assert.less(JSON.stringify(diff).length, 200);
 });
 
 add_task(function fastBrowsingPolicyOnlyBlocksMediaInTheMarkedBrowser() {
