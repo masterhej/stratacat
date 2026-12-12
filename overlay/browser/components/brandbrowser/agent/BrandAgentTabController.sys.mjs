@@ -1,0 +1,1287 @@
+import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
+import {
+  DEFAULT_VIEWPORT,
+  agentError,
+  isSuccessNsResult,
+  markAgentTabAttributes,
+  normalizeViewport,
+  numberOrZero,
+  randomHexToken,
+  summarizeDialog,
+  tabJobOwnerId,
+  tabUserContextId,
+  tabWindow,
+} from "resource:///modules/brandbrowser/agent/BrandAgentCommon.sys.mjs";
+import { ensurePrivateDir0700 } from "resource:///modules/brandbrowser/agent/BrandAgentStorageIO.sys.mjs";
+import { BrandAgentRegistry } from "resource:///modules/brandbrowser/agent/BrandAgentRegistry.sys.mjs";
+import { BrandAgentPolicyEnforcer } from "resource:///modules/brandbrowser/agent/BrandAgentPolicyEnforcer.sys.mjs";
+import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { BrandTunnelManager } from "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs";
+import {
+  AGENT_HANDOFF_ATTR,
+  TabActionQueue,
+  clampInt,
+} from "resource:///modules/brandbrowser/core/BrandAgentLifecycle.mjs";
+import {
+  TabConsoleRing,
+  TabNavigationTracker,
+  TabNetworkRing,
+  extractUrlOrigin,
+  formatBlockAttribution,
+  nsResultName,
+} from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
+import {
+  isOriginAllowed,
+} from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+
+const ACTOR_NAME = "BrandAgent";
+const RELEASE_INPUT_TIMEOUT_MS = 500;
+const NETWORK_IDLE_DEFAULT_MS = 500;
+const missingOverrideWarnings = new Set();
+
+function structuredOverrideWarning(api, details = {}) {
+  if (missingOverrideWarnings.has(api)) {
+    return;
+  }
+  missingOverrideWarnings.add(api);
+  const warning = {
+    code: "agent_override_api_missing",
+    api,
+    firefox: "153+",
+    ...details,
+  };
+  try {
+    console.warn?.("BrandAgentTabController", warning);
+  } catch {}
+  try {
+    Services?.console?.logStringMessage?.(`BrandAgent override API unavailable: ${api}`);
+  } catch {}
+}
+
+function openerFromOpenWindowInfo(openWindowInfo) {
+  if (!openWindowInfo) {
+    return null;
+  }
+  return openWindowInfo.openerBrowsingContext ??
+    openWindowInfo.opener ??
+    openWindowInfo.parentBrowsingContext ??
+    openWindowInfo.parent ??
+    openWindowInfo.openerTab?.linkedBrowser?.browsingContext ??
+    null;
+}
+
+export class BrandAgentTabController {
+  constructor({
+    registry = null,
+    policyEnforcer = null,
+    catalog = null,
+    tunnelManager = null,
+    windowResolver = null,
+    windowEnumerator = null,
+    now = () => Date.now(),
+    setTimer = (fn, ms) => setTimeout(fn, ms),
+    clearTimer = id => clearTimeout(id),
+  } = {}) {
+    this.registry = registry ?? new BrandAgentRegistry({ now, setTimer, clearTimer });
+    this.policyEnforcer = policyEnforcer ?? new BrandAgentPolicyEnforcer({ registry: this.registry });
+    this.catalog = catalog ?? BrandCatalog;
+    this.tunnelManager = tunnelManager ?? BrandTunnelManager;
+    this._windowResolver = typeof windowResolver === "function" ? windowResolver : null;
+    this._windowEnumerator = typeof windowEnumerator === "function" ? windowEnumerator : null;
+    this._now = now;
+    this._setTimer = setTimer;
+    this._clearTimer = clearTimer;
+    this._attachedWindows = new WeakMap();
+    this._openingManagedTab = false;
+  }
+
+  _notifyStatus() {
+    try {
+      this.catalog?.notifyListeners?.("status");
+    } catch {}
+  }
+
+  _browserWindow() {
+    if (this._windowResolver) {
+      const resolved = this._windowResolver();
+      if (resolved?.gBrowser) {
+        return resolved;
+      }
+    }
+    try {
+      const win = Services?.wm?.getMostRecentBrowserWindow?.();
+      if (win?.gBrowser) {
+        return win;
+      }
+    } catch {}
+    try {
+      for (const win of this._windows()) {
+        if (win?.gBrowser) {
+          return win;
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  _windows() {
+    if (this._windowEnumerator) {
+      return this._windowEnumerator() ?? [];
+    }
+    try {
+      return Services?.wm?.getEnumerator?.("navigator:browser") ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  attachWindow(window) {
+    if (!window || this._attachedWindows.has(window)) {
+      return;
+    }
+    const onTabEvent = event => this.handleEvent(event);
+    const onUnload = () => this.detachWindow(window);
+    window.addEventListener?.("TabOpen", onTabEvent, true);
+    window.addEventListener?.("TabClose", onTabEvent, true);
+    window.addEventListener?.("unload", onUnload, { once: true });
+    this._attachedWindows.set(window, { onTabEvent, onUnload });
+  }
+
+  detachWindow(window) {
+    const handlers = window && this._attachedWindows.get(window);
+    if (!handlers) {
+      return;
+    }
+    this._attachedWindows.delete(window);
+    window.removeEventListener?.("TabOpen", handlers.onTabEvent, true);
+    window.removeEventListener?.("TabClose", handlers.onTabEvent, true);
+    window.removeEventListener?.("unload", handlers.onUnload, { once: true });
+  }
+
+  handleEvent(event) {
+    const tab = event?.target;
+    if (!tab?.linkedBrowser) {
+      return;
+    }
+    if (event.type === "TabOpen") {
+      this.registerOpenedPopupTab(tab);
+    } else if (event.type === "TabClose") {
+      this.noteTabClosed(tab);
+    }
+  }
+
+  createTabRecord(session, {
+    id = `tab-${randomHexToken(6)}`,
+    tab,
+    browser,
+    window = tabWindow(tab),
+    viewport = DEFAULT_VIEWPORT,
+    blockMedia = false,
+    url = "about:blank",
+    sharedByUser = false,
+    sharedOrigin = null,
+    sharedContextId = null,
+    openerTabId = null,
+    popup = false,
+  } = {}) {
+    const record = {
+      id,
+      tab,
+      browser,
+      window,
+      brandUuid: session.brandUuid,
+      userContextId: session.userContextId,
+      sessionId: session.id,
+      ownerSessionId: session.id,
+      jobOwnerId: session.jobOwnerId,
+      leaseEpoch: session.leaseEpoch,
+      viewport: normalizeViewport(viewport),
+      blockMedia,
+      url,
+      openedAt: this._now(),
+      snapshotGen: 0,
+      sharedByUser,
+      sharedOrigin,
+      sharedContextId,
+      openerTabId,
+      popup,
+      state: "active",
+      actionQueue: new TabActionQueue(),
+      activeObservers: new Set(),
+      network: new TabNetworkRing(),
+      console: new TabConsoleRing(),
+      dialogWaiters: new Set(),
+      promptBlockedWaiters: new Set(),
+      suspendedAction: null,
+      activeNavigation: null,
+      beforeUnloadOverride: null,
+      beforeUnloadOverrideTimer: null,
+      lastAutoHandledDialog: null,
+      autoDialogSeq: 0,
+      pendingAuthChallenge: null,
+      pendingAuthPrompt: null,
+      _progressListener: null,
+      _onDomContentLoaded: null,
+    };
+    this.registry.registerTab(session, record);
+    this.attachTabListeners(record);
+    return record;
+  }
+
+  attachTabListeners(record) {
+    const browser = record?.browser;
+    if (!browser || record._progressListener) {
+      return;
+    }
+    if (typeof browser.addProgressListener === "function") {
+      const listener = {
+        QueryInterface: typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function"
+          ? ChromeUtils.generateQI(["nsIWebProgressListener", "nsISupportsWeakReference"])
+          : function() { return this; },
+        onLocationChange(webProgress, request, location) {
+          if (!webProgress?.isTopLevel) {
+            return;
+          }
+          const spec = location?.spec ?? browser.currentURI?.spec ?? "";
+          record.url = spec || record.url;
+          record.activeNavigation?.noteCommit(spec);
+        },
+        onStateChange(webProgress, request, stateFlags, status) {
+          if (!webProgress?.isTopLevel) {
+            return;
+          }
+          const stateStart = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_START : 0x1;
+          const stateStop = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_STOP : 0x10;
+          const stateDocument = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_IS_DOCUMENT : 0x20000;
+          const stateWindow = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_IS_WINDOW : 0x80000;
+          const stateNetwork = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_IS_NETWORK : 0x40000;
+          if ((stateFlags & stateStart) && ((stateFlags & stateWindow) || (stateFlags & stateNetwork))) {
+            record.activeNavigation?.noteStart();
+            return;
+          }
+          if ((stateFlags & stateStop) && (stateFlags & stateDocument) && !(stateFlags & stateWindow) && !(stateFlags & stateNetwork)) {
+            if (isSuccessNsResult(status)) {
+              const currentUrl = browser.currentURI?.spec ?? "";
+              const currentTitle = browser.contentTitle ?? record.tab?.label ?? "";
+              if (!(record.activeNavigation?.requestedUrl && record.activeNavigation.requestedUrl !== "about:blank" && currentUrl === "about:blank")) {
+                record.url = currentUrl || record.url;
+                record.activeNavigation?.noteDomContentLoaded(currentUrl, currentTitle);
+              }
+            }
+            return;
+          }
+          if (!(stateFlags & stateStop) || !((stateFlags & stateWindow) || (stateFlags & stateNetwork))) {
+            return;
+          }
+          const currentUrl = browser.currentURI?.spec ?? "";
+          const currentTitle = browser.contentTitle ?? record.tab?.label ?? "";
+          if (!isSuccessNsResult(status)) {
+            const errorName = nsResultName(status);
+            if (errorName && errorName !== "NS_BINDING_ABORTED" && !record.activeNavigation?.blocked) {
+              record.activeNavigation?.noteNetError(errorName);
+            }
+            return;
+          }
+          if (record.activeNavigation?.requestedUrl && record.activeNavigation.requestedUrl !== "about:blank" && currentUrl === "about:blank") {
+            return;
+          }
+          record.url = currentUrl || record.url;
+          record.activeNavigation?.noteLoad(currentUrl, currentTitle);
+        },
+        onProgressChange() {},
+        onStatusChange() {},
+        onSecurityChange() {},
+        onContentBlockingEvent() {},
+      };
+      try {
+        const mask = typeof Ci !== "undefined" && Ci?.nsIWebProgress?.NOTIFY_STATE_WINDOW
+          ? Ci.nsIWebProgress.NOTIFY_STATE_WINDOW | Ci.nsIWebProgress.NOTIFY_STATE_NETWORK | Ci.nsIWebProgress.NOTIFY_STATE_DOCUMENT | Ci.nsIWebProgress.NOTIFY_LOCATION
+          : 0xff;
+        browser.addProgressListener(listener, mask);
+        record._progressListener = listener;
+      } catch {}
+    }
+  }
+
+  // Invoked by BrandAgentParent when BrandAgentChild observes DOMContentLoaded in Fission content process.
+  noteDomContentLoaded(browsingContext, url = "", title = "") {
+    const found = this.registry.findTabByBrowsingContext(browsingContext);
+    if (!found?.record) {
+      return;
+    }
+    const { record } = found;
+    const currentUrl = url || record.browser?.currentURI?.spec || record.url || "";
+    const currentTitle = title || record.browser?.contentTitle || record.tab?.label || "";
+    if (record.activeNavigation?.requestedUrl && record.activeNavigation.requestedUrl !== "about:blank" && currentUrl === "about:blank") {
+      return;
+    }
+    record.url = currentUrl || record.url;
+    record.activeNavigation?.noteDomContentLoaded(currentUrl, currentTitle);
+  }
+
+  detachTabListeners(record) {
+    const browser = record?.browser;
+    if (record?._progressListener && typeof browser?.removeProgressListener === "function") {
+      try {
+        browser.removeProgressListener(record._progressListener);
+      } catch {}
+    }
+    if (record) {
+      record._progressListener = null;
+    }
+    if (record?._onDomContentLoaded && typeof browser?.removeEventListener === "function") {
+      try {
+        browser.removeEventListener("DOMContentLoaded", record._onDomContentLoaded, true);
+      } catch {}
+    }
+    if (record) {
+      record._onDomContentLoaded = null;
+      if (record.pendingAuthPrompt) {
+        const pending = record.pendingAuthPrompt;
+        record.pendingAuthPrompt = null;
+        pending.resolve?.({ ok: false, username: "", password: "" });
+      }
+      record.network?.clearInFlight?.();
+    }
+  }
+
+  cancelTabObservers(record, reason = "tab_closed") {
+    if (!record?.activeObservers) {
+      return;
+    }
+    for (const observer of Array.from(record.activeObservers)) {
+      record.activeObservers.delete(observer);
+      try {
+        observer(reason);
+      } catch {}
+    }
+  }
+
+  cancelDialogsForTab(session, record) {
+    for (const dialog of Array.from(session?.pendingDialogs?.values?.() ?? [])) {
+      if (dialog.tabId !== record.id || dialog.resolved) {
+        continue;
+      }
+      dialog.resolved = true;
+      session.pendingDialogs.delete(dialog.id);
+      dialog.respond?.({ accept: false, promptText: "", prompt_text: "" });
+    }
+  }
+
+  cancelActiveHandoff(record, outcome = "cancelled") {
+    if (!record?.handoffId) {
+      return null;
+    }
+    const handoff = this.registry.handoffs.get(record.handoffId);
+    if (!handoff || handoff.status !== "pending") {
+      return handoff ?? null;
+    }
+    if (handoff.timer != null) {
+      this._clearTimer(handoff.timer);
+      handoff.timer = null;
+    }
+    handoff.status = outcome;
+    handoff.resolvedAt = this._now();
+    record.handoffId = null;
+    if (record.state === "handoff") {
+      record.state = "active";
+      record.tab?.removeAttribute?.(AGENT_HANDOFF_ATTR);
+    }
+    const session = handoff.sessionId ? this.registry.getSession(handoff.sessionId) : null;
+    if (session) {
+      if (session.handoff && (session.handoff.handoff_id === handoff.id || session.handoff.id === handoff.id)) {
+        session.handoff = null;
+      }
+      this.registry.bumpLeaseEpoch(session, record);
+    }
+    const payload = this.registry.serializeHandoff(handoff);
+    for (const waiter of Array.from(handoff.waiters ?? [])) {
+      try {
+        waiter.resolve?.(payload);
+      } catch {}
+    }
+    handoff.waiters?.clear?.();
+    return handoff;
+  }
+
+  removeSessionTab(session, record, { keepInRegistry = false, cancelReason = null } = {}) {
+    if (!session?.tabs?.delete?.(record.id) && !this.registry.tabsById.has(record.id)) {
+      return false;
+    }
+    this.cancelTabObservers(record, cancelReason ?? (keepInRegistry ? "released" : "tab_closed"));
+    if (!keepInRegistry) {
+      this.registry.unregisterTab(session, record);
+    } else {
+      session.tabs.delete(record.id);
+    }
+    if (record.sharedByUser || record.blockMedia) {
+      this.policyEnforcer.publishContentPolicies();
+    }
+    return true;
+  }
+
+  _verifyRouteReady(brand) {
+    const route = brand?.route;
+    if (!route || route.type == "direct" || (route.mandatory ?? route.failClosed) === false) {
+      return;
+    }
+    const status = this.tunnelManager?.getTunnelStatus?.(brand.uuid);
+    if (status !== "connected") {
+      throw agentError("vpn_blocked", `Mandatory route for ${brand.name} is ${status ?? "unavailable"}`);
+    }
+  }
+
+  _validateNavigation(session, url, record = null) {
+    if (!isOriginAllowed(url, this.policyEnforcer.originsForTab(session, record))) {
+      const blocked = formatBlockAttribution({ url, stage: "document" });
+      throw agentError("origin_not_allowed", `Navigation is outside the session allowlist: ${url}`, {
+        ...blocked,
+      });
+    }
+  }
+
+  _actorForTab(record) {
+    try {
+      return record?.browser?.browsingContext?.currentWindowGlobal?.getActor?.(ACTOR_NAME) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async releaseTabInput(session, record) {
+    const actor = this._actorForTab(record);
+    if (!actor?.releaseInput) {
+      return { outcome: "done" };
+    }
+    let timer = null;
+    try {
+      return await Promise.race([
+        actor.releaseInput({
+          jobOwnerId: session.jobOwnerId,
+          leaseEpoch: record.leaseEpoch ?? session.leaseEpoch,
+          snapshotGen: record.snapshotGen,
+        }),
+        new Promise(resolve => {
+          timer = this._setTimer(() => resolve({ outcome: "timeout" }), RELEASE_INPUT_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer != null) {
+        this._clearTimer(timer);
+      }
+    }
+  }
+
+  warnMissingOverride(api, details = {}) {
+    structuredOverrideWarning(api, details);
+  }
+
+  applyTabOverrides(session, browser) {
+    const bc = browser?.browsingContext;
+    if (!bc) {
+      return;
+    }
+    if (session?.sessionDownloadDir) {
+      ensurePrivateDir0700(session.sessionDownloadDir).catch(error => {
+        structuredOverrideWarning("downloadFolderOverrideDir", { error: String(error?.message ?? error) });
+      });
+      if ("downloadFolderOverride" in bc) {
+        try {
+          bc.downloadFolderOverride = session.sessionDownloadDir;
+        } catch (error) {
+          structuredOverrideWarning("downloadFolderOverride", { error: String(error?.message ?? error) });
+        }
+      } else {
+        structuredOverrideWarning("downloadFolderOverride");
+      }
+    }
+    const overrides = session?.overrides;
+    if (!overrides) {
+      return;
+    }
+    const assignments = [
+      [overrides.timezone, "timezoneOverride", overrides.timezone],
+      [overrides.acceptLanguage, "languageOverride", overrides.acceptLanguage],
+      [overrides.userAgent, "customUserAgent", overrides.userAgent],
+      [overrides.dpr, "overrideDPPX", Number(overrides.dpr)],
+    ];
+    for (const [enabled, property, value] of assignments) {
+      if (!enabled) {
+        continue;
+      }
+      if (!(property in bc)) {
+        structuredOverrideWarning(property);
+        continue;
+      }
+      try {
+        bc[property] = value;
+      } catch (error) {
+        structuredOverrideWarning(property, { error: String(error?.message ?? error) });
+      }
+    }
+    if (overrides.touch) {
+      if (!("touchEventsOverride" in bc)) {
+        structuredOverrideWarning("touchEventsOverride");
+      } else {
+        try {
+          bc.touchEventsOverride = "enabled";
+        } catch (error) {
+          structuredOverrideWarning("touchEventsOverride", { error: String(error?.message ?? error) });
+        }
+      }
+      if (typeof bc.setRDMPaneMaxTouchPoints === "function") {
+        try {
+          bc.setRDMPaneMaxTouchPoints(overrides.maxTouchPoints || 5);
+        } catch (error) {
+          structuredOverrideWarning("setRDMPaneMaxTouchPoints", { error: String(error?.message ?? error) });
+        }
+      } else {
+        structuredOverrideWarning("setRDMPaneMaxTouchPoints");
+      }
+    }
+    if (overrides.geo) {
+      if (typeof bc.setGeolocationServiceOverride === "function") {
+        try {
+          bc.setGeolocationServiceOverride({
+            coords: {
+              latitude: overrides.geo.latitude,
+              longitude: overrides.geo.longitude,
+              accuracy: overrides.geo.accuracy ?? 25,
+              altitude: null,
+              altitudeAccuracy: null,
+              heading: null,
+              speed: null,
+            },
+            timestamp: this._now(),
+          });
+        } catch (error) {
+          structuredOverrideWarning("setGeolocationServiceOverride", { error: String(error?.message ?? error) });
+        }
+      } else {
+        structuredOverrideWarning("setGeolocationServiceOverride");
+      }
+    }
+  }
+
+  clearTabOverrides(browser) {
+    const bc = browser?.browsingContext;
+    if (!bc) {
+      return;
+    }
+    for (const [property, emptyValue] of [
+      ["downloadFolderOverride", ""],
+      ["timezoneOverride", ""],
+      ["languageOverride", ""],
+      ["customUserAgent", ""],
+      ["overrideDPPX", 0],
+      ["touchEventsOverride", "none"],
+    ]) {
+      if (!(property in bc)) {
+        structuredOverrideWarning(property);
+        continue;
+      }
+      try {
+        bc[property] = emptyValue;
+      } catch (error) {
+        structuredOverrideWarning(property, { error: String(error?.message ?? error) });
+      }
+    }
+    if (typeof bc.setRDMPaneMaxTouchPoints === "function") {
+      try {
+        bc.setRDMPaneMaxTouchPoints(0);
+      } catch (error) {
+        structuredOverrideWarning("setRDMPaneMaxTouchPoints", { error: String(error?.message ?? error) });
+      }
+    } else {
+      structuredOverrideWarning("setRDMPaneMaxTouchPoints");
+    }
+    if (typeof bc.setGeolocationServiceOverride === "function") {
+      try {
+        bc.setGeolocationServiceOverride(null);
+      } catch (error) {
+        structuredOverrideWarning("setGeolocationServiceOverride", { error: String(error?.message ?? error) });
+      }
+    } else {
+      structuredOverrideWarning("setGeolocationServiceOverride");
+    }
+  }
+
+  applyViewport(browser, viewport) {
+    const size = normalizeViewport(viewport ?? DEFAULT_VIEWPORT);
+    const stack = browser?.parentElement;
+    if (!browser?.style) {
+      return;
+    }
+    if (!browser._brandAgentViewportRestore) {
+      browser._brandAgentViewportRestore = {
+        browser: {
+          width: browser.style.width,
+          height: browser.style.height,
+          minWidth: browser.style.minWidth,
+          minHeight: browser.style.minHeight,
+          maxWidth: browser.style.maxWidth,
+          maxHeight: browser.style.maxHeight,
+          flex: browser.style.flex,
+        },
+        stack: stack?.style
+          ? {
+              width: stack.style.width,
+              height: stack.style.height,
+              minWidth: stack.style.minWidth,
+              minHeight: stack.style.minHeight,
+              maxWidth: stack.style.maxWidth,
+              maxHeight: stack.style.maxHeight,
+            }
+          : null,
+      };
+    }
+    for (const [property, value] of [
+      ["width", `${size.width}px`],
+      ["height", `${size.height}px`],
+      ["minWidth", `${size.width}px`],
+      ["minHeight", `${size.height}px`],
+      ["maxWidth", `${size.width}px`],
+      ["maxHeight", `${size.height}px`],
+    ]) {
+      browser.style[property] = value;
+      if (stack?.style) {
+        stack.style[property] = value;
+      }
+    }
+    browser.style.flex = "none";
+  }
+
+  restoreViewport(browser) {
+    const saved = browser?._brandAgentViewportRestore;
+    if (!browser?.style || !saved) {
+      return;
+    }
+    for (const [property, value] of Object.entries(saved.browser)) {
+      browser.style[property] = value;
+    }
+    const stack = browser.parentElement;
+    if (stack?.style && saved.stack) {
+      for (const [property, value] of Object.entries(saved.stack)) {
+        stack.style[property] = value;
+      }
+    }
+    delete browser._brandAgentViewportRestore;
+  }
+
+  leaseBrowser(session, browser, viewport = DEFAULT_VIEWPORT) {
+    if (!browser?.browsingContext || !("agentJobOwnerId" in browser.browsingContext)) {
+      throw agentError("tab_unavailable", "The tab has no browser element or agent lease support");
+    }
+    try {
+      browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
+    } catch {
+      throw agentError("agent_lease_unavailable", "BrowsingContext agent leases are unavailable in this build");
+    }
+    browser._brandAgentKeepAlive = true;
+    browser._brandAgentJobOwnerId = session.jobOwnerId;
+    this.applyTabOverrides(session, browser);
+    if (viewport === null) {
+      return;
+    }
+    try {
+      browser.mute?.();
+      if (browser.audioMuted !== undefined) {
+        browser.audioMuted = true;
+      }
+    } catch {}
+    try {
+      browser.docShellIsActive = true;
+      browser.renderLayers = true;
+    } catch {}
+    this.applyViewport(browser, viewport);
+  }
+
+  clearAgentTabLease(record) {
+    this.detachTabListeners(record);
+    const browser = record?.browser;
+    if (!browser) {
+      return;
+    }
+    try {
+      browser.browsingContext.agentJobOwnerId = 0;
+    } catch {}
+    this.clearTabOverrides(browser);
+    browser._brandAgentKeepAlive = false;
+    delete browser._brandAgentJobOwnerId;
+    if (record.sharedByUser) {
+      return;
+    }
+    try {
+      browser.unmute?.();
+      if (browser.audioMuted !== undefined) {
+        browser.audioMuted = false;
+      }
+    } catch {}
+    this.restoreViewport(browser);
+  }
+
+  async awaitNavigation(session, record, tracker, { timeoutMs = 30000 } = {}) {
+    const browser = record.browser;
+    for (const dialog of Array.from(session?.pendingDialogs?.values?.() ?? [])) {
+      if (dialog.tabId === record.id && !dialog.resolved) {
+        return {
+          ...tracker.buildResult({
+            fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+            fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+          }),
+          outcome: "dialog_opened",
+          dialog: summarizeDialog(dialog),
+        };
+      }
+    }
+    if (tracker.waitUntil === "none" || typeof browser?.addProgressListener !== "function") {
+      return tracker.buildResult({
+        fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+        fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+      });
+    }
+    const timeout = Math.max(1, Math.min(120000, Number(timeoutMs) || 30000));
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeoutTimer = null;
+      let idleTimer = null;
+      const cleanup = () => {
+        if (timeoutTimer != null) {
+          this._clearTimer(timeoutTimer);
+        }
+        if (idleTimer != null) {
+          this._clearTimer(idleTimer);
+        }
+        unsubTracker();
+        unsubNetwork();
+        record.dialogWaiters?.delete?.(onDialog);
+        record.promptBlockedWaiters?.delete?.(onPromptBlocked);
+        record.activeObservers?.delete?.(onCancel);
+        if (record.activeNavigation === tracker) {
+          record.activeNavigation = null;
+        }
+      };
+      const finish = result => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+      const check = () => {
+        if (settled) {
+          return;
+        }
+        if (idleTimer != null) {
+          this._clearTimer(idleTimer);
+          idleTimer = null;
+        }
+        if (tracker.isMilestoneReached(record.network, this._now(), NETWORK_IDLE_DEFAULT_MS)) {
+          finish(tracker.buildResult({
+            fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+            fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+          }));
+          return;
+        }
+        if (tracker.waitUntil === "networkidle" && tracker.loaded && record.network?.inFlightCount === 0) {
+          const waitMore = Math.max(1, NETWORK_IDLE_DEFAULT_MS - record.network.idleDurationMs(this._now()));
+          idleTimer = this._setTimer(check, waitMore);
+        }
+      };
+      const signalResult = (outcome, payloadKey, payload) => ({
+        ...tracker.buildResult({
+          fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+          fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+        }),
+        outcome,
+        [payloadKey]: payload,
+      });
+      const onDialog = dialog => finish(signalResult("dialog_opened", "dialog", dialog));
+      const onPromptBlocked = prompt => finish(signalResult("prompt_blocked", "prompt", prompt));
+      const onCancel = reason => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(agentError("lease_revoked", `Navigation cancelled: ${reason || "tab_closed"}`));
+      };
+      record.dialogWaiters?.add?.(onDialog);
+      record.promptBlockedWaiters?.add?.(onPromptBlocked);
+      record.activeObservers?.add?.(onCancel);
+      const unsubTracker = tracker.onUpdate(check);
+      const unsubNetwork = record.network?.onActivityChange?.(check) ?? (() => {});
+      timeoutTimer = this._setTimer(() => {
+        finish(tracker.buildResult({
+          fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
+          fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
+          timedOut: true,
+        }));
+      }, timeout);
+      check();
+    });
+  }
+
+  async openTab(session, { url, viewport, block_media = false, wait_until = "load", timeout_ms = 30000 } = {}) {
+    const brand = this.catalog?.getCachedBrand?.(session.brandUuid);
+    if (!brand?.agentAllowed || this.catalog?.isDeletionPendingCached?.(session.brandUuid)) {
+      throw agentError("brand_not_found", "The session profile no longer exists");
+    }
+    this._verifyRouteReady(brand);
+    this._validateNavigation(session, url);
+    const window = this._browserWindow();
+    if (!window?.gBrowser) {
+      throw agentError("window_unavailable", "No browser window can host an agent tab");
+    }
+    const size = normalizeViewport(viewport ?? session.overrides?.viewport ?? DEFAULT_VIEWPORT);
+    const principal = Services?.scriptSecurityManager?.createNullPrincipal?.({
+      userContextId: session.userContextId,
+    });
+    let tab;
+    this._openingManagedTab = true;
+    try {
+      tab = window.gBrowser.addTab("about:blank", {
+        userContextId: session.userContextId,
+        agentJobOwnerId: session.jobOwnerId,
+        inBackground: true,
+        skipAnimation: true,
+        triggeringPrincipal: principal,
+      });
+    } finally {
+      this._openingManagedTab = false;
+    }
+    markAgentTabAttributes(tab, { owned: true, ephemeral: true });
+    const browser = tab.linkedBrowser;
+    const record = this.createTabRecord(session, {
+      tab,
+      browser,
+      window,
+      viewport: size,
+      blockMedia: block_media,
+      url,
+    });
+    const tracker = new TabNavigationTracker({
+      requestedUrl: url,
+      action: "open",
+      waitUntil: url === "about:blank" ? "none" : wait_until,
+    });
+    record.activeNavigation = tracker;
+    let waitPromise = null;
+    try {
+      this.leaseBrowser(session, browser, size);
+      if (block_media) {
+        this.policyEnforcer.publishContentPolicies();
+      }
+      waitPromise = this.awaitNavigation(session, record, tracker, { timeoutMs: timeout_ms });
+      if (url !== "about:blank") {
+        browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
+      }
+    } catch (error) {
+      record.activeNavigation = null;
+      this.detachTabListeners(record);
+      this.removeSessionTab(session, record);
+      this.safeCloseAgentTab(tab);
+      waitPromise?.catch?.(() => {});
+      throw error;
+    }
+    this._notifyStatus();
+    const navResult = await waitPromise;
+    return {
+      ...this.registry.serializeTab(record),
+      ...navResult,
+    };
+  }
+
+  listTabs(sessionId, { include_pool = false } = {}) {
+    const session = this.registry.requireSession(sessionId);
+    const tabs = Array.from(session.tabs.values(), record => this.registry.serializeTab(record));
+    if (include_pool) {
+      for (const record of this.registry.poolTabs.values()) {
+        if (record.brandUuid === session.brandUuid && !record.tab?.closing && record.browser?.isConnected !== false) {
+          tabs.push(this.registry.serializeTab(record));
+        }
+      }
+    }
+    return { tabs };
+  }
+
+  async releaseTab(session, record, drain = null, { to = "human" } = {}) {
+    const dest = to === "brand" ? "brand" : "human";
+    this.cancelActiveHandoff(record);
+    record.cancelFetch?.();
+    this.cancelDialogsForTab(session, record);
+    if (record.beforeUnloadOverrideTimer != null) {
+      this._clearTimer(record.beforeUnloadOverrideTimer);
+      record.beforeUnloadOverrideTimer = null;
+    }
+    record.beforeUnloadOverride = null;
+    record.pendingAuthChallenge = null;
+    record.suspendedAction = null;
+    // Keep record in registry until clearAgentTabLease finishes so browsingContext lookups remain consistent during drain.
+    this.removeSessionTab(session, record, { keepInRegistry: true });
+    if (dest === "human") {
+      this.registry.sharedTabs.delete(record.tab);
+    }
+    const release = (async () => {
+      await drain?.catch?.(() => {});
+      await record.actionQueue?.drain?.().catch(() => {});
+      await this.releaseTabInput(session, record).catch(() => {});
+      if (dest === "brand") {
+        record.ownerSessionId = null;
+        record.sessionId = null;
+        record.jobOwnerId = 0;
+        record.leaseEpoch = 0;
+        record.state = "pool";
+        try {
+          if (record.browser?.browsingContext) {
+            record.browser.browsingContext.agentJobOwnerId = 0;
+          }
+          delete record.browser._brandAgentJobOwnerId;
+        } catch {}
+        this.clearTabOverrides(record.browser);
+        this.registry.poolTabs.set(record.id, record);
+        this.registry.wakeTabClaimWaiters(record.id, true);
+      } else {
+        this.clearAgentTabLease(record);
+        this.registry.unregisterTab(session, record);
+        markAgentTabAttributes(record.tab, { owned: false, ephemeral: false });
+        this.registry.wakeTabClaimWaiters(record.id, true);
+      }
+      this._notifyStatus();
+    })();
+    session.tabReleases?.add?.(release);
+    if (record.tab) {
+      this.registry.releasingTabs.set(record.tab, release);
+    }
+    try {
+      await release;
+    } finally {
+      if (record.tab) {
+        this.registry.releasingTabs.delete(record.tab);
+      }
+      session.tabReleases?.delete?.(release);
+    }
+    return { ok: true, released: true, released_to: dest };
+  }
+
+  async toggleTabAgentShare(tab) {
+    if (this.registry.releasingTabs.has(tab)) {
+      await this.registry.releasingTabs.get(tab).catch(() => {});
+      return { shared: false, state: null };
+    }
+    const owner = this.registry.getSessionByJobOwnerId(tabJobOwnerId(tab));
+    const record = owner && Array.from(owner.tabs.values()).find(item => item.tab === tab);
+    if (record) {
+      await record.actionQueue?.drain?.().catch(() => {});
+      await this.releaseTab(owner, record);
+      return { shared: false, state: null };
+    }
+    if (this.registry.sharedTabs.delete(tab)) {
+      this._notifyStatus();
+      return { shared: false, state: null };
+    }
+    if (!this.registry.isShareableTab(tab)) {
+      throw agentError("tab_unavailable", "Sharing requires a live non-private Profile tab");
+    }
+    const brand = this.catalog?.getCachedBrandByContextId?.(tabUserContextId(tab));
+    if (!brand || brand.archived || brand.deletionState || tabJobOwnerId(tab)) {
+      throw agentError("tab_unavailable", "This tab cannot be shared");
+    }
+    if (brand.agentAllowed !== true || this.catalog?.isDeletionPendingCached?.(brand.uuid)) {
+      throw agentError("agent_not_allowed", "This Profile does not allow agent sharing");
+    }
+    const session = this.registry.sessionsForBrand(brand.uuid).find(candidate => this.registry.isLeaseCurrent(candidate.jobOwnerId));
+    if (session) {
+      this.attachSharedTab(session, tab);
+      this.policyEnforcer.publishContentPolicies();
+    }
+    this.registry.sharedTabs.set(tab, brand.userContextId);
+    this._notifyStatus();
+    return { shared: true, state: this.registry.getTabAgentState(tab) };
+  }
+
+  attachSharedTab(session, tab) {
+    const browser = tab.linkedBrowser;
+    this._verifyRouteReady(this.catalog?.getCachedBrand?.(session.brandUuid));
+    const url = browser.currentURI?.spec;
+    const rect = browser.getBoundingClientRect?.();
+    const viewport = rect?.width > 0 && rect.height > 0 ? normalizeViewport(rect) : DEFAULT_VIEWPORT;
+    const origin = extractUrlOrigin(url) || null;
+    this.leaseBrowser(session, browser, null);
+    return this.createTabRecord(session, {
+      tab,
+      browser,
+      window: tabWindow(tab),
+      viewport,
+      url,
+      sharedByUser: true,
+      sharedOrigin: origin,
+      sharedContextId: browser.browsingContext.id,
+    });
+  }
+
+  async closeTab(session, tabId) {
+    const record = this.registry.getTabRecord(session, tabId);
+    if (record.sharedByUser) {
+      const released = await this.releaseTab(session, record);
+      return { ok: true, closed_tabs: 0, ...released };
+    }
+    this.cancelActiveHandoff(record);
+    record.cancelFetch?.();
+    if (record.beforeUnloadOverrideTimer != null) {
+      this._clearTimer(record.beforeUnloadOverrideTimer);
+      record.beforeUnloadOverrideTimer = null;
+    }
+    record.beforeUnloadOverride = null;
+    record.pendingAuthChallenge = null;
+    record.suspendedAction = null;
+    this.cancelDialogsForTab(session, record);
+    await this.releaseTabInput(session, record).catch(() => {});
+    this.cancelDialogsForTab(session, record);
+    this.registry.getTabRecord(session, tabId);
+    if (Array.isArray(session.blockedPrompts)) {
+      session.blockedPrompts = session.blockedPrompts.filter(p => p.tab_id !== record.id);
+    }
+    this.removeSessionTab(session, record);
+    this.clearAgentTabLease(record);
+    this.safeCloseAgentTab(record.tab);
+    this.registry.wakeTabClaimWaiters(record.id, true);
+    const closedTabs = !record.tab?.isConnected ? 1 : 0;
+    session.events?.emit?.("tab_closed", {
+      tab_id: record.id,
+      opener_tab_id: record.openerTabId ?? null,
+      url: record.browser?.currentURI?.spec ?? record.url ?? "",
+    });
+    this._notifyStatus();
+    return { ok: true, closed_tabs: closedTabs };
+  }
+
+  async claimTab({ session_id, tab_id, if_busy = "error", wait_timeout_s = 30 } = {}) {
+    const session = this.registry.requireSession(session_id);
+    const id = String(tab_id ?? "");
+    const waitMs = clampInt(wait_timeout_s, 30, 1, 300) * 1000;
+    const deadline = this._now() + waitMs;
+    for (;;) {
+      if (!this.registry.isLeaseCurrent(session.jobOwnerId)) {
+        throw agentError("lease_revoked", "Claiming session is no longer active");
+      }
+      const record = this.registry.getTabById(id);
+      if (!record || record.tab?.closing || record.browser?.isConnected === false) {
+        throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
+      }
+      if (record.tab && this.registry.releasingTabs.has(record.tab)) {
+        await this.registry.releasingTabs.get(record.tab).catch(() => {});
+        continue;
+      }
+      if (record.brandUuid !== session.brandUuid) {
+        throw agentError("tab_not_owned", "Tab belongs to a different brand profile");
+      }
+      if (record.ownerSessionId === session.id) {
+        return { ok: true, tab_id: record.id, lease_epoch: record.leaseEpoch };
+      }
+      if (!record.ownerSessionId || record.state === "pool") {
+        this.registry.poolTabs.delete(record.id);
+        this._adoptRecordAtomically(session, record);
+        return { ok: true, tab_id: record.id, lease_epoch: record.leaseEpoch };
+      }
+      const currentOwner = this.registry.getSession(record.ownerSessionId);
+      if (!currentOwner || ["stopped", "taken-over"].includes(currentOwner.status)) {
+        record.ownerSessionId = null;
+        record.state = "pool";
+        continue;
+      }
+      if (if_busy === "wait") {
+        const remaining = deadline - this._now();
+        if (remaining <= 0) {
+          throw agentError("timeout", `Timed out waiting to claim tab ${id}`, { tab_id: id });
+        }
+        try {
+          await this.registry.tabClaimWaiters.wait(id, { timeoutMs: remaining });
+        } catch (error) {
+          if (error?.agentCode === "timeout") {
+            throw agentError("timeout", `Timed out waiting to claim tab ${id}`, { tab_id: id });
+          }
+          throw error;
+        }
+        continue;
+      }
+      if (if_busy === "takeover") {
+        this.cancelActiveHandoff(record);
+        record.cancelFetch?.();
+        this.cancelTabObservers(record, "tab_taken_over");
+        this.cancelDialogsForTab(currentOwner, record);
+        if (record.beforeUnloadOverrideTimer != null) {
+          this._clearTimer(record.beforeUnloadOverrideTimer);
+          record.beforeUnloadOverrideTimer = null;
+        }
+        record.beforeUnloadOverride = null;
+        record.pendingAuthChallenge = null;
+        record.suspendedAction = null;
+        currentOwner.tabs.delete(record.id);
+        const drainPromise = record.actionQueue?.drain?.() ?? Promise.resolve();
+        this._adoptRecordAtomically(session, record);
+        const claimedEpoch = record.leaseEpoch;
+        currentOwner.events?.emit?.("tab_taken_over", {
+          tab_id: record.id,
+          by_session_id: session.id,
+          by_client: session.clientName || session.clientId || session.id,
+        });
+        await drainPromise.catch(() => {});
+        await this.releaseTabInput(session, record).catch(() => {});
+        if (record.ownerSessionId !== session.id || !this.registry.isLeaseCurrent(session.jobOwnerId, claimedEpoch, record.id)) {
+          throw agentError("lease_revoked", `Tab ${id} lease changed while completing takeover`, { tab_id: id });
+        }
+        return { ok: true, tab_id: record.id, lease_epoch: claimedEpoch };
+      }
+      throw agentError("tab_busy", `Tab ${id} is currently owned by another session`, {
+        tab_id: id,
+      });
+    }
+  }
+
+  _adoptRecordAtomically(session, record) {
+    if (record.sharedOrigin && !isOriginAllowed(record.sharedOrigin, session.allowedOrigins ?? [])) {
+      record.sharedOrigin = null;
+    }
+    record.ownerSessionId = session.id;
+    record.sessionId = session.id;
+    record.jobOwnerId = session.jobOwnerId;
+    record.state = "active";
+    session.tabs.set(record.id, record);
+    this.registry.tabsById.set(record.id, record);
+    if (record.tab) {
+      this.registry.tabByElement.set(record.tab, record);
+    }
+    this.registry.bumpLeaseEpoch(session, record);
+    this.leaseBrowser(session, record.browser, record.sharedByUser ? null : record.viewport);
+    this.attachTabListeners(record);
+    if (!record.sharedByUser) {
+      markAgentTabAttributes(record.tab, { owned: true, ephemeral: true });
+    }
+    this.policyEnforcer.publishContentPolicies();
+    this._notifyStatus();
+  }
+
+  safeCloseAgentTab(tab) {
+    const win = tabWindow(tab);
+    const gBrowser = win?.gBrowser;
+    if (!gBrowser || !tab?.isConnected || tab.closing) {
+      return;
+    }
+    try {
+      const liveTabs = Array.from(gBrowser.tabs ?? []).filter(item => item && !item.closing && item.isConnected);
+      if (liveTabs.length <= 1 && liveTabs[0] === tab) {
+        const principal = Services?.scriptSecurityManager?.createNullPrincipal?.({ userContextId: 0 });
+        gBrowser.addTab("about:blank", {
+          userContextId: 0,
+          inBackground: true,
+          skipAnimation: true,
+          triggeringPrincipal: principal,
+        });
+      }
+      gBrowser.removeTab(tab, {
+        skipPermitUnload: true,
+        skipSessionStore: true,
+        animate: false,
+        closeWindowWithLastTab: false,
+      });
+    } catch (error) {
+      console.error?.("BrandAgentTabController: unable to close agent tab", error);
+    }
+  }
+
+  registerOpenedPopupTab(tab, { openWindowInfo = null } = {}) {
+    if (this._openingManagedTab) {
+      return null;
+    }
+    const browser = tab?.linkedBrowser;
+    const browsingContext = browser?.browsingContext;
+    if (!browser || !browsingContext) {
+      return null;
+    }
+    const opener = openerFromOpenWindowInfo(openWindowInfo) ??
+      browsingContext.opener ??
+      browsingContext.crossGroupOpener ??
+      null;
+    const owner = tabJobOwnerId(tab) || numberOrZero(opener?.top?.agentJobOwnerId ?? opener?.agentJobOwnerId);
+    if (!owner) {
+      return null;
+    }
+    const session = this.registry.getSessionByJobOwnerId(owner);
+    const existing = this.registry.tabByElement.get(tab) ??
+      (session && Array.from(session.tabs.values()).find(record => record.tab === tab));
+    if (existing) {
+      return existing;
+    }
+    const openerTop = opener?.top ?? opener;
+    const openerContextId = numberOrZero(openerTop?.id);
+    const openerRecord = session && openerContextId
+      ? Array.from(session.tabs.values()).find(record => numberOrZero(record.browser?.browsingContext?.id) === openerContextId)
+      : null;
+    markAgentTabAttributes(tab, { owned: true, ephemeral: true });
+    try {
+      if (!session || !this.registry.isLeaseCurrent(owner) || numberOrZero(session.userContextId) !== tabUserContextId(tab)) {
+        throw agentError("lease_revoked", "Popup does not belong to the current container lease");
+      }
+      if (openerRecord?.state === "handoff") {
+        markAgentTabAttributes(tab, { owned: false, ephemeral: false });
+        return null;
+      }
+      this._validateNavigation(session, browser.currentURI?.spec ?? "about:blank");
+      this._verifyRouteReady(this.catalog?.getCachedBrand?.(session.brandUuid));
+      this.leaseBrowser(session, browser, session.overrides?.viewport ?? DEFAULT_VIEWPORT);
+    } catch (error) {
+      try {
+        browser.stop?.();
+      } catch {}
+      Promise.resolve().then(() => this.safeCloseAgentTab(tab));
+      console.error?.("BrandAgentTabController: blocked popup", error);
+      return null;
+    }
+    const url = browser.currentURI?.spec ?? "about:blank";
+    const record = this.createTabRecord(session, {
+      tab,
+      browser,
+      window: tabWindow(tab),
+      viewport: { ...(session.overrides?.viewport ?? DEFAULT_VIEWPORT) },
+      url,
+      openerTabId: openerRecord?.id ?? null,
+      popup: true,
+    });
+    session.events?.emit?.("tab_opened", {
+      tab_id: record.id,
+      opener_tab_id: record.openerTabId,
+      url,
+    });
+    this._notifyStatus();
+    return record;
+  }
+
+  noteTabClosed(tab) {
+    this.registry.sharedTabs.delete(tab);
+    const record = this.registry.tabByElement.get(tab);
+    if (!record) {
+      return false;
+    }
+    this.registry.tabByElement.delete(tab);
+    this.registry.tabsById.delete(record.id);
+    this.registry.poolTabs.delete(record.id);
+    this.detachTabListeners(record);
+    this.cancelTabObservers(record, "tab_closed");
+    this.cancelActiveHandoff(record);
+    const session = record.ownerSessionId ? this.registry.getSession(record.ownerSessionId) : null;
+    if (session) {
+      session.tabs.delete(record.id);
+      this.cancelDialogsForTab(session, record);
+      session.events?.emit?.("tab_closed", {
+        tab_id: record.id,
+        opener_tab_id: record.openerTabId ?? null,
+        url: record.browser?.currentURI?.spec ?? record.url ?? "",
+      });
+    }
+    this.registry.wakeTabClaimWaiters(record.id, true);
+    this._notifyStatus();
+    return true;
+  }
+}

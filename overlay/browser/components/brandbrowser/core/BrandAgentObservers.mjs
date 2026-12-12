@@ -671,6 +671,23 @@ export class TabNetworkRing {
     };
   }
 
+  summary() {
+    let failedRequests = 0;
+    for (const entry of this._entries) {
+      if (entry.blocked || entry.net_error || (Number.isFinite(Number(entry.status)) && Number(entry.status) >= 400)) {
+        failedRequests += 1;
+      }
+    }
+    return {
+      total: this._entries.length,
+      errors: failedRequests,
+      total_requests: this._entries.length,
+      failed_requests: failedRequests,
+      in_flight: this._inFlight.size,
+      captured_bodies: this._bodies.size,
+    };
+  }
+
   clearInFlight(now = Date.now()) {
     if (this._inFlight.size) {
       for (const entry of this._inFlight.values()) {
