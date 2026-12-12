@@ -173,6 +173,7 @@ test("Wave 8 (#12, #50): two-phase inspect_secret_target + fill_secret nonce bin
   );
 
   const started = await BrandAgentManager.dispatch("session.start", { brand: "Acme Secrets" });
+  try {
   const session = BrandAgentManager._sessions.get(started.session_id);
   const mockBC = { id: 1, agentJobOwnerId: session.jobOwnerId };
   const mockBrowser = {
@@ -383,4 +384,7 @@ test("Wave 8 (#12, #50): two-phase inspect_secret_target + fill_secret nonce bin
   assert.equal(shotCalled, false, "fill_secret must never trigger error screenshots");
 
   await BrandAgentManager.stopSession(session.id);
+  } finally {
+    await BrandAgentManager.shutdown();
+  }
 });

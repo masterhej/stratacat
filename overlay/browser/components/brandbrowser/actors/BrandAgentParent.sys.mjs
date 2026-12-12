@@ -339,9 +339,23 @@ export class BrandAgentParent extends JSWindowActorParent {
     }
   }
 
+  _isHandoffReadAuthorized(context = {}) {
+    return Boolean(
+      context?.allowHandoffRead === true &&
+      typeof BrandAgentManager.isHandoffReadAuthorized === "function" &&
+      BrandAgentManager.isHandoffReadAuthorized(this.manager, context) === true,
+    );
+  }
+
   async _query(command, args = {}) {
     try {
-      if (!["ReleaseInput", "ClearPickerObserver", "CancelFetch"].includes(command) && !BrandAgentManager.isWindowAuthorized(this.manager)) {
+      const handoffReadOk = (command === "InspectRef" || command === "ProjectFrameBox") &&
+        args?.allowHandoffRead === true &&
+        !args?.scrollIntoView &&
+        this._isHandoffReadAuthorized(args);
+      if (!["ReleaseInput", "ClearPickerObserver", "CancelFetch"].includes(command) &&
+          !handoffReadOk &&
+          !BrandAgentManager.isWindowAuthorized(this.manager)) {
         return { outcome: "lease_revoked", detail: "Document is outside this lease" };
       }
       return await this.sendQuery(`BrandAgent:${command}`, { ...args, jobOwnerId: this.agentJobOwnerId });
@@ -950,10 +964,13 @@ export class BrandAgentParent extends JSWindowActorParent {
   }
 
   async inspectRef(params = {}, context = {}) {
-    try {
-      this._assertAgentContext(context);
-    } catch (ex) {
-      return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+    const handoffReadOk = !params?.scrollIntoView && this._isHandoffReadAuthorized(context);
+    if (!handoffReadOk) {
+      try {
+        this._assertAgentContext(context);
+      } catch (ex) {
+        return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+      }
     }
     const frameInfo = this._targetFrame(params);
     if (!frameInfo?.actor) {
@@ -963,8 +980,9 @@ export class BrandAgentParent extends JSWindowActorParent {
       ...params,
       expectedSnapshotGen: context.snapshotGen ?? 0,
       leaseEpoch: context.leaseEpoch ?? 0,
+      ...(handoffReadOk ? { allowHandoffRead: true, jobOwnerId: context.jobOwnerId } : {}),
     });
-    if (result.box && params.scrollIntoView) {
+    if (result.box && (params.scrollIntoView || handoffReadOk)) {
       let current = frameInfo;
       while (current.parentFrameIndex != null) {
         const parent = this._frames.get(current.parentFrameIndex);
@@ -977,6 +995,7 @@ export class BrandAgentParent extends JSWindowActorParent {
           expectedSnapshotGen: parent.snapshotGen,
           leaseEpoch: context.leaseEpoch ?? 0,
           box: result.box,
+          ...(handoffReadOk ? { allowHandoffRead: true, jobOwnerId: context.jobOwnerId } : {}),
         });
         if (projected.outcome !== "ready") {
           return projected;

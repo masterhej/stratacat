@@ -1,8 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
-import vm from "node:vm";
+import { loadGeckoModule } from "./_helpers/load_gecko_module.mjs";
 
 import {
   KNOWN_EMBED_PATTERNS,
@@ -19,11 +18,6 @@ import {
   detectChallengeFromSignals,
   detectChallengeInDocument,
 } from "../../overlay/browser/components/brandbrowser/core/BrandAgentChallenges.mjs";
-import * as Lifecycle from "../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs";
-import * as Observers from "../../overlay/browser/components/brandbrowser/core/BrandAgentObservers.mjs";
-import * as Protocol from "../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs";
-import * as AuthLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs";
-import * as AdminLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
@@ -238,12 +232,7 @@ test("Wave 5 (#33): passive challenge detection covers captcha, interstitial, OT
   assert.equal(detectChallengeInDocument(fakeDoc)?.type, "recaptcha");
 });
 
-function loadManagerWave5Harness() {
-  const src = fs
-    .readFileSync(path.join(REPO_ROOT, "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs"), "utf8")
-    .replace(/^import\s[\s\S]*?;\s*$/gm, "")
-    .replace(/\bexport const BrandAgentManager\b/, "const BrandAgentManager");
-
+function loadManagerWave5Harness({ isHeadless = false } = {}) {
   const brand = {
     uuid: "brand-w5",
     name: "Acme",
@@ -280,7 +269,7 @@ function loadManagerWave5Harness() {
   const tabEl = {
     isConnected: true,
     closing: false,
-    ownerGlobal: win,
+    ownerDocument: { defaultView: win },
     label: "Captcha Page",
     attrs: new Map([["usercontextid", "6"]]),
     getAttribute(k) { return this.attrs.get(k) ?? null; },
@@ -321,110 +310,106 @@ function loadManagerWave5Harness() {
   tabEl.linkedBrowser = browserEl;
   win.gBrowser.tabs.push(tabEl);
 
-  const sandbox = {
-    console, Date, Math, Map, Set, WeakMap, Array, Object, String, Number, Boolean, JSON, Error, Promise, URL, Uint8Array, TextEncoder,
-    setTimeout: (fn, ms, ...args) => {
-      const t = setTimeout(fn, ms, ...args);
-      t.unref?.();
-      return t;
-    },
-    clearTimeout,
-    fetch: async (url, init) => {
-      webhookPosts.push({ url, body: JSON.parse(init.body) });
-      return { ok: true, status: 200 };
-    },
-    AbortController,
-    Cc: {
-      "@mozilla.org/alerts-service;1": {
-        getService: () => ({
-          showAlertNotification: (...args) => alertsShown.push(args),
-        }),
-      },
-    },
-    Ci: {
-      nsIAlertsService: {},
-      nsIContentPolicy: { TYPE_DOCUMENT: 6, TYPE_SUBDOCUMENT: 7, ACCEPT: 1, REJECT_REQUEST: -1 },
-    },
-    Cr: { NS_OK: 0, NS_ERROR_ABORT: 1 },
-    ChromeUtils: {
-      generateQI: () => () => {},
-      defineESModuleGetters: (target) => {
-        target.BrandWindowController = {
-          forWindow: () => ({ switchBrand: () => true, filterTab() {} }),
-        };
-      },
-    },
-    FileUtils: { File: class {} },
-    Services: {
-      uuid: {
-        generateUUID: () => ({ toString: () => `{${globalThis.crypto.randomUUID()}}` }),
-      },
-      prefs: {
-        getStringPref: (k, d) => (k in prefs ? prefs[k] : d),
-        getIntPref: (_k, d) => d,
-        getBoolPref: (_k, d) => d,
-      },
-      obs: {
-        addObserver() {},
-        removeObserver() {},
-        notifyObservers: (_subj, topic, data) => observedEvents.push({ topic, data: data ? JSON.parse(data) : null }),
-      },
-      ppmm: {
-        sharedData: {
-          set: (_k, v) => { sharedPolicies = v; },
-          flush() {},
+  const { BrandAgentManager: manager } = loadGeckoModule(
+    path.join(REPO_ROOT, "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs"),
+    {
+      "resource://gre/modules/FileUtils.sys.mjs": { FileUtils: { File: class {} } },
+      "resource:///modules/brandbrowser/BrandCatalog.sys.mjs": {
+        BrandCatalog: {
+          init: async () => {},
+          subscribe: fn => { catalogListeners.add(fn); return () => catalogListeners.delete(fn); },
+          registerStatusProvider: () => () => {},
+          notifyListeners: topic => { for (const fn of catalogListeners) fn(topic); },
+          getCachedBrands: () => [brand],
+          getCachedBrand: id => (id === brand.uuid ? brand : null),
+          getCachedBrandByName: name => (String(name).toLowerCase() === brand.name.toLowerCase() ? brand : null),
+          listBrands: async () => [brand],
+          isDeletionPendingCached: () => false,
+          setBrandAgentPolicy: async (_uuid, patch) => {
+            if (patch.allowedOrigins !== undefined) brand.allowedOrigins = [...patch.allowedOrigins];
+            if (patch.frameOrigins !== undefined) brand.frameOrigins = [...patch.frameOrigins];
+            return {
+              agentAllowed: brand.agentAllowed,
+              allowedOrigins: [...brand.allowedOrigins],
+              frameOrigins: [...brand.frameOrigins],
+            };
+          },
         },
       },
-      wm: { getEnumerator: () => [win] },
-      console: { logStringMessage() {} },
-    },
-    crypto: globalThis.crypto,
-    MIN_USER_CONTEXT_ID: 6,
-    BrandCatalog: {
-      init: async () => {},
-      subscribe: fn => { catalogListeners.add(fn); return () => catalogListeners.delete(fn); },
-      registerStatusProvider: () => () => {},
-      notifyListeners: topic => { for (const fn of catalogListeners) fn(topic); },
-      getCachedBrands: () => [brand],
-      getCachedBrand: id => (id === brand.uuid ? brand : null),
-      listBrands: async () => [brand],
-      isDeletionPendingCached: () => false,
-      setBrandAgentPolicy: async (_uuid, patch) => {
-        if (patch.allowedOrigins !== undefined) brand.allowedOrigins = [...patch.allowedOrigins];
-        if (patch.frameOrigins !== undefined) brand.frameOrigins = [...patch.frameOrigins];
-        return {
-          agentAllowed: brand.agentAllowed,
-          allowedOrigins: [...brand.allowedOrigins],
-          frameOrigins: [...brand.frameOrigins],
-        };
+      "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs": {
+        BrandAgentFileBroker: {
+          init: async () => {},
+          shutdown: async () => {},
+          setLeaseValidator() {},
+          cancelChooserGrants() {},
+          cleanupSession: async () => {},
+        },
+      },
+      "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs": {
+        BrandTunnelManager: { getTunnelStatus: () => "connected" },
+      },
+      "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs": {
+        ensureBrandDownloadRoot: async () => "/tmp/download-w5",
+        ensureBrandRoots: async () => ({ uploadRoot: "/tmp/upload-w5", downloadRoot: "/tmp/download-w5" }),
+        resolveBrandDownloadRoot: () => "/tmp/download-w5",
+        resolveBrandUploadRoot: () => "/tmp/upload-w5",
       },
     },
-    BrandAgentFileBroker: {
-      init: async () => {},
-      setLeaseValidator() {},
-      cancelChooserGrants() {},
-      cleanupSession: async () => {},
-    },
-    BrandTunnelManager: { getTunnelStatus: () => "connected" },
-    ensureBrandDownloadRoot: async () => "/tmp/download-w5",
-    ensureBrandRoots: async () => ({ uploadRoot: "/tmp/upload-w5", downloadRoot: "/tmp/download-w5" }),
-    resolveBrandDownloadRoot: () => "/tmp/download-w5",
-    resolveBrandUploadRoot: () => "/tmp/upload-w5",
-    lazy: {
-      BrandWindowController: {
-        forWindow: () => ({ switchBrand: () => true, filterTab() {} }),
+    {
+      fetch: async (url, init) => {
+        webhookPosts.push({ url, body: JSON.parse(init.body) });
+        return { ok: true, status: 200 };
+      },
+      Cc: {
+        "@mozilla.org/alerts-service;1": {
+          getService: () => ({
+            showAlertNotification: (...args) => alertsShown.push(args),
+          }),
+        },
+        "@mozilla.org/gfx/info;1": {
+          getService: () => ({ isHeadless }),
+        },
+      },
+      Ci: {
+        nsIAlertsService: {},
+        nsIGfxInfo: {},
+        nsIContentPolicy: { TYPE_DOCUMENT: 6, TYPE_SUBDOCUMENT: 7, ACCEPT: 1, REJECT_REQUEST: -1 },
+      },
+      Cr: { NS_OK: 0, NS_ERROR_ABORT: 1 },
+      ChromeUtils: {
+        generateQI: () => () => {},
+        defineESModuleGetters: target => {
+          target.BrandWindowController = {
+            forWindow: () => ({ switchBrand: () => true, filterTab() {} }),
+          };
+        },
+      },
+      Services: {
+        appinfo: { OS: "Linux" },
+        uuid: {
+          generateUUID: () => ({ toString: () => `{${globalThis.crypto.randomUUID()}}` }),
+        },
+        prefs: {
+          getStringPref: (k, d) => (k in prefs ? prefs[k] : d),
+          getIntPref: (_k, d) => d,
+          getBoolPref: (_k, d) => d,
+        },
+        obs: {
+          addObserver() {},
+          removeObserver() {},
+          notifyObservers: (_subj, topic, data) => observedEvents.push({ topic, data: data ? JSON.parse(data) : null }),
+        },
+        ppmm: {
+          sharedData: {
+            set: (_k, v) => { sharedPolicies = v; },
+            flush() {},
+          },
+        },
+        wm: { getEnumerator: () => [win], getMostRecentBrowserWindow: () => win },
+        console: { logStringMessage() {} },
       },
     },
-    ...Lifecycle,
-    ...Observers,
-    ...Protocol,
-    ...AuthLogic,
-    ...AdminLogic,
-    __export: null,
-  };
-
-  vm.runInNewContext(`${src}\n__export = BrandAgentManager;`, sandbox, { filename: "BrandAgentManager.sys.mjs" });
-  const manager = sandbox.__export;
+  );
   manager._initialized = true;
   return {
     manager,
@@ -443,6 +428,7 @@ function loadManagerWave5Harness() {
 test("Wave 5 (#10, #13, #34): extra_origins gating, live policy add/remove, bidirectional handoff, and live overview", async () => {
   const h = loadManagerWave5Harness();
   const { manager, brand, tabEl, browserEl, browsingContext, observedEvents, webhookPosts, alertsShown } = h;
+  try {
 
   // 1. extra_origins rejected when brand.allowSessionOrigins is false (#10).
   await assert.rejects(
@@ -463,7 +449,7 @@ test("Wave 5 (#10, #13, #34): extra_origins gating, live policy add/remove, bidi
     purpose: "verify listing",
   });
   const session = manager._sessions.get(started.session_id);
-  assert.deepEqual(session.extraOrigins, ["https://extra.partner.org"]);
+  assert.deepEqual([...session.extraOrigins], ["https://extra.partner.org"]);
   assert.ok(session.extraOriginsExpiresAt > Date.now());
 
   // Attach a tab record to the session so we can test policy, handoff, and live overview.
@@ -650,4 +636,46 @@ test("Wave 5 (#10, #13, #34): extra_origins gating, live policy add/remove, bidi
   assert.equal(manager.resumeSessionById(session.id).status, "active");
 
   await manager.dispatch("session.stop", { session_id: session.id });
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("Phase R1b: handoff.request enforces strict reason enum and reports headless_unavailable when headless", async () => {
+  const h = loadManagerWave5Harness({ isHeadless: true });
+  const { manager, tabEl, browserEl, browsingContext } = h;
+  try {
+    const started = await manager.dispatch("session.start", { brand: "Acme" });
+    const session = manager._sessions.get(started.session_id);
+    browsingContext.agentJobOwnerId = session.jobOwnerId;
+    browserEl._brandAgentJobOwnerId = session.jobOwnerId;
+    const tabRecord = manager._createTabRecord(session, {
+      tab: tabEl,
+      browser: browserEl,
+      window: h.win,
+      viewport: { width: 1280, height: 800 },
+      url: "https://app.example.com/login",
+    });
+
+    await assert.rejects(
+      () => manager.dispatch("handoff.request", {
+        session_id: session.id,
+        tab_id: tabRecord.id,
+        reason: "invalid_reason_xyz",
+      }),
+      err => err.agentCode === "invalid_params",
+      "strict 8-value reason enum must reject invalid reasons",
+    );
+
+    const headlessRes = await manager.dispatch("handoff.request", {
+      session_id: session.id,
+      tab_id: tabRecord.id,
+      reason: "passkey",
+      timeout_s: 30,
+    });
+    assert.equal(headlessRes.ok, true);
+    assert.equal(headlessRes.surface, "headless_unavailable");
+  } finally {
+    await manager.shutdown();
+  }
 });

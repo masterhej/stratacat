@@ -390,6 +390,8 @@ class AgentClientConnection {
     const result = await BrandAgentManager.dispatch(method, dispatchParams, {
       controlLane: isControlLaneMethod(method),
       connectionId: this.connectionId,
+      sessionId: this.sessionId,
+      ownedSessionIds: this.boundSessionIds,
       clientName: this.clientName || this.clientAcl?.client || "",
       clientId: this.clientId || this.clientAcl?.client || "",
       authScope: this.authScope,

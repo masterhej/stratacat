@@ -789,17 +789,35 @@ test("Wave 6 (#38, #47): full-page JPEG screenshot with max_width & download_roo
     const writtenFiles = new Map();
     const writtenPerms = new Map();
     const IOUtils = {
-      async makeDirectory(p) { fs.mkdirSync(p, { recursive: true }); },
+      async makeDirectory(p, opts = {}) { fs.mkdirSync(p, { recursive: true, mode: opts.permissions ?? 0o700 }); },
       async setPermissions(p, mode) { writtenPerms.set(p, mode); fs.chmodSync(p, mode); },
-      async write(p, bytes) { fs.writeFileSync(p, Buffer.from(bytes)); writtenFiles.set(p, bytes); },
+      async write(p, bytes, opts = {}) {
+        if (opts && opts.mode !== undefined && typeof opts.mode !== "string") {
+          throw new TypeError(`IOUtils.write mode must be a WriteMode string, got ${typeof opts.mode}`);
+        }
+        fs.writeFileSync(p, Buffer.from(bytes));
+        writtenFiles.set(p, bytes);
+      },
+      async read(p, opts = {}) {
+        const buf = fs.readFileSync(p);
+        const start = Number(opts.offset) || 0;
+        const end = opts.maxBytes != null ? start + Number(opts.maxBytes) : buf.length;
+        const sliced = buf.subarray(start, end);
+        return new Uint8Array(sliced.buffer, sliced.byteOffset, sliced.byteLength);
+      },
       async move(src, dest) { fs.renameSync(src, dest); writtenFiles.set(dest, writtenFiles.get(src)); },
       async remove(p) { try { fs.unlinkSync(p); } catch {} },
       async stat(p) {
         const st = fs.statSync(p);
-        return { type: st.isDirectory() ? "directory" : "regular", size: st.size };
+        return { type: st.isDirectory() ? "directory" : "regular", size: st.size, permissions: st.mode & 0o777 };
       },
     };
-    const PathUtils = { join: (...parts) => path.join(...parts) };
+    const PathUtils = {
+      join: (...parts) => path.join(...parts),
+      parent: p => path.dirname(p),
+      filename: p => path.basename(p),
+      normalize: p => path.normalize(p),
+    };
     let capturedPrintSettings = null;
     const printSettingsService = {
       createNewPrintSettings: () => ({}),
@@ -1065,12 +1083,17 @@ test("Wave 6 review regressions: symlink confinement, sensitive textarea/content
     fs.symlinkSync(outsideDir, path.join(sessDir, "linkdir"));
 
     const IOUtils = {
-      async makeDirectory(p) { fs.mkdirSync(p, { recursive: true }); },
-      async setPermissions() {},
+      async makeDirectory(p, opts = {}) { fs.mkdirSync(p, { recursive: true, mode: opts.permissions ?? 0o700 }); },
+      async setPermissions(p, mode) { fs.chmodSync(p, mode); },
       async write(p, bytes) { fs.writeFileSync(p, Buffer.from(bytes)); },
+      async read(p, opts = {}) {
+        const buf = fs.readFileSync(p);
+        const sliced = opts.maxBytes != null ? buf.subarray(0, opts.maxBytes) : buf;
+        return new Uint8Array(sliced.buffer, sliced.byteOffset, sliced.byteLength);
+      },
       async move(s, d) { fs.renameSync(s, d); },
       async remove(p) { try { fs.unlinkSync(p); } catch {} },
-      async stat(p) { const st = fs.statSync(p); return { type: st.isDirectory() ? "directory" : "regular", size: st.size }; },
+      async stat(p) { const st = fs.statSync(p); return { type: st.isDirectory() ? "directory" : "regular", size: st.size, permissions: st.mode & 0o777 }; },
     };
     const { BrandAgentManager } = loadGeckoModule(
       "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs",
@@ -1102,7 +1125,16 @@ test("Wave 6 review regressions: symlink confinement, sensitive textarea/content
         "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs": BrandAgentProtocol,
         "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs": BrandAgentAdminLogic,
       },
-      { IOUtils, PathUtils: { join: (...p) => path.join(...p) }, Cc: {} },
+      {
+        IOUtils,
+        PathUtils: {
+          join: (...p) => path.join(...p),
+          parent: p => path.dirname(p),
+          filename: p => path.basename(p),
+          normalize: p => path.normalize(p),
+        },
+        Cc: {},
+      },
     );
     const sess = { id: "s_sym", brandUuid: "b1", jobOwnerId: 1, leaseEpoch: 1 };
     await assert.rejects(
@@ -1120,5 +1152,259 @@ test("Wave 6 review regressions: symlink confinement, sensitive textarea/content
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase R1b (#4, #47): savePagePdf %PDF/nonzero validation, handoff element-crop & >16384px truncated screenshot, upload_root in every upload error + tab leaseEpoch", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratacat-r1b-w6-"));
+  const uploadRoot = path.join(tmpDir, "uploads");
+  const downloadRoot = path.join(tmpDir, "downloads");
+  fs.mkdirSync(uploadRoot, { recursive: true });
+  fs.mkdirSync(downloadRoot, { recursive: true });
+  try {
+    const IOUtils = {
+      async makeDirectory(p, opts = {}) { fs.mkdirSync(p, { recursive: true, mode: opts.permissions ?? 0o700 }); },
+      async setPermissions(p, mode) { fs.chmodSync(p, mode); },
+      async write(p, bytes, opts = {}) {
+        if (opts && opts.mode !== undefined && typeof opts.mode !== "string") {
+          throw new TypeError("IOUtils.write mode must be a WriteMode string");
+        }
+        fs.writeFileSync(p, Buffer.from(bytes));
+      },
+      async read(p, opts = {}) {
+        const buf = fs.readFileSync(p);
+        const start = Number(opts.offset) || 0;
+        const end = opts.maxBytes != null ? start + Number(opts.maxBytes) : buf.length;
+        const sliced = buf.subarray(start, end);
+        return new Uint8Array(sliced.buffer, sliced.byteOffset, sliced.byteLength);
+      },
+      async move(src, dest) { fs.renameSync(src, dest); },
+      async remove(p) { try { fs.unlinkSync(p); } catch {} },
+      async stat(p) {
+        const st = fs.statSync(p);
+        return { type: st.isDirectory() ? "directory" : "regular", size: st.size, permissions: st.mode & 0o777 };
+      },
+    };
+    const PathUtils = {
+      join: (...parts) => path.join(...parts),
+      parent: p => path.dirname(p),
+      filename: p => path.basename(p),
+      normalize: p => path.normalize(p),
+    };
+
+    let printPayload = Buffer.from("%PDF-1.7\n%ok\n");
+    let skipPrintWrite = false;
+    let armedGrant = null;
+    const BrandAgentFileBroker = {
+      async init() {},
+      setLeaseValidator() {},
+      cancelChooserGrants() {},
+      async cleanupSession() {},
+      async shutdown() {},
+      makeActionId: () => "act-1",
+      armChooserGrant(grant) { armedGrant = grant; return grant; },
+      async stageFile(_session, filePath) {
+        if (String(filePath).includes("outside")) {
+          const err = new Error("File is outside brand upload root");
+          err.agentCode = "path_outside_root";
+          throw err;
+        }
+        return { asset_id: "a1", name: "photo.jpg", path: path.join(uploadRoot, "photo.jpg"), size: 12, sha256: "0".repeat(64) };
+      },
+      async removeAsset() {},
+    };
+    const brand = {
+      uuid: "b-r1b",
+      name: "R1b Brand",
+      slug: "r1b-brand",
+      userContextId: 15,
+      agentAllowed: true,
+      allowedOrigins: ["https://acme.example"],
+      frameOrigins: [],
+      allowKnownEmbeds: true,
+      downloadDir: downloadRoot,
+      uploadDir: uploadRoot,
+      route: { type: "direct" },
+    };
+
+    const { BrandAgentManager } = loadGeckoModule(
+      "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs",
+      {
+        "resource://gre/modules/Timer.sys.mjs": { setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; }, clearTimeout },
+        "resource:///modules/brandbrowser/BrandCatalog.sys.mjs": {
+          BrandCatalog: {
+            async init() {},
+            getCachedBrand: u => (u === brand.uuid ? brand : null),
+            getCachedBrands: () => [brand],
+            isDeletionPendingCached: () => false,
+            registerStatusProvider: () => () => {},
+            subscribe: () => () => {},
+            notifyListeners() {},
+          },
+        },
+        "resource:///modules/brandbrowser/core/BrandSchema.mjs": { MIN_USER_CONTEXT_ID: 10 },
+        "resource://gre/modules/FileUtils.sys.mjs": {
+          FileUtils: {
+            File: class {
+              constructor(p) { this.path = p; }
+              exists() { try { fs.lstatSync(this.path); return true; } catch { return false; } }
+              isSymlink() { try { return fs.lstatSync(this.path).isSymbolicLink(); } catch { return false; } }
+              normalize() { this.path = fs.existsSync(this.path) ? fs.realpathSync(this.path) : path.resolve(this.path); }
+            },
+          },
+        },
+        "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs": { BrandAgentFileBroker },
+        "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs": { BrandTunnelManager: { getTunnelStatus: () => "connected" } },
+        "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs": {
+          ensureBrandDownloadRoot: async () => downloadRoot,
+          ensureBrandRoots: async () => ({ uploadRoot, downloadRoot }),
+          resolveBrandDownloadRoot: () => downloadRoot,
+          resolveBrandUploadRoot: () => uploadRoot,
+        },
+        "resource:///modules/brandbrowser/core/BrandAgentLifecycle.mjs": BrandAgentLifecycle,
+        "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs": BrandAgentAuthLogic,
+        "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs": BrandAgentObservers,
+        "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs": BrandAgentProtocol,
+        "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs": BrandAgentAdminLogic,
+      },
+      {
+        IOUtils,
+        PathUtils,
+        Services: {
+          appinfo: { OS: "Linux" },
+          ppmm: { sharedData: Object.assign(new Map(), { flush() {} }) },
+          obs: { addObserver() {}, removeObserver() {}, notifyObservers() {} },
+          wm: { getMostRecentBrowserWindow: () => null, getEnumerator: () => [] },
+          uuid: { generateUUID: () => ({ toString: () => `{${crypto.randomUUID()}}` }) },
+        },
+        Cc: {
+          "@mozilla.org/gfx/printsettings-service;1": { getService: () => ({ createNewPrintSettings: () => ({}) }) },
+          "@mozilla.org/mime;1": { getService: () => ({ getTypeFromFile: () => "image/jpeg" }) },
+        },
+      },
+    );
+    try {
+      const started = await BrandAgentManager.startSession({ brand: brand.name });
+      const session = BrandAgentManager._sessions.get(started.session_id);
+      const mockCanvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({ drawImage() {} }),
+        async convertToBlob(opts) {
+          return { type: opts.type, async arrayBuffer() { return new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer; } };
+        },
+      };
+      const mockWin = {
+        document: { createElementNS: () => mockCanvas },
+        DOMRect: class { constructor(x, y, w, h) { this.x = x; this.y = y; this.width = w; this.height = h; } },
+      };
+      const mockGlobal = {
+        browsingContext: { agentJobOwnerId: session.jobOwnerId },
+        documentPrincipal: { isSystemPrincipal: false, originAttributes: { userContextId: brand.userContextId, privateBrowsingId: 0 } },
+        documentURI: { spec: "https://acme.example/page" },
+        async drawSnapshot(rect) { return { width: rect ? rect.width : 1280, height: rect ? rect.height : 800, close() {} }; },
+      };
+      const mockBC = {
+        id: 77,
+        agentJobOwnerId: session.jobOwnerId,
+        currentWindowGlobal: mockGlobal,
+        async print(settings) {
+          if (!skipPrintWrite) fs.writeFileSync(settings.toFileName, printPayload);
+        },
+      };
+      const record = {
+        id: "t1",
+        state: "active",
+        ownerSessionId: session.id,
+        leaseEpoch: 7,
+        snapshotGen: 1,
+        window: mockWin,
+        tab: { closing: false, linkedBrowser: { isConnected: true, browsingContext: mockBC } },
+        browser: { isConnected: true, browsingContext: mockBC, currentURI: { spec: "https://acme.example/page" } },
+        actionQueue: new BrandAgentLifecycle.TabActionQueue(),
+        dialogWaiters: new Set(),
+        promptBlockedWaiters: new Set(),
+        activeObservers: new Set(),
+      };
+      session.tabs.set("t1", record);
+      BrandAgentManager._tabsById.set("t1", record);
+      let inspectScrollArg = null;
+      BrandAgentManager._actorForTab = () => ({
+        async scrollDimensions() { return { outcome: "ready", width: 1280, height: 22000 }; },
+        async inspectRef(p) {
+          inspectScrollArg = p.scrollIntoView;
+          return {
+            outcome: "ready",
+            box: { x: 10, y: 20, width: 120, height: 40 },
+            is_file_input: false,
+            browsing_context_id: 77,
+            inner_window_id: 9,
+            principal_origin: "https://acme.example",
+          };
+        },
+        async performInput() { return { outcome: "done" }; },
+      });
+      BrandAgentManager.isWindowAuthorized = () => true;
+
+      // 1. savePagePdf rejects missing, 0-byte, and non-%PDF outputs with pdf_unavailable (#47)
+      skipPrintWrite = true;
+      await assert.rejects(
+        BrandAgentManager.savePagePdf(session, { tab_id: "t1", path_in_download_root: "missing.pdf" }),
+        err => err.agentCode === "pdf_unavailable",
+      );
+      skipPrintWrite = false;
+      printPayload = Buffer.alloc(0);
+      await assert.rejects(
+        BrandAgentManager.savePagePdf(session, { tab_id: "t1", path_in_download_root: "empty.pdf" }),
+        err => err.agentCode === "pdf_unavailable",
+      );
+      printPayload = Buffer.from("<html>not a pdf</html>");
+      await assert.rejects(
+        BrandAgentManager.savePagePdf(session, { tab_id: "t1", path_in_download_root: "html.pdf" }),
+        err => err.agentCode === "pdf_unavailable",
+      );
+      printPayload = Buffer.from("%PDF-1.7\nvalid\n");
+      const validPdf = await BrandAgentManager.savePagePdf(session, { tab_id: "t1", path_in_download_root: "good.pdf" });
+      assert.equal(validPdf.ok, true);
+      assert.equal(validPdf.bytes, printPayload.length);
+
+      // 2. Full-page screenshot exceeding 16384px sets truncated: true
+      const tallShot = await BrandAgentManager.capturePageScreenshot(session, { tab_id: "t1", full_page: true });
+      assert.equal(tallShot.truncated, true);
+      assert.equal(tallShot.height, 16384);
+
+      // 3. Element-crop screenshot (ref) works during handoff without mutating human scroll
+      record.state = "handoff";
+      session.status = "handoff";
+      mockGlobal.browsingContext.agentJobOwnerId = 0;
+      const cropDuringHandoff = await BrandAgentManager.dispatch("page.screenshot", {
+        session_id: session.id, tab_id: "t1", ref: "@e1",
+      });
+      assert.equal(cropDuringHandoff.width, 120);
+      assert.equal(cropDuringHandoff.height, 40);
+      assert.equal(inspectScrollArg, false, "element-crop during handoff must not scroll human viewport");
+      record.state = "active";
+      session.status = "active";
+      mockGlobal.browsingContext.agentJobOwnerId = session.jobOwnerId;
+
+      // 4. file.stage & file.upload errors ALWAYS include upload_root (#4); chooser grant receives record.leaseEpoch
+      await assert.rejects(
+        BrandAgentManager.dispatch("file.stage", { session_id: session.id, path: "/outside/secret.txt" }),
+        err => err.agentCode === "path_outside_root" && err.agentData?.upload_root === uploadRoot,
+      );
+      await assert.rejects(
+        BrandAgentManager.dispatch("file.upload", { session_id: session.id, tab_id: "t1", ref: "@e1", asset_ids: ["missing-asset"] }),
+        err => err.agentCode === "asset_not_found" && err.agentData?.upload_root === uploadRoot,
+      );
+      const uploaded = await BrandAgentManager.dispatch("file.upload", {
+        session_id: session.id, tab_id: "t1", ref: "@e1", path: path.join(uploadRoot, "photo.jpg"),
+      });
+      assert.equal(uploaded.outcome, "done");
+      assert.equal(armedGrant?.leaseEpoch, 7, "chooser grant must pass record.leaseEpoch");
+    } finally {
+      await BrandAgentManager.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

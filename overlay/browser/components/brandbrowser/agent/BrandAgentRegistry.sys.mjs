@@ -297,7 +297,7 @@ export class BrandAgentRegistry {
       if (!record || record.ownerSessionId !== session.id) {
         return false;
       }
-      const recordEpoch = numberOrZero(record.leaseEpoch);
+      const recordEpoch = numberOrZero(record.leaseEpoch ?? session.leaseEpoch);
       if (!recordEpoch || recordEpoch < numberOrZero(session.leaseEpoch)) {
         return false;
       }

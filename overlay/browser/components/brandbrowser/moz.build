@@ -24,6 +24,21 @@ EXTRA_JS_MODULES.brandbrowser += [
     "BrandWindowController.sys.mjs",
 ]
 
+EXTRA_JS_MODULES.brandbrowser.agent += [
+    "agent/BrandAgentArtifactsAndMedia.sys.mjs",
+    "agent/BrandAgentCommon.sys.mjs",
+    "agent/BrandAgentCookiePersistence.sys.mjs",
+    "agent/BrandAgentDialogsAndAuth.sys.mjs",
+    "agent/BrandAgentHandoffService.sys.mjs",
+    "agent/BrandAgentNavigationAndWait.sys.mjs",
+    "agent/BrandAgentNetworkObserver.sys.mjs",
+    "agent/BrandAgentPolicyEnforcer.sys.mjs",
+    "agent/BrandAgentRegistry.sys.mjs",
+    "agent/BrandAgentSessionService.sys.mjs",
+    "agent/BrandAgentStorageIO.sys.mjs",
+    "agent/BrandAgentTabController.sys.mjs",
+]
+
 EXTRA_JS_MODULES.brandbrowser.core += [
     "core/BrandAgentAdminLogic.mjs",
     "core/BrandAgentAllowlist.mjs",
@@ -54,6 +69,16 @@ EXTRA_JS_MODULES.brandbrowser.actors += [
     "actors/BrandDarkModeParent.sys.mjs",
     "actors/BrandNetErrorChild.sys.mjs",
     "actors/BrandNetErrorParent.sys.mjs",
+]
+
+EXTRA_JS_MODULES.brandbrowser.actors.child += [
+    "actors/child/AgentConsoleObserver.sys.mjs",
+    "actors/child/AgentContentPolicy.sys.mjs",
+    "actors/child/AgentDomSemantics.sys.mjs",
+    "actors/child/AgentDomSnapshotAndExtract.sys.mjs",
+    "actors/child/AgentEvalAndSecrets.sys.mjs",
+    "actors/child/AgentInputSynthesizer.sys.mjs",
+    "actors/child/AgentRefStore.sys.mjs",
 ]
 
 FINAL_TARGET_FILES.actors += [

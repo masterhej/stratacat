@@ -78,6 +78,8 @@ export class BrandAgentTabController {
     tunnelManager = null,
     windowResolver = null,
     windowEnumerator = null,
+    onTabOpened = null,
+    onTabClosed = null,
     now = () => Date.now(),
     setTimer = (fn, ms) => setTimeout(fn, ms),
     clearTimer = id => clearTimeout(id),
@@ -88,6 +90,8 @@ export class BrandAgentTabController {
     this.tunnelManager = tunnelManager ?? BrandTunnelManager;
     this._windowResolver = typeof windowResolver === "function" ? windowResolver : null;
     this._windowEnumerator = typeof windowEnumerator === "function" ? windowEnumerator : null;
+    this._onTabOpened = typeof onTabOpened === "function" ? onTabOpened : null;
+    this._onTabClosed = typeof onTabClosed === "function" ? onTabClosed : null;
     this._now = now;
     this._setTimer = setTimer;
     this._clearTimer = clearTimer;
@@ -164,9 +168,17 @@ export class BrandAgentTabController {
       return;
     }
     if (event.type === "TabOpen") {
-      this.registerOpenedPopupTab(tab);
+      if (this._onTabOpened) {
+        this._onTabOpened(tab);
+      } else {
+        this.registerOpenedPopupTab(tab);
+      }
     } else if (event.type === "TabClose") {
-      this.noteTabClosed(tab);
+      if (this._onTabClosed) {
+        this._onTabClosed(tab);
+      } else {
+        this.noteTabClosed(tab);
+      }
     }
   }
 

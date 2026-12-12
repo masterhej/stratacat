@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadGeckoModule } from "./_helpers/load_gecko_module.mjs";
 
 import {
   TabConsoleRing,
@@ -150,27 +151,6 @@ test("Wave 3 observers: TabNavigationTracker milestones", () => {
 });
 
 async function loadWave3ManagerHarness() {
-  const srcPath = path.join(REPO_ROOT, "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs");
-  const lifecycleUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs", import.meta.url).href;
-  const observersUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentObservers.mjs", import.meta.url).href;
-  const authLogicUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs", import.meta.url).href;
-  const adminLogicUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs", import.meta.url).href;
-  const protocolUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs", import.meta.url).href;
-
-  let code = fs.readFileSync(srcPath, "utf8");
-  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/gre\/modules\/Timer\.sys\.mjs";/u, "");
-  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandCatalog\.sys\.mjs";/u, "const { BrandCatalog } = globalThis.__MOCKS__;");
-  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/core\/BrandSchema\.mjs";/u, "const MIN_USER_CONTEXT_ID = 10;");
-  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/gre\/modules\/FileUtils\.sys\.mjs";/u, "const FileUtils = {};");
-  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandAgentFileBroker\.sys\.mjs";/u, "const { BrandAgentFileBroker } = globalThis.__MOCKS__;");
-  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandTunnelManager\.sys\.mjs";/u, "const { BrandTunnelManager } = globalThis.__MOCKS__;");
-  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandFileGuard\.sys\.mjs";/u, "const { ensureBrandDownloadRoot, ensureBrandRoots, resolveBrandDownloadRoot, resolveBrandUploadRoot } = globalThis.__MOCKS__;");
-  code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentLifecycle\.mjs"/gu, JSON.stringify(lifecycleUrl));
-  code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentObservers\.mjs"/gu, JSON.stringify(observersUrl));
-  code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentAuthLogic\.mjs"/gu, JSON.stringify(authLogicUrl));
-  code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentAdminLogic\.mjs"/gu, JSON.stringify(adminLogicUrl));
-  code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentProtocol\.mjs"/gu, JSON.stringify(protocolUrl));
-
   let uuidCounter = 0;
   let nextBcId = 500;
   const openTabs = [];
@@ -260,12 +240,12 @@ async function loadWave3ManagerHarness() {
       closing: false,
       userContextId,
       linkedBrowser: browser,
-      ownerGlobal: fakeWindow,
+      ownerDocument: { defaultView: fakeWindow },
       _actor: {
         performInput: async () => ({ outcome: "done" }),
         pageState: async () => ({ outcome: "ready", url: browser.currentURI.spec, title: browser.contentTitle, ready_state: "complete", text: "Hello" }),
         matchSelector: async () => ({ outcome: "ready", matched: false, url: browser.currentURI.spec, title: browser.contentTitle }),
-        fetchPage: async (p) => ({ outcome: "done", url: p.url, status: 200, content_type: "application/json", body: '{"ok":true}', json: { ok: true }, truncated: false }),
+        fetchPage: async p => ({ outcome: "done", url: p.url, status: 200, content_type: "application/json", body: '{"ok":true}', json: { ok: true }, truncated: false }),
         cancelFetch: async () => {},
         releaseInput: async () => ({ outcome: "done" }),
       },
@@ -299,81 +279,97 @@ async function loadWave3ManagerHarness() {
     },
   };
 
-  globalThis.Ci = {
-    nsIContentPolicy: { TYPE_DOCUMENT: 6, TYPE_SUBDOCUMENT: 7, TYPE_XMLHTTPREQUEST: 11, TYPE_FETCH: 34, ACCEPT: 1, REJECT_REQUEST: -2 },
-    nsIChannel: {},
-    nsIHttpChannel: {},
-    nsIIdentChannel: {},
-    nsITraceableChannel: {},
-    nsIPropertyBag2: {},
-    nsIWebProgressListener: { STATE_STOP: 0x10, STATE_IS_WINDOW: 0x80000, STATE_IS_NETWORK: 0x40000 },
-    nsIWebProgress: { NOTIFY_STATE_WINDOW: 1, NOTIFY_STATE_NETWORK: 2, NOTIFY_LOCATION: 4 },
-    nsIHttpAuthManager: {},
-  };
-  globalThis.Cr = { NS_OK: 0, NS_ERROR_ABORT: 0x80004004 };
-  globalThis.Cc = {
-    "@mozilla.org/network/http-auth-manager;1": {
-      getService() {
-        return {
-          setAuthIdentity(scheme, host, port, authType, realm, reqPath, domain, user, pass, isPrivate, principal) {
-            authIdentities.push({ scheme, host, port, authType, realm, path: reqPath, user, pass, uci: principal.originAttributes.userContextId });
-          },
-        };
+  const Cr = { NS_OK: 0, NS_ERROR_ABORT: 0x80004004 };
+  globalThis.Cr = Cr;
+
+  const { BrandAgentManager: manager } = loadGeckoModule(
+    path.join(REPO_ROOT, "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs"),
+    {
+      "resource://gre/modules/FileUtils.sys.mjs": { FileUtils: { File: class {} } },
+      "resource:///modules/brandbrowser/BrandCatalog.sys.mjs": {
+        BrandCatalog: {
+          init: async () => {},
+          listBrands: async () => Array.from(brands.values()),
+          getCachedBrand: u => brands.get(u) ?? null,
+          getCachedBrands: () => Array.from(brands.values()),
+          getCachedBrandByContextId: uci => Array.from(brands.values()).find(b => b.userContextId === uci) ?? null,
+          isDeletionPendingCached: () => false,
+          registerStatusProvider: () => () => {},
+          subscribe: () => () => {},
+          notifyListeners() {},
+        },
+      },
+      "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs": {
+        BrandAgentFileBroker: { init: async () => {}, shutdown: async () => {}, setLeaseValidator() {}, cancelChooserGrants() {}, cleanupSession: async () => {} },
+      },
+      "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs": {
+        BrandTunnelManager: { getTunnelStatus: () => "connected" },
+      },
+      "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs": {
+        ensureBrandRoots: async u => ({ uploadRoot: `/tmp/roots/${u}/upload`, downloadRoot: `/tmp/roots/${u}/download` }),
+        ensureBrandDownloadRoot: async u => `/tmp/roots/${u}/download`,
+        resolveBrandDownloadRoot: u => `/tmp/roots/${u}/download`,
+        resolveBrandUploadRoot: u => `/tmp/roots/${u}/upload`,
       },
     },
-  };
-  globalThis.Components = {
-    ID: x => x,
-    isSuccessCode: code => (Number(code) >>> 0) === 0,
-    manager: { QueryInterface: () => ({ registerFactory() {}, unregisterFactory() {} }) },
-  };
-  globalThis.ChromeUtils = {
-    defineESModuleGetters(obj) {
-      obj.BrowserWindowTracker = { getTopWindow: () => fakeWindow };
-      obj.BrandWindowController = { forWindow: () => ({ filterTab() {} }) };
+    {
+      Ci: {
+        nsIContentPolicy: { TYPE_DOCUMENT: 6, TYPE_SUBDOCUMENT: 7, TYPE_XMLHTTPREQUEST: 11, TYPE_FETCH: 34, ACCEPT: 1, REJECT_REQUEST: -2 },
+        nsIChannel: {},
+        nsIHttpChannel: {},
+        nsIIdentChannel: function() {},
+        nsITraceableChannel: {},
+        nsIPropertyBag2: {},
+        nsIWebProgressListener: { STATE_START: 0x1, STATE_STOP: 0x10, STATE_IS_DOCUMENT: 0x20000, STATE_IS_WINDOW: 0x80000, STATE_IS_NETWORK: 0x40000 },
+        nsIWebProgress: { NOTIFY_STATE_WINDOW: 1, NOTIFY_STATE_NETWORK: 2, NOTIFY_STATE_DOCUMENT: 8, NOTIFY_LOCATION: 4 },
+        nsIHttpAuthManager: {},
+      },
+      Cr,
+      Cc: {
+        "@mozilla.org/network/http-auth-manager;1": {
+          getService() {
+            return {
+              setAuthIdentity(scheme, host, port, authType, realm, reqPath, domain, user, pass, isPrivate, principal) {
+                authIdentities.push({ scheme, host, port, authType, realm, path: reqPath, user, pass, uci: principal.originAttributes.userContextId });
+              },
+            };
+          },
+        },
+      },
+      Components: {
+        ID: x => x,
+        isSuccessCode: code => (Number(code) >>> 0) === 0,
+        manager: { QueryInterface: () => ({ registerFactory() {}, unregisterFactory() {} }) },
+      },
+      ChromeUtils: {
+        defineESModuleGetters(obj) {
+          obj.BrowserWindowTracker = { getTopWindow: () => fakeWindow };
+          obj.BrandWindowController = { forWindow: () => ({ filterTab() {} }) };
+        },
+        generateQI: () => () => {},
+        registerWindowActor() {},
+        unregisterWindowActor() {},
+      },
+      IOUtils: {},
+      Services: {
+        appinfo: { OS: "Linux" },
+        uuid: { generateUUID: () => ({ toString: () => `{${(++uuidCounter).toString(16).padStart(8, "0")}-0000-0000-0000-000000000000}` }) },
+        obs: { addObserver() {}, removeObserver() {}, notifyObservers() {} },
+        wm: { getEnumerator: () => [fakeWindow], getMostRecentBrowserWindow: () => fakeWindow },
+        catMan: { addCategoryEntry() {}, deleteCategoryEntry() {} },
+        ppmm: { sharedData: { set() {}, flush() {} } },
+        prefs: { getIntPref: (_k, d) => d },
+        io: { newURI: spec => ({ spec }) },
+        scriptSecurityManager: {
+          createNullPrincipal: attrs => ({ originAttributes: attrs }),
+          createContentPrincipal: (uri, attrs) => ({ URI: uri, originAttributes: attrs }),
+        },
+        console: { logStringMessage() {} },
+      },
     },
-    generateQI: () => () => {},
-    registerWindowActor() {},
-    unregisterWindowActor() {},
-  };
-  globalThis.Services = {
-    uuid: { generateUUID: () => ({ toString: () => `{${(++uuidCounter).toString(16).padStart(8, "0")}-0000-0000-0000-000000000000}` }) },
-    obs: { addObserver() {}, removeObserver() {}, notifyObservers() {} },
-    wm: { getEnumerator: () => [fakeWindow], getMostRecentBrowserWindow: () => fakeWindow },
-    catMan: { addCategoryEntry() {}, deleteCategoryEntry() {} },
-    ppmm: { sharedData: { set() {}, flush() {} } },
-    prefs: { getIntPref: (_k, d) => d },
-    io: { newURI: spec => ({ spec }) },
-    scriptSecurityManager: {
-      createNullPrincipal: attrs => ({ originAttributes: attrs }),
-      createContentPrincipal: (uri, attrs) => ({ URI: uri, originAttributes: attrs }),
-    },
-    console: { logStringMessage() {} },
-  };
-  globalThis.__MOCKS__ = {
-    BrandCatalog: {
-      init: async () => {},
-      listBrands: async () => Array.from(brands.values()),
-      getCachedBrand: u => brands.get(u) ?? null,
-      getCachedBrands: () => Array.from(brands.values()),
-      getCachedBrandByContextId: uci => Array.from(brands.values()).find(b => b.userContextId === uci) ?? null,
-      isDeletionPendingCached: () => false,
-      registerStatusProvider: () => () => {},
-      subscribe: () => () => {},
-      notifyListeners() {},
-    },
-    BrandAgentFileBroker: { init: async () => {}, shutdown: async () => {}, setLeaseValidator() {}, cancelChooserGrants() {}, cleanupSession: async () => {} },
-    BrandTunnelManager: { getTunnelStatus: () => "connected" },
-    ensureBrandRoots: async u => ({ uploadRoot: `/tmp/roots/${u}/upload`, downloadRoot: `/tmp/roots/${u}/download` }),
-    ensureBrandDownloadRoot: async u => `/tmp/roots/${u}/download`,
-    resolveBrandDownloadRoot: u => `/tmp/roots/${u}/download`,
-    resolveBrandUploadRoot: u => `/tmp/roots/${u}/upload`,
-  };
-
-  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
-  const mod = await import(dataUrl);
-  await mod.BrandAgentManager.init();
-  return { manager: mod.BrandAgentManager, openTabs, authIdentities };
+  );
+  await manager.init();
+  return { manager, openTabs, authIdentities };
 }
 
 test("Wave 3 (#2, #25): click dialog racing returns <200ms, handle_dialog unwinds, dialog_policy & beforeunload override work", async () => {
@@ -516,7 +512,7 @@ test("Wave 3 (#5, #3, #43, #31, #46): load waits, HTTP status/redirects/blocks/n
     });
     assert.equal(nav404.outcome, "loaded");
     assert.equal(nav404.http_status, 404);
-    assert.deepEqual(nav404.redirects, ["https://httpbin.org/status/404"]);
+    assert.deepEqual([...nav404.redirects], ["https://httpbin.org/status/404"]);
     assert.equal(nav404.url, "https://httpbin.org/status/404");
 
     // 2. Redirect to disallowed origin returns outcome:"blocked" with URL + reason + stage.
@@ -591,7 +587,7 @@ test("Wave 3 (#5, #3, #43, #31, #46): load waits, HTTP status/redirects/blocks/n
       tab_id: t.tab_id,
       url_glob: "*/api/*",
     });
-    assert.deepEqual(cap.rules, ["*/api/*"]);
+    assert.deepEqual([...cap.rules], ["*/api/*"]);
     const apiEntry = rec.network.recordRequestStart({ key: "api1", method: "POST", url: "https://httpbin.org/api/post", type: "fetch" });
     rec.network.recordResponse({ key: "api1", status: 200, mime: "application/json" });
     rec.network.recordResponseBody(apiEntry.id, '{"echo":"ok","password":"hidden"}', { mime: "application/json" });
@@ -883,6 +879,29 @@ test("Wave 3 review regressions: truncated JSON redaction, inFlight eviction, ab
     });
     assert.equal(dclNav.outcome, "loaded");
     assert.equal(dclNav.title, "DCL Ready");
+
+    // 10. Phase R1b (#5): Direct disallowed navigation returns { outcome:"blocked", url: requestedUrl } (NOT stale previous URL),
+    //     and direct navigation to about:blank is accepted cleanly!
+    rec.browser.currentURI = { spec: "https://example.com/safe-previous" };
+    rec.url = "https://example.com/safe-previous";
+    const directBlocked = await manager.dispatch("tab.navigate", {
+      session_id: s.session_id,
+      tab_id: t.tab_id,
+      url: "https://blocked-evil.example/steal",
+    });
+    assert.equal(directBlocked.outcome, "blocked");
+    assert.equal(directBlocked.url, "https://blocked-evil.example/steal", "must return requestedUrl, never stale previous URL");
+    assert.equal(directBlocked.blocked_reason, "origin_not_allowed");
+    assert.equal(directBlocked.blocked_stage, "document");
+
+    rec.browser._onLoadUri = null;
+    const blankNav = await manager.dispatch("tab.navigate", {
+      session_id: s.session_id,
+      tab_id: t.tab_id,
+      url: "about:blank",
+    });
+    assert.equal(blankNav.outcome, "loaded");
+    assert.equal(blankNav.url, "about:blank");
   } finally {
     await manager.shutdown();
   }

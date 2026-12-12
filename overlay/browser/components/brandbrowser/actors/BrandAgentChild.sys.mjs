@@ -69,10 +69,14 @@ export class BrandAgentChild extends JSWindowActorChild {
 
   receiveMessage(message) {
     const args = message.data ?? {};
-    if (!args.jobOwnerId || this.browsingContext?.top?.agentJobOwnerId !== args.jobOwnerId) {
+    const allowHandoffRead =
+      args.allowHandoffRead === true &&
+      !args.scrollIntoView &&
+      (message.name === "BrandAgent:InspectRef" || message.name === "BrandAgent:ProjectFrameBox");
+    if (!allowHandoffRead && (!args.jobOwnerId || this.browsingContext?.top?.agentJobOwnerId !== args.jobOwnerId)) {
       return { outcome: "lease_revoked" };
     }
-    if (args.leaseEpoch) {
+    if (!allowHandoffRead && args.leaseEpoch) {
       this.refStore.ensureRefState(args.leaseEpoch);
     }
     registerContentPolicy();

@@ -89,7 +89,7 @@ function makeFsIOUtils(profileDir) {
     },
     IOUtils: {
       async makeDirectory(p, opts = {}) {
-        fs.mkdirSync(p, { recursive: true });
+        fs.mkdirSync(p, { recursive: true, mode: opts.permissions ?? 0o700 });
         if (opts.permissions != null) {
           perms.set(p, opts.permissions);
           fs.chmodSync(p, opts.permissions);
@@ -114,8 +114,13 @@ function makeFsIOUtils(profileDir) {
       },
       async read(p, opts = {}) {
         const buf = fs.readFileSync(p);
-        const sliced = opts.maxBytes ? buf.subarray(0, opts.maxBytes) : buf;
+        const start = Number(opts.offset) || 0;
+        const end = opts.maxBytes != null ? start + Number(opts.maxBytes) : buf.length;
+        const sliced = buf.subarray(start, end);
         return new Uint8Array(sliced.buffer, sliced.byteOffset, sliced.byteLength);
+      },
+      async computeHexDigest(p, algo) {
+        return crypto.createHash(algo).update(fs.readFileSync(p)).digest("hex");
       },
       async move(src, dest) { fs.renameSync(src, dest); },
       async remove(p, opts = {}) {
@@ -689,6 +694,31 @@ test("Wave 7 (#23, #30, #36, #48, #51): downloads API, scoped eval with redactio
       {
         IOUtils: ioEnv.IOUtils,
         PathUtils: ioEnv.PathUtils,
+        Ci: { nsIFile: {}, nsIZipWriter: {}, nsIArrayBufferInputStream: {} },
+        Cc: {
+          "@mozilla.org/file/local;1": {
+            createInstance: () => ({ path: "", initWithPath(p) { this.path = p; } }),
+          },
+          "@mozilla.org/io/arraybuffer-input-stream;1": {
+            createInstance: () => ({ bytes: new Uint8Array(0), setData(buf, off, len) { this.bytes = new Uint8Array(buf, off, len); } }),
+          },
+          "@mozilla.org/zipwriter;1": {
+            createInstance() {
+              const entries = [];
+              let targetPath = "";
+              return {
+                COMPRESSION_DEFAULT: 6,
+                open(file) { targetPath = file.path; },
+                addEntryDirectory(name) { entries.push(Buffer.from(name)); },
+                addEntryFile(name, _c, file) { entries.push(Buffer.from(name), fs.readFileSync(file.path)); },
+                addEntryStream(name, _t, _c, stream) { entries.push(Buffer.from(name), Buffer.from(stream.bytes)); },
+                close() {
+                  fs.writeFileSync(targetPath, Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), ...entries]));
+                },
+              };
+            },
+          },
+        },
         Services: {
           appinfo: { OS: "Linux" },
           ppmm: { sharedData: Object.assign(new Map(), { flush() {} }) },
@@ -914,7 +944,95 @@ test("Wave 7 (#23, #30, #36, #48, #51): downloads API, scoped eval with redactio
 
     await BrandAgentManager.stopSession(narrowStart.session_id);
     assert.equal(transientGeo, null);
+
+    // Phase R1b regressions (#15/#23, #51, allowSensitiveReads + captureTabDelta on page.evaluate):
+    const r1bStart = await BrandAgentManager.dispatch("session.start", {
+      brand: brandRec.name,
+      trace: true,
+    });
+    const r1bSess = BrandAgentManager._sessions.get(r1bStart.session_id);
+    const r1bTabRec = {
+      id: "t-r1b", state: "active", snapshotGen: 1, leaseEpoch: r1bSess.leaseEpoch,
+      ownerSessionId: r1bSess.id,
+      tab: {
+        closing: false,
+        linkedBrowser: mockBrowser,
+        userContextId: r1bSess.userContextId,
+        getAttribute: k => (k === "usercontextid" ? String(r1bSess.userContextId) : null),
+      },
+      browser: mockBrowser,
+      actionQueue: new BrandAgentLifecycle.TabActionQueue(),
+      dialogWaiters: new Set(),
+      promptBlockedWaiters: new Set(),
+      activeObservers: new Set(),
+    };
+    mockBC.agentJobOwnerId = r1bSess.jobOwnerId;
+    r1bSess.tabs.set("t-r1b", r1bTabRec);
+    BrandAgentManager._tabsById.set("t-r1b", r1bTabRec);
+
+    // (a) downloads.list / downloads.read cursor paging + tab_id attribution
+    const dlDir = path.join(tmpDir, r1bSess.id);
+    fs.mkdirSync(dlDir, { recursive: true });
+    const dl1Path = path.join(dlDir, "first.txt");
+    const dl2Path = path.join(dlDir, "second.txt");
+    fs.writeFileSync(dl1Path, "ABCDEFGHIJ");
+    fs.writeFileSync(dl2Path, "0123456789");
+    BrandAgentManager._handleDownloadEvent({
+      source: { url: "https://acme.example/1.txt", browsingContext: mockBC },
+      target: { path: dl1Path }, contentType: "text/plain", succeeded: true, currentBytes: 10,
+    }, "added");
+    BrandAgentManager._handleDownloadEvent({
+      source: { url: "https://acme.example/2.txt", browsingContext: mockBC },
+      target: { path: dl2Path }, contentType: "text/plain", succeeded: true, currentBytes: 10,
+    }, "added");
+    await new Promise(r => setTimeout(r, 30));
+    const page1 = await BrandAgentManager.dispatch("downloads.list", { session_id: r1bSess.id, limit: 1, cursor: 0 });
+    assert.equal(page1.downloads.length, 1);
+    assert.equal(page1.downloads[0].tab_id, "t-r1b");
+    assert.equal(page1.next_cursor, 1);
+    const page2 = await BrandAgentManager.dispatch("downloads.list", { session_id: r1bSess.id, limit: 1, cursor: page1.next_cursor });
+    assert.equal(page2.downloads.length, 1);
+    assert.equal(page2.downloads[0].tab_id, "t-r1b");
+    assert.equal(page2.next_cursor, null);
+    const chunk1 = await BrandAgentManager.dispatch("downloads.read", { session_id: r1bSess.id, id: page1.downloads[0].id, max_bytes: 4, cursor: 0 });
+    assert.equal(chunk1.text, "ABCD");
+    assert.equal(chunk1.truncated, true);
+    assert.equal(chunk1.next_cursor, 4);
+    const chunk2 = await BrandAgentManager.dispatch("downloads.read", { session_id: r1bSess.id, id: page1.downloads[0].id, max_bytes: 10, cursor: chunk1.next_cursor });
+    assert.equal(chunk2.text, "EFGHIJ");
+    assert.equal(chunk2.truncated, false);
+
+    // (b) page.evaluate forwards allowSensitiveReads from policy & returns new_tabs (captureTabDelta: true)
+    let capturedAllowSensitive = null;
+    BrandAgentManager._actorForTab = () => ({
+      async evaluateScript(p) {
+        capturedAllowSensitive = p.allowSensitiveReads;
+        r1bSess.events.emit("tab_opened", { tab_id: "t-popup", opener_tab_id: "t-r1b", url: "https://acme.example/pop" });
+        return { outcome: "done", value: "ok" };
+      },
+      async releaseInput() { return { outcome: "done" }; },
+    });
+    brandRec.allowEval = true;
+    brandRec.allowSensitiveReads = false;
+    const evalDelta = await BrandAgentManager.dispatch("page.evaluate", {
+      session_id: r1bSess.id, tab_id: "t-r1b", expression: "1+1", allow_sensitive_reads: true,
+    });
+    assert.equal(capturedAllowSensitive, false, "policyEnforcer gates allowSensitiveReads even if caller requests true");
+    assert.equal(evalDelta.new_tabs?.[0]?.tab_id, "t-popup", "page.evaluate captures tab delta");
+
+    // (c) session.stop writes native ZIP archive at download_root/traces/<session_id>.zip (#51)
+    await new Promise(r => setTimeout(r, 30));
+    await BrandAgentManager.stopSession(r1bSess.id);
+    const traceZip = path.join(tmpDir, "traces", `${r1bSess.id}.zip`);
+    assert.ok(fs.existsSync(traceZip), "trace ZIP archive written on session stop");
+    const zipBytes = fs.readFileSync(traceZip);
+    assert.equal(zipBytes[0], 0x50);
+    assert.equal(zipBytes[1], 0x4b);
+    assert.equal(zipBytes[2], 0x03);
+    assert.equal(zipBytes[3], 0x04);
+    assert.ok(zipBytes.includes(Buffer.from("trace.jsonl")), "trace ZIP includes trace.jsonl entry");
   } finally {
+    try { await BrandAgentManager.shutdown(); } catch {}
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

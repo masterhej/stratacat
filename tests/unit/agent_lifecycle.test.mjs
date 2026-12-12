@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import test from "node:test";
-import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { loadGeckoModule } from "./_helpers/load_gecko_module.mjs";
 
 import {
   AGENT_EPHEMERAL_ATTR,
@@ -133,18 +133,7 @@ test("isAgentEphemeralTabState recognizes both collected flag and DOM attributes
   assert.equal(summarizeHolder(null), null);
 });
 
-async function loadAgentManagerHarness() {
-  const source = fs.readFileSync(
-    path.join(REPO, "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs"),
-    "utf8",
-  );
-  const protocolMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs");
-  const lifecycleMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs");
-  const observersMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentObservers.mjs");
-  const authLogicMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs");
-  const adminLogicMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs");
-  const schemaMod = await import("../../overlay/browser/components/brandbrowser/core/BrandSchema.mjs");
-
+async function loadAgentManagerHarness({ ensureBrandRootsOverride = null, catalogInitOverride = null, skipInit = false } = {}) {
   const brands = new Map([
     ["brand-a", {
       uuid: "brand-a", name: "TestA", slug: "test-a", userContextId: 10,
@@ -202,7 +191,7 @@ async function loadAgentManagerHarness() {
       closing: false,
       userContextId,
       linkedBrowser: browser,
-      ownerGlobal: fakeWindow,
+      ownerDocument: { defaultView: fakeWindow },
       getAttribute(k) { return attrs.get(k) ?? null; },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       removeAttribute(k) { attrs.delete(k); },
@@ -239,89 +228,78 @@ async function loadAgentManagerHarness() {
 
   const sharedData = new Map();
   let uuidSeq = 0;
-  const context = vm.createContext({
-    setTimeout,
-    clearTimeout,
-    console,
-    URL,
-    Promise,
-    Date,
-    Math,
-    Number,
-    String,
-    Array,
-    Object,
-    Map,
-    Set,
-    WeakMap,
-    WeakSet,
-    Error,
-    RegExp,
-    JSON,
-    Services: {
-      uuid: { generateUUID: () => ({ toString: () => `{${String(++uuidSeq).padStart(8, "0")}-0000-4000-8000-${String(uuidSeq).padStart(12, "0")}}` }) },
-      obs: { addObserver() {}, removeObserver() {}, notifyObservers() {} },
-      wm: { getEnumerator: () => [fakeWindow] },
-      prefs: { getIntPref: (_k, def) => def },
-      ppmm: { sharedData: { set: (k, v) => sharedData.set(k, v), flush() {} } },
-      scriptSecurityManager: { createNullPrincipal: oa => ({ originAttributes: oa }) },
-      io: { newURI: spec => ({ spec }) },
-      catMan: { addCategoryEntry() {}, deleteCategoryEntry() {} },
-      console: { logStringMessage() {} },
-    },
-    Components: {
-      ID: x => x,
-      manager: { QueryInterface: () => ({ registerFactory() {}, unregisterFactory() {} }) },
-    },
-    Ci: { nsIContentPolicy: { TYPE_DOCUMENT: 6, TYPE_SUBDOCUMENT: 7, ACCEPT: 1, REJECT_REQUEST: -1 } },
-    Cr: { NS_OK: 0, NS_ERROR_ABORT: 0x80004004 },
-    ChromeUtils: {
-      defineESModuleGetters(target, map) {
-        if (map.BrowserWindowTracker) target.BrowserWindowTracker = { getTopWindow: () => fakeWindow };
-        if (map.BrandWindowController) target.BrandWindowController = { forWindow: () => ({ filterTab() {} }) };
+  const { BrandAgentManager: manager } = loadGeckoModule(
+    path.join(REPO, "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs"),
+    {
+      "resource:///modules/brandbrowser/BrandCatalog.sys.mjs": {
+        BrandCatalog: {
+          async init() { if (catalogInitOverride) await catalogInitOverride(); },
+          registerStatusProvider: () => () => {},
+          subscribe: () => () => {},
+          notifyListeners() {},
+          getCachedBrand: id => brands.get(id) ?? null,
+          getCachedBrands: () => [...brands.values()],
+          listBrands: async () => [...brands.values()],
+          isDeletionPendingCached: () => false,
+        },
       },
-      registerWindowActor() {},
-      unregisterWindowActor() {},
-      generateQI: () => () => ({}),
+      "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs": {
+        BrandAgentFileBroker: {
+          async init() {},
+          setLeaseValidator() {},
+          cancelChooserGrants() {},
+          async cleanupSession() {},
+          async shutdown() {},
+        },
+      },
+      "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs": {
+        BrandTunnelManager: { getTunnelStatus: () => "connected" },
+      },
+      "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs": {
+        ensureBrandDownloadRoot: async () => "/tmp/dl",
+        ensureBrandRoots: async uuid => ensureBrandRootsOverride
+          ? ensureBrandRootsOverride(uuid)
+          : { uploadRoot: brands.get(uuid)?.uploadDir ?? "", downloadRoot: "/tmp/dl" },
+        resolveBrandDownloadRoot: () => "/tmp/dl",
+        resolveBrandUploadRoot: uuid => brands.get(uuid)?.uploadDir ?? "",
+      },
+      "resource://gre/modules/FileUtils.sys.mjs": { FileUtils: { File: class {} } },
     },
-    BrandCatalog: {
-      async init() {},
-      registerStatusProvider: () => () => {},
-      subscribe: () => () => {},
-      notifyListeners() {},
-      getCachedBrand: id => brands.get(id) ?? null,
-      getCachedBrands: () => [...brands.values()],
-      listBrands: async () => [...brands.values()],
-      isDeletionPendingCached: () => false,
+    {
+      Services: {
+        appinfo: { OS: "Linux" },
+        uuid: { generateUUID: () => ({ toString: () => `{${String(++uuidSeq).padStart(8, "0")}-0000-4000-8000-${String(uuidSeq).padStart(12, "0")}}` }) },
+        obs: { addObserver() {}, removeObserver() {}, notifyObservers() {} },
+        wm: { getEnumerator: () => [fakeWindow], getMostRecentBrowserWindow: () => fakeWindow },
+        prefs: { getIntPref: (_k, def) => def },
+        ppmm: { sharedData: { set: (k, v) => sharedData.set(k, v), flush() {} } },
+        scriptSecurityManager: { createNullPrincipal: oa => ({ originAttributes: oa }) },
+        io: { newURI: spec => ({ spec }) },
+        catMan: { addCategoryEntry() {}, deleteCategoryEntry() {} },
+        console: { logStringMessage() {} },
+      },
+      Components: {
+        ID: x => x,
+        manager: { QueryInterface: () => ({ registerFactory() {}, unregisterFactory() {} }) },
+      },
+      Ci: { nsIContentPolicy: { TYPE_DOCUMENT: 6, TYPE_SUBDOCUMENT: 7, ACCEPT: 1, REJECT_REQUEST: -1 } },
+      Cr: { NS_OK: 0, NS_ERROR_ABORT: 0x80004004 },
+      ChromeUtils: {
+        defineESModuleGetters(target, map) {
+          if (map.BrowserWindowTracker) target.BrowserWindowTracker = { getTopWindow: () => fakeWindow };
+          if (map.BrandWindowController) target.BrandWindowController = { forWindow: () => ({ filterTab() {} }) };
+        },
+        registerWindowActor() {},
+        unregisterWindowActor() {},
+        generateQI: () => () => ({}),
+      },
+      IOUtils: {},
     },
-    BrandAgentFileBroker: {
-      async init() {},
-      setLeaseValidator() {},
-      cancelChooserGrants() {},
-      async cleanupSession() {},
-      async shutdown() {},
-    },
-    BrandTunnelManager: { getTunnelStatus: () => "connected" },
-    FileUtils: { File: class {} },
-    ensureBrandDownloadRoot: async () => "/tmp/dl",
-    ensureBrandRoots: async uuid => ({ uploadRoot: brands.get(uuid)?.uploadDir ?? "", downloadRoot: "/tmp/dl" }),
-    resolveBrandDownloadRoot: () => "/tmp/dl",
-    resolveBrandUploadRoot: uuid => brands.get(uuid)?.uploadDir ?? "",
-    MIN_USER_CONTEXT_ID: schemaMod.MIN_USER_CONTEXT_ID,
-    ...protocolMod,
-    ...lifecycleMod,
-    ...observersMod,
-    ...authLogicMod,
-    ...adminLogicMod,
-  });
-
-  const stripped = source
-    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];\s*/gm, "")
-    .replace(/export const BrandAgentManager =/, "const BrandAgentManager =")
-    + "\nBrandAgentManager;";
-  const manager = vm.runInContext(stripped, context, { filename: "BrandAgentManager.sys.mjs" });
+  );
   managerRef = manager;
-  await manager.init();
+  if (!skipInit) {
+    await manager.init();
+  }
   return { manager, openTabs, removedTabs, addTabCalls, makeFakeTab, fakeWindow };
 }
 
@@ -435,7 +413,7 @@ test("Wave 2 (#1, #8, #9, #29, #32, #34): multi-session isolation, tab hygiene, 
     const stray = makeFakeTab({ url: "https://httpbin.org/anything/leak", userContextId: 10 });
     stray.setAttribute(AGENT_EPHEMERAL_ATTR, "1");
     openTabs.push(stray);
-    manager._sweepStrayAgentTabs(stray.ownerGlobal);
+    manager._sweepStrayAgentTabs(stray.ownerDocument.defaultView);
     assert.equal(stray.closing, true);
     assert.equal(openTabs.length, 1); // Placeholder about:blank inserted before closing sole tab!
     assert.equal(openTabs[0].linkedBrowser.currentURI.spec, "about:blank");
@@ -444,6 +422,7 @@ test("Wave 2 (#1, #8, #9, #29, #32, #34): multi-session isolation, tab hygiene, 
     await manager.shutdown();
   }
 });
+
 
 test("Wave 2 (#1): _releaseTabInput caps hung content actor calls at 500ms", async () => {
   const { manager } = await loadAgentManagerHarness();
@@ -463,6 +442,7 @@ test("Wave 2 (#1): _releaseTabInput caps hung content actor calls at 500ms", asy
     await manager.shutdown();
   }
 });
+
 
 test("Wave 2 (#29): observer-lane wait_for runs concurrently across tabs and cancels on tab close", async () => {
   const { manager } = await loadAgentManagerHarness();
@@ -504,6 +484,7 @@ test("Wave 2 (#29): observer-lane wait_for runs concurrently across tabs and can
   }
 });
 
+
 test("Wave 2 review regressions: no openTab double-register, force_stop auth, concurrent start cap, handoff popup", async () => {
   const { manager, openTabs, makeFakeTab } = await loadAgentManagerHarness();
   try {
@@ -541,6 +522,119 @@ test("Wave 2 review regressions: no openTab double-register, force_stop auth, co
     assert.equal(manager.registerOpenedPopupTab(oauthPopup), null);
     assert.equal(oauthPopup.closing, false);
     assert.equal(oauthPopup.getAttribute(AGENT_EPHEMERAL_ATTR), null);
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("Phase R1b regressions: init retry, ensureBrandRoots hard fail (#4), brands.list bootstrap redaction (#16), events.poll aliases, recovery maxSessions, shutdown settles handoff.wait & clears timers", async () => {
+  // 1. Rejected init() clears _initPromise so subsequent retry succeeds.
+  let initAttempts = 0;
+  const retryHarness = await loadAgentManagerHarness({
+    skipInit: true,
+    catalogInitOverride: async () => {
+      initAttempts++;
+      if (initAttempts === 1) throw new Error("transient catalog init failure");
+    },
+  });
+  try {
+    await assert.rejects(() => retryHarness.manager.init(), /transient catalog init failure/);
+    assert.equal(retryHarness.manager._initPromise, null, "failed _initPromise must be cleared");
+    await retryHarness.manager.init();
+    assert.equal(retryHarness.manager._initialized, true);
+    assert.equal(initAttempts, 2);
+  } finally {
+    await retryHarness.manager.shutdown();
+  }
+
+  // 2. ensureBrandRoots failure during session.start is NEVER swallowed (#4).
+  const rootFailHarness = await loadAgentManagerHarness({
+    ensureBrandRootsOverride: async () => { throw new Error("disk full on brand roots"); },
+  });
+  try {
+    await assert.rejects(
+      () => rootFailHarness.manager.dispatch("session.start", { brand: "TestA" }),
+      err => err.agentCode === "upload_root_missing" && /disk full/.test(err.message),
+    );
+    assert.equal(rootFailHarness.manager._sessions.size, 0, "no broken session leaked when ensureBrandRoots fails");
+  } finally {
+    await rootFailHarness.manager.shutdown();
+  }
+
+  // 3. brands.list hides holder.session_id on bootstrap/unowned queries (#16), exposes on management;
+  //    events.poll accepts BOTH { since, max_events } AND { since_seq, limit };
+  //    attachSession enforces brand maxSessions on crash recovery;
+  //    shutdown() settles pending handoff.wait cleanly & clears all timers.
+  const { manager } = await loadAgentManagerHarness();
+  try {
+    const s = await manager.dispatch("session.start", {
+      brand: "TestB", client_name: "ops-bot", client_id: "ops-1", purpose: "audit",
+    }, { connectionId: "conn-audit" });
+
+    const bootstrapList = await manager.dispatch("brands.list", {}, { authScope: "bootstrap" });
+    const unownedList = await manager.dispatch("brands.list", {});
+    const mgmtList = await manager.dispatch("brands.list", {}, { authScope: "management" });
+    for (const res of [bootstrapList, unownedList]) {
+      const b = res.brands.find(x => x.uuid === "brand-b");
+      assert.equal(b.holder.client_name, "ops-bot");
+      assert.equal("session_id" in b.holder, false, "holder.session_id must be hidden on bootstrap/unowned queries");
+      assert.equal("session_id" in b.holders[0], false, "holders[*].session_id must be hidden on bootstrap/unowned queries");
+    }
+    const bMgmt = mgmtList.brands.find(x => x.uuid === "brand-b");
+    assert.equal(bMgmt.holder.session_id, s.session_id, "management scope exposes holder.session_id");
+
+    // events.poll supports BOTH { since, max_events } AND { since_seq, limit }
+    const sess = manager._sessions.get(s.session_id);
+    sess.events.emit("tab_opened", { tab_id: "ev-1", url: "https://example.com/1" });
+    sess.events.emit("tab_opened", { tab_id: "ev-2", url: "https://example.com/2" });
+    sess.events.emit("tab_opened", { tab_id: "ev-3", url: "https://example.com/3" });
+    const legacyPoll = await manager.dispatch("events.poll", { session_id: s.session_id, since: 0, max_events: 2 });
+    assert.equal(legacyPoll.events.length, 2);
+    assert.equal(legacyPoll.events[0].tab_id, "ev-1");
+    const modernPoll = await manager.dispatch("events.poll", { session_id: s.session_id, since_seq: legacyPoll.next_seq, limit: 2 });
+    assert.equal(modernPoll.events.length, 1);
+    assert.equal(modernPoll.events[0].tab_id, "ev-3");
+
+    // attachSession enforces brand maxSessions=1 on recovery when brand is already at capacity.
+    manager._recoveredSessions.set("rec-over-cap", {
+      id: "rec-over-cap",
+      brandUuid: "brand-b",
+      brandName: "TestB",
+      userContextId: 11,
+      tokenHash: "unused",
+      expiresAt: Date.now() + 60_000,
+      hardExpiresAt: Date.now() + 3600_000,
+      ttlMs: 60_000,
+      allowedOrigins: ["https://example.com"],
+      requestedOriginPatterns: ["https://example.com"],
+      requestedNarrowOrigins: false,
+      lastTabs: [],
+    });
+    // Force exact tokenHash match using SHA-256 of session_token
+    manager._recoveredSessions.get("rec-over-cap").tokenHash = crypto.createHash("sha256").update(s.session_token).digest("hex");
+    await assert.rejects(
+      () => manager.attachSession({ session_id: "rec-over-cap", session_token: s.session_token }),
+      err => err.agentCode === "session_exists",
+      "recovery attachSession must enforce brand maxSessions",
+    );
+
+    // shutdown() settles pending handoff.wait promises immediately & clears all timers!
+    const tab = await manager.dispatch("tab.open", { session_id: s.session_id, url: "about:blank" });
+    const req = await manager.dispatch("handoff.request", {
+      session_id: s.session_id, tab_id: tab.tab_id, reason: "review", timeout_s: 300,
+    });
+    const waitPromise = manager.dispatch("handoff.wait", {
+      session_id: s.session_id, handoff_id: req.handoff_id, timeout_s: 300,
+    });
+    // Also trigger orphan timer before shutdown to ensure shutdown clears it too.
+    manager.onConnectionClosed("conn-audit");
+    const t0 = Date.now();
+    await manager.shutdown();
+    const waitResult = await waitPromise;
+    assert.equal(waitResult.status, "cancelled", "shutdown must settle pending handoff.wait");
+    assert.ok(Date.now() - t0 < 1000, "shutdown settled handoff.wait promptly without waiting for 300s timer");
+    assert.equal(manager._sessions.size, 0);
+    assert.equal(manager._handoffs.size, 0);
   } finally {
     await manager.shutdown();
   }
