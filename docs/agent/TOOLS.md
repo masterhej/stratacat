@@ -54,6 +54,7 @@
 | `from` | string | yes | Source brand UUID or name. |
 | `name` | string | yes | New cloned brand display name. |
 | `copy_cookies` | boolean | no | Copy container cookies into the new brand. |
+| `provenance_ack` | object | no | Explicit cross-provenance consent acknowledgement when cloning cookies from a VPN-bound brand. |
 
 ### `brand.delete` (RPC only)
 
@@ -74,6 +75,7 @@
 | --- | --- | :---: | --- |
 | `brand` | string | yes | Brand UUID or display name. |
 | `include` | array | no | Components to include in the export archive. |
+| `origins` | array | no | Optional origin list for storage export. |
 | `path` | string | yes | Destination file path (created mode 0600). |
 
 ### `brand.import` (RPC only)
@@ -715,6 +717,7 @@
 | `accept_language` | string | no | Optional Accept-Language header override for this session. |
 | `viewport` | object | no | Default viewport dimensions for new tabs in this session. |
 | `device` | string (`desktop`, `mobile`) | no | Optional viewport and user-agent preset. |
+| `user_agent` | string | no | Optional User-Agent string override for this session. |
 | `trace` | boolean | no | Record action trace, compact snapshots, and error screenshots to download_root/traces/. |
 | `on_error_screenshot` | boolean | no | Attach a compact JPEG screenshot path whenever an action fails. |
 

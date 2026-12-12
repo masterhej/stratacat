@@ -654,6 +654,8 @@ export function validateRpcParams(method, params = {}) {
       optionalNumber(params, "extra_ttl", errors, { min: 1, integer: true });
       optionalNumber(params, "ttl_ms", errors, { min: 1, integer: true });
       optionalNumber(params, "ttl_s", errors, { min: 1, integer: true });
+      optionalNumber(params, "idle_ttl_s", errors, { min: 1, integer: true });
+      optionalNumber(params, "hard_ttl_s", errors, { min: 1, integer: true });
       optionalNumber(params, "orphan_grace_s", errors, { min: 1, integer: true });
       optionalNumber(params, "wait_timeout_s", errors, { min: 1, integer: true });
       optionalString(params, "client_name", errors);
@@ -661,6 +663,38 @@ export function validateRpcParams(method, params = {}) {
       optionalString(params, "purpose", errors);
       optionalChoice(params, "if_busy", ["error", "wait", "takeover"], errors);
       optionalBoolean(params, "force", errors);
+      optionalBoolean(params, "trace", errors);
+      optionalBoolean(params, "on_error_screenshot", errors);
+      optionalChoice(params, "device", ["desktop", "mobile"], errors);
+      optionalString(params, "timezone", errors);
+      optionalString(params, "accept_language", errors);
+      optionalString(params, "user_agent", errors);
+      if (params.geo != null) {
+        if (!isObject(params.geo)) {
+          errors.push("geo must be an object");
+        } else {
+          const lat = params.geo.lat ?? params.geo.latitude;
+          const lon = params.geo.lon ?? params.geo.longitude;
+          if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+            errors.push("geo.lat must be a number between -90 and 90");
+          }
+          if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+            errors.push("geo.lon must be a number between -180 and 180");
+          }
+          optionalNumber(params.geo, "accuracy", errors, { min: 1, max: 100000 });
+        }
+      }
+      if (params.viewport != null) {
+        if (!isObject(params.viewport)) {
+          errors.push("viewport must be an object");
+        } else {
+          const vw = params.viewport.width ?? params.viewport.w;
+          const vh = params.viewport.height ?? params.viewport.h;
+          if (!Number.isInteger(vw) || vw < 100 || vw > 16384 || !Number.isInteger(vh) || vh < 100 || vh > 16384) {
+            errors.push("viewport width and height must be integers between 100 and 16384");
+          }
+        }
+      }
       if (params.dialog_policy != null) {
         if (!isObject(params.dialog_policy)) {
           errors.push("dialog_policy must be an object");
@@ -970,6 +1004,116 @@ export function validateRpcParams(method, params = {}) {
       requireString(params, "brand", errors);
       requireString(params, "pattern", errors);
       optionalChoice(params, "list", ["navigate_allow", "frame_allow"], errors);
+      break;
+    case "page.evaluate":
+      validateSessionAndTab(params, errors, { tab: true });
+      requireString(params, "expression", errors);
+      if (params.frame_ref != null && !parseFrameRef(params.frame_ref)) {
+        errors.push("frame_ref must be a frame-qualified element reference");
+      }
+      if (params.args != null && !isObject(params.args)) {
+        errors.push("args must be an object");
+      } else if (params.args?.ref != null && !parseFrameRef(params.args.ref)) {
+        errors.push("args.ref must be a frame-qualified element reference");
+      }
+      optionalChoice(params, "world", ["isolated", "page"], errors);
+      optionalNumber(params, "timeout_ms", errors, { min: 50, max: 30000, integer: true });
+      optionalNumber(params, "max_result_bytes", errors, { min: 64, max: 262144, integer: true });
+      break;
+    case "downloads.list":
+      requireString(params, "session_id", errors);
+      optionalNumber(params, "since_gen", errors, { min: 0, integer: true });
+      break;
+    case "downloads.read":
+      requireString(params, "session_id", errors);
+      requireString(params, "id", errors);
+      optionalNumber(params, "max_bytes", errors, { min: 1, max: 524288, integer: true });
+      break;
+    case "brand.create":
+      requireString(params, "name", errors);
+      optionalString(params, "template", errors);
+      optionalString(params, "color", errors);
+      optionalString(params, "icon", errors);
+      for (const objKey of ["agent", "network", "locale", "privacy"]) {
+        if (params[objKey] != null && !isObject(params[objKey])) {
+          errors.push(`${objKey} must be an object`);
+        }
+      }
+      break;
+    case "brand.update":
+      requireString(params, "brand", errors);
+      if (!isObject(params.patch)) {
+        errors.push("patch must be an object");
+      }
+      break;
+    case "brand.clone":
+      requireString(params, "from", errors);
+      requireString(params, "name", errors);
+      optionalBoolean(params, "copy_cookies", errors);
+      if (params.provenance_ack != null && !isObject(params.provenance_ack)) {
+        errors.push("provenance_ack must be an object");
+      }
+      break;
+    case "brand.delete":
+      requireString(params, "brand", errors);
+      requireString(params, "confirm", errors);
+      break;
+    case "brand.export":
+      requireString(params, "brand", errors);
+      requireString(params, "path", errors);
+      if (params.include != null && (!Array.isArray(params.include) ||
+          params.include.some(k => !["config", "cookies", "storage"].includes(k)))) {
+        errors.push("include must be an array of config, cookies, storage");
+      }
+      if (params.origins != null && (!Array.isArray(params.origins) || params.origins.some(o => typeof o !== "string"))) {
+        errors.push("origins must be an array of strings");
+      }
+      break;
+    case "brand.import":
+      requireString(params, "path", errors);
+      optionalString(params, "rename", errors);
+      if (params.provenance_ack != null && !isObject(params.provenance_ack)) {
+        errors.push("provenance_ack must be an object");
+      }
+      break;
+    case "brand.cookies.export":
+      requireString(params, "brand", errors);
+      requireString(params, "path", errors);
+      optionalChoice(params, "format", ["json", "netscape"], errors);
+      if (params.domains != null && (!Array.isArray(params.domains) || params.domains.some(d => typeof d !== "string"))) {
+        errors.push("domains must be an array of strings");
+      }
+      break;
+    case "brand.cookies.import":
+      requireString(params, "brand", errors);
+      requireString(params, "path", errors);
+      optionalChoice(params, "format", ["json", "netscape", "chrome-json"], errors);
+      optionalBoolean(params, "overwrite", errors);
+      optionalBoolean(params, "persist_session_cookies", errors);
+      if (params.provenance_ack != null && !isObject(params.provenance_ack)) {
+        errors.push("provenance_ack must be an object");
+      }
+      break;
+    case "brand.storage.export":
+      requireString(params, "brand", errors);
+      requireString(params, "path", errors);
+      if (!Array.isArray(params.origins) || !params.origins.length || params.origins.some(o => typeof o !== "string")) {
+        errors.push("origins must be a non-empty array of strings");
+      }
+      break;
+    case "brand.storage.import":
+      requireString(params, "brand", errors);
+      requireString(params, "path", errors);
+      optionalBoolean(params, "overwrite", errors);
+      if (params.provenance_ack != null && !isObject(params.provenance_ack)) {
+        errors.push("provenance_ack must be an object");
+      }
+      break;
+    case "catalog.backup":
+      optionalString(params, "path", errors);
+      break;
+    case "catalog.restore":
+      requireString(params, "path", errors);
       break;
     default: {
       if (!isRpcMethod(method)) {

@@ -154,6 +154,7 @@ async function loadWave3ManagerHarness() {
   const lifecycleUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs", import.meta.url).href;
   const observersUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentObservers.mjs", import.meta.url).href;
   const authLogicUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs", import.meta.url).href;
+  const adminLogicUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs", import.meta.url).href;
   const protocolUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs", import.meta.url).href;
 
   let code = fs.readFileSync(srcPath, "utf8");
@@ -163,10 +164,11 @@ async function loadWave3ManagerHarness() {
   code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/gre\/modules\/FileUtils\.sys\.mjs";/u, "const FileUtils = {};");
   code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandAgentFileBroker\.sys\.mjs";/u, "const { BrandAgentFileBroker } = globalThis.__MOCKS__;");
   code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandTunnelManager\.sys\.mjs";/u, "const { BrandTunnelManager } = globalThis.__MOCKS__;");
-  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandFileGuard\.sys\.mjs";/u, "const { ensureBrandRoots, resolveBrandUploadRoot } = globalThis.__MOCKS__;");
+  code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandFileGuard\.sys\.mjs";/u, "const { ensureBrandDownloadRoot, ensureBrandRoots, resolveBrandDownloadRoot, resolveBrandUploadRoot } = globalThis.__MOCKS__;");
   code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentLifecycle\.mjs"/gu, JSON.stringify(lifecycleUrl));
   code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentObservers\.mjs"/gu, JSON.stringify(observersUrl));
   code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentAuthLogic\.mjs"/gu, JSON.stringify(authLogicUrl));
+  code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentAdminLogic\.mjs"/gu, JSON.stringify(adminLogicUrl));
   code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentProtocol\.mjs"/gu, JSON.stringify(protocolUrl));
 
   let uuidCounter = 0;
@@ -363,6 +365,8 @@ async function loadWave3ManagerHarness() {
     BrandAgentFileBroker: { init: async () => {}, shutdown: async () => {}, setLeaseValidator() {}, cancelChooserGrants() {}, cleanupSession: async () => {} },
     BrandTunnelManager: { getTunnelStatus: () => "connected" },
     ensureBrandRoots: async u => ({ uploadRoot: `/tmp/roots/${u}/upload`, downloadRoot: `/tmp/roots/${u}/download` }),
+    ensureBrandDownloadRoot: async u => `/tmp/roots/${u}/download`,
+    resolveBrandDownloadRoot: u => `/tmp/roots/${u}/download`,
     resolveBrandUploadRoot: u => `/tmp/roots/${u}/upload`,
   };
 

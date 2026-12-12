@@ -115,9 +115,17 @@ export function authorizeRpcCall({
   }
 
   if (tier === "management") {
+    if (!managementEnabled) {
+      return {
+        ok: false,
+        rpcCode: -32001,
+        agentCode: "management_disabled",
+        message: `Method ${method} is disabled because Stratacat was not launched with --agent-management`,
+      };
+    }
     const allowed =
-      (authScope === "management" && managementEnabled) ||
-      (authScope === "client_acl" && managementEnabled && acl?.scopes?.includes("management"));
+      authScope === "management" ||
+      (authScope === "client_acl" && acl?.scopes?.includes("management"));
     if (!allowed) {
       return {
         ok: false,
@@ -134,7 +142,7 @@ export function authorizeRpcCall({
       return {
         ok: false,
         rpcCode: -32001,
-        agentCode: "unauthorized_scope",
+        agentCode: "management_disabled",
         message: "Management mode has been disabled",
       };
     }

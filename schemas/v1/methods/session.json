@@ -143,6 +143,7 @@
           "required": ["width", "height"]
         },
         "device": { "type": "string", "enum": ["desktop", "mobile"], "description": "Optional viewport and user-agent preset." },
+        "user_agent": { "type": "string", "description": "Optional User-Agent string override for this session." },
         "trace": { "type": "boolean", "description": "Record action trace, compact snapshots, and error screenshots to download_root/traces/." },
         "on_error_screenshot": { "type": "boolean", "description": "Attach a compact JPEG screenshot path whenever an action fails." }
       },

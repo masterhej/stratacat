@@ -30,6 +30,7 @@ import * as BrandAgentObservers from "../../overlay/browser/components/brandbrow
 import * as BrandAgentSnapshot from "../../overlay/browser/components/brandbrowser/core/BrandAgentSnapshot.mjs";
 import * as BrandAgentLifecycle from "../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs";
 import * as BrandAgentAuthLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs";
+import * as BrandAgentAdminLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
@@ -440,6 +441,7 @@ function loadChildAndParent() {
     "resource:///modules/brandbrowser/core/BrandAgentChallenges.mjs": BrandAgentChallenges,
     "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs": BrandAgentObservers,
     "resource:///modules/brandbrowser/core/BrandAgentSnapshot.mjs": BrandAgentSnapshot,
+    "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs": BrandAgentAdminLogic,
     "resource://gre/modules/Timer.sys.mjs": {
       setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
       clearTimeout,
@@ -924,6 +926,7 @@ test("Wave 6 (#38, #47): full-page JPEG screenshot with max_width & download_roo
         "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs": BrandAgentAuthLogic,
         "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs": BrandAgentObservers,
         "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs": BrandAgentProtocol,
+        "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs": BrandAgentAdminLogic,
       },
       {
         IOUtils,
@@ -1185,6 +1188,7 @@ test("Wave 6 review regressions: symlink confinement, sensitive textarea/content
         "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs": BrandAgentAuthLogic,
         "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs": BrandAgentObservers,
         "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs": BrandAgentProtocol,
+        "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs": BrandAgentAdminLogic,
       },
       { IOUtils, PathUtils: { join: (...p) => path.join(...p) }, Cc: {} },
     );

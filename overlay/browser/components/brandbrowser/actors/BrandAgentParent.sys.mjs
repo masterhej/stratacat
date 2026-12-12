@@ -1103,6 +1103,34 @@ export class BrandAgentParent extends JSWindowActorParent {
     }
   }
 
+  async evaluateScript(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch (ex) {
+      return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+    }
+    let actor = this;
+    const frameRef = params.frame_ref ?? params.args?.ref ?? null;
+    if (frameRef) {
+      const frame = this._frameForRef(frameRef);
+      if (!frame?.actor || (frame.innerWindowId &&
+          frame.browsingContext.currentWindowGlobal?.innerWindowId !== frame.innerWindowId)) {
+        return { outcome: "stale_ref" };
+      }
+      actor = frame.actor;
+    }
+    return actor._query("EvaluateScript", {
+      expression: params.expression,
+      args: params.args ?? null,
+      world: params.world ?? "isolated",
+      timeout_ms: params.timeout_ms ?? 5000,
+      max_result_bytes: params.max_result_bytes ?? 20000,
+      allow_sensitive_reads: Boolean(params.allow_sensitive_reads),
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+      leaseEpoch: context.leaseEpoch ?? 0,
+    });
+  }
+
   async detectChallenge(context = {}) {
     try {
       this._assertAgentContext(context);

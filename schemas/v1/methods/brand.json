@@ -45,7 +45,8 @@
       "properties": {
         "from": { "type": "string", "description": "Source brand UUID or name." },
         "name": { "type": "string", "description": "New cloned brand display name." },
-        "copy_cookies": { "type": "boolean", "default": false, "description": "Copy container cookies into the new brand." }
+        "copy_cookies": { "type": "boolean", "default": false, "description": "Copy container cookies into the new brand." },
+        "provenance_ack": { "type": "object", "description": "Explicit cross-provenance consent acknowledgement when cloning cookies from a VPN-bound brand." }
       },
       "required": ["from", "name"],
       "outputSchema": { "type": "object" }
@@ -74,6 +75,7 @@
       "properties": {
         "brand": { "type": "string", "description": "Brand UUID or display name." },
         "include": { "type": "array", "items": { "type": "string", "enum": ["config", "cookies", "storage"] }, "description": "Components to include in the export archive." },
+        "origins": { "type": "array", "items": { "type": "string" }, "description": "Optional origin list for storage export." },
         "path": { "type": "string", "description": "Destination file path (created mode 0600)." }
       },
       "required": ["brand", "path"],

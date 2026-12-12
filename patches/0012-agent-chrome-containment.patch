@@ -196,7 +196,16 @@ diff --git a/browser/components/downloads/DownloadsCommon.sys.mjs b/browser/comp
        lazy.gAlwaysOpenPanel;
  
      // For new downloads after the first one, don't show the panel
-@@ -1324,7 +1376,10 @@
+@@ -1318,13 +1370,19 @@
+   },
+ 
+   onDownloadAdded(download) {
++    if (isAgentDownload(download)) {
++      return;
++    }
+     DownloadsViewPrototype.onDownloadAdded.call(this, download);
+     this._itemCount++;
+     this._updateViews();
    },
  
    onDownloadStateChanged(download) {
@@ -208,6 +217,34 @@ diff --git a/browser/components/downloads/DownloadsCommon.sys.mjs b/browser/comp
        return;
      }
      let attention;
+@@ -1362,11 +1420,17 @@
+   },
+ 
+   onDownloadChanged(download) {
++    if (isAgentDownload(download)) {
++      return;
++    }
+     DownloadsViewPrototype.onDownloadChanged.call(this, download);
+     this._updateViews();
+   },
+ 
+   onDownloadRemoved(download) {
++    if (isAgentDownload(download)) {
++      return;
++    }
+     DownloadsViewPrototype.onDownloadRemoved.call(this, download);
+     this._itemCount--;
+     this.updateAttention();
+@@ -1458,6 +1522,9 @@
+       ? lazy.PrivateDownloadsData._downloads
+       : lazy.DownloadsData._downloads;
+     for (let download of downloads) {
++      if (isAgentDownload(download)) {
++        continue;
++      }
+       if (
+         download.isInCurrentBatch ||
+         (download.canceled && download.hasPartialData)
 diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/components/preferences/config/tabs-browsing.mjs
 --- a/browser/components/preferences/config/tabs-browsing.mjs
 +++ b/browser/components/preferences/config/tabs-browsing.mjs
@@ -996,3 +1033,49 @@ diff --git a/browser/components/BrowserContentHandler.sys.mjs b/browser/componen
      if (
        cmdLine.handleFlag("kiosk", false) ||
        cmdLine.handleFlagWithParam("kiosk-monitor", false)
+diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
+--- a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
++++ b/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
+@@ -9,6 +9,8 @@ import { BrowserUtils } from "resource://gre/modules/BrowserUtils.sys.mjs";
+ 
+ const lazy = {};
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandAgentManager:
++    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
+   EnableDelayHelper: "resource://gre/modules/PromptUtils.sys.mjs",
+ });
+ 
+@@ -327,6 +329,33 @@ export class nsUnknownContentTypeDialog {
+     }
+ 
+     (async () => {
++      const launcherBC = aLauncher?.browsingContext ?? parent?.browsingContext ?? null;
++      if (launcherBC?.top?.agentJobOwnerId) {
++        try {
++          let agentDir = launcherBC.top.downloadFolderOverride || "";
++          if (!agentDir) {
++            agentDir = await lazy.BrandAgentManager.resolveAgentDownloadDirectory?.(launcherBC);
++          }
++          if (agentDir) {
++            let agentFolder = new FileUtils.File(agentDir);
++            let agentResult = this.validateLeafName(
++              agentFolder,
++              aDefaultFileName || "download",
++              aSuggestedFileExtension
++            );
++            if (agentResult) {
++              aLauncher.saveDestinationAvailable(agentResult);
++              return;
++            }
++          }
++        } catch (ex) {
++          console.error("HelperAppDlg: agent download routing failed closed", ex);
++        }
++        // Never open an OS save dialog or save into ~/Downloads for agent tabs.
++        aLauncher.saveDestinationAvailable(null);
++        return;
++      }
++
+       if (!aForcePrompt) {
+         // Check to see if the user wishes to auto save to the default download
+         // folder without prompting. Note that preference might not be set.

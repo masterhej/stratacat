@@ -14,6 +14,11 @@ import {
   resolveBrandUploadRoot,
 } from "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs";
 import {
+  normalizeCookieRecord,
+  normalizeSessionOverrides,
+  sanitizeTraceEvent,
+} from "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs";
+import {
   AGENT_EPHEMERAL_ATTR,
   AGENT_OWNED_ATTR,
   AdvisoryBrandLockManager,
@@ -160,9 +165,41 @@ function isSuccessNsResult(status) {
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  BrandAgentAdmin: "resource:///modules/brandbrowser/BrandAgentAdmin.sys.mjs",
+  BrandAgentAudit: "resource:///modules/brandbrowser/BrandAgentAudit.sys.mjs",
+  BrandRouter: "resource:///modules/brandbrowser/BrandRouter.sys.mjs",
   BrandWindowController: "resource:///modules/brandbrowser/BrandWindowController.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+  Downloads: "resource://gre/modules/Downloads.sys.mjs",
 });
+
+function sha256HexString(value) {
+  if (typeof Cc !== "undefined" && Cc?.["@mozilla.org/security/hash;1"] && typeof Ci !== "undefined" && Ci?.nsICryptoHash) {
+    if (!tokenEncoder) {
+      tokenEncoder = new TextEncoder();
+    }
+    const hasher = Cc["@mozilla.org/security/hash;1"].createInstance(Ci.nsICryptoHash);
+    hasher.init(Ci.nsICryptoHash.SHA256);
+    const bytes = value instanceof Uint8Array ? value : tokenEncoder.encode(String(value ?? ""));
+    hasher.update(bytes, bytes.length);
+    const raw = hasher.finish(false);
+    let hex = "";
+    for (let i = 0; i < raw.length; i++) {
+      hex += raw.charCodeAt(i).toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+  // Fallback for Node VM tests without XPCOM nsICryptoHash.
+  const str = value instanceof Uint8Array ? new TextDecoder().decode(value) : String(value ?? "");
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  return (h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0")).repeat(4);
+}
 
 function numberOrZero(value) {
   const numeric = Number(value ?? 0);
@@ -351,6 +388,14 @@ export const BrandAgentManager = {
   _sharedTabs: new WeakMap(),
   _releasingTabs: new WeakMap(),
   _observerRegistered: false,
+  _recoveredSessions: new Map(),
+  _downloadsList: null,
+  _downloadsView: null,
+  _trackedDownloads: new WeakMap(),
+  _cookieFlushTimers: new Map(),
+  _sessionCookieKey: null,
+  _dailyBackupTimer: null,
+  _nextDownloadSeq: 0,
 
   init() {
     if (this._initialized) {
@@ -426,6 +471,8 @@ export const BrandAgentManager = {
       Services.obs.addObserver(this, "brandbrowser-agent-webauthn");
       Services.obs.addObserver(this, "brandbrowser-agent-auth");
       Services.obs.addObserver(this, "brandbrowser-agent-blocked-action");
+      Services.obs.addObserver(this, "cookie-changed");
+      Services.obs.addObserver(this, "quit-application-granted");
     }
     for (const h of this._handoffs.values()) {
       clearTimeout(h.timer);
@@ -436,6 +483,10 @@ export const BrandAgentManager = {
       this.attachWindow(window);
       this._sweepStrayAgentTabs(window);
     }
+    await this._initDownloadsObserver().catch(console.error);
+    await this._loadRecoveredSessions().catch(console.error);
+    await this._restoreAllPersistedSessionCookies().catch(console.error);
+    this._scheduleDailyCatalogBackup();
     this._initialized = true;
   },
 
@@ -604,6 +655,14 @@ export const BrandAgentManager = {
         subject,
         data,
       });
+      return;
+    }
+    if (topic == "cookie-changed") {
+      this._onCookieChanged(subject);
+      return;
+    }
+    if (topic == "quit-application-granted") {
+      this._flushAllPersistedSessionCookies().catch(() => {});
     }
   },
 
@@ -964,12 +1023,75 @@ export const BrandAgentManager = {
   },
 
   async dispatch(method, params = {}, meta = {}) {
+    const startedAt = Date.now();
     const validation = validateRpcParams(method, params);
     if (!validation.ok) {
       throw agentError("invalid_params", validation.errors.join("; "), { rpcCode: -32602 });
     }
     // Optional nulls from JSON clients use the same handler defaults as omitted fields.
     params = Object.fromEntries(Object.entries(params).filter(([, value]) => value != null));
+    let result;
+    try {
+      result = await this._dispatchCore(method, params, meta);
+    } catch (err) {
+      const traceSession = params.session_id ? this._sessions.get(String(params.session_id)) : null;
+      if (traceSession && (traceSession.trace || traceSession.onErrorScreenshot)) {
+        const errShot = await this._maybeAttachErrorScreenshot(traceSession, method, params).catch(() => null);
+        if (errShot) {
+          err.agentData = { ...(err.agentData ?? {}), error_screenshot: errShot };
+        }
+        if (traceSession.trace) {
+          this._recordTraceAction(traceSession, {
+            method,
+            tab_id: params.tab_id ?? null,
+            ref: params.ref ?? null,
+            url: params.tab_id ? (traceSession.tabs.get(String(params.tab_id))?.browser?.currentURI?.spec ?? "") : "",
+            outcome: "error",
+            error_code: err?.agentCode ?? "internal_error",
+            detail: err?.message ?? String(err),
+            ms: Date.now() - startedAt,
+            ...(errShot ? { error_screenshot: errShot } : {}),
+          }).catch(() => {});
+        }
+      }
+      throw err;
+    }
+    const traceSession = params.session_id ? this._sessions.get(String(params.session_id)) : null;
+    if (traceSession && (traceSession.trace || traceSession.onErrorScreenshot)) {
+      const failedOutcome = result && typeof result === "object" && typeof result.outcome === "string" &&
+        !["done", "ready", "matched", "ok"].includes(result.outcome);
+      let errShot = null;
+      if (failedOutcome && method !== "page.screenshot") {
+        errShot = await this._maybeAttachErrorScreenshot(traceSession, method, params).catch(() => null);
+        if (errShot) {
+          result.error_screenshot = errShot;
+        }
+      }
+      if (traceSession.trace) {
+        const rec = params.tab_id ? traceSession.tabs.get(String(params.tab_id)) : null;
+        this._recordTraceAction(traceSession, {
+          method,
+          tab_id: params.tab_id ?? null,
+          ref: params.ref ?? null,
+          url: rec?.browser?.currentURI?.spec ?? result?.url ?? "",
+          outcome: result?.outcome ?? "ok",
+          detail: failedOutcome ? (result?.detail ?? "") : "",
+          ms: Date.now() - startedAt,
+          ...(errShot ? { error_screenshot: errShot } : {}),
+          ...(method === "page.snapshot" && result?.compact_tree ? { snapshot_lines: result.compact_tree } : {}),
+          ...(rec?.network ? {
+            network_summary: {
+              total: rec.network.entries?.length ?? 0,
+              in_flight: rec.network.inFlight?.size ?? 0,
+            },
+          } : {}),
+        }).catch(() => {});
+      }
+    }
+    return result;
+  },
+
+  async _dispatchCore(method, params = {}, meta = {}) {
     const controlLane = isControlLaneMethod(method) || meta.controlLane === true;
     const observerLane = isObserverLaneMethod(method);
     const mutate = (operation, { control = controlLane, captureTabDelta = false, allowDuringHandoff = false } = {}) =>
@@ -1045,6 +1167,20 @@ export const BrandAgentManager = {
         return mutate(session =>
           this.savePagePdf(session, params),
         );
+      case "page.evaluate":
+        return mutate(session =>
+          this.evaluatePage(session, params),
+        );
+      case "downloads.list": {
+        const session = this._session(params.session_id);
+        this._touchSession(session);
+        return this.listDownloads(session, params);
+      }
+      case "downloads.read": {
+        const session = this._session(params.session_id);
+        this._touchSession(session);
+        return this.readDownload(session, params);
+      }
       case "input.click":
       case "input.hover":
       case "input.drag":
@@ -1118,9 +1254,51 @@ export const BrandAgentManager = {
         return this.modifyBrandPolicyOrigin("add", params, meta);
       case "brand.policy.remove_origin":
         return this.modifyBrandPolicyOrigin("remove", params, meta);
+      case "brand.create":
+        return this._admin().createBrand(params, this._adminHooks(meta));
+      case "brand.update":
+        return this._admin().updateBrand(params, this._adminHooks(meta));
+      case "brand.clone":
+        return this._admin().cloneBrand(params, this._adminHooks(meta));
+      case "brand.delete":
+        return this._admin().deleteBrand(params, this._adminHooks(meta));
+      case "brand.export":
+        return this._admin().exportBrand(params, this._adminHooks(meta));
+      case "brand.import":
+        return this._admin().importBrand(params, this._adminHooks(meta));
+      case "brand.cookies.export":
+        return this._admin().exportCookies(params, this._adminHooks(meta));
+      case "brand.cookies.import":
+        return this._admin().importCookies(params, this._adminHooks(meta));
+      case "brand.storage.export":
+        return this._admin().exportStorage(params, this._adminHooks(meta));
+      case "brand.storage.import":
+        return this._admin().importStorage(params, this._adminHooks(meta));
+      case "catalog.backup":
+        return this._admin().backupCatalog(params, this._adminHooks(meta));
+      case "catalog.restore":
+        return this._admin().restoreCatalog(params, this._adminHooks(meta));
       default:
         throw agentError("method_not_found", `Unknown agent RPC method: ${method}`, { rpcCode: -32601 });
     }
+  },
+
+  _admin() {
+    return this._adminOverride ?? lazy.BrandAgentAdmin;
+  },
+
+  _adminHooks(meta = {}) {
+    return {
+      meta,
+      stopBrandSessions: (brandUuid, reason) => this._stopBrandSessions(brandUuid, reason),
+      stopAllSessions: () => this.stopAllSessions(),
+      notifyLiveSessions: () => this._publishContentPolicies(),
+    };
+  },
+
+  async _stopBrandSessions(brandUuid, reason = "brand-deleted") {
+    const victims = [...this._sessions.values()].filter(s => s.brandUuid === brandUuid);
+    await Promise.all(victims.map(s => this._stopSession(s, { keepTabs: "none", reason }).catch(() => {})));
   },
 
   handleRpc(method, params = {}, meta = {}) {
@@ -1436,6 +1614,7 @@ export const BrandAgentManager = {
           }
           delete record.browser._brandAgentJobOwnerId;
         } catch {}
+        this._clearTabOverrides(record.browser);
         this._poolTabs.set(record.id, record);
         this._wakeTabClaimWaiters(record.id);
       } else {
@@ -1468,7 +1647,12 @@ export const BrandAgentManager = {
         DEFAULT_MAX_SESSIONS_PER_BRAND,
       ) ?? DEFAULT_MAX_SESSIONS_PER_BRAND;
     } catch {}
-    return clampInt(brand?.agentMaxSessions ?? prefDefault, DEFAULT_MAX_SESSIONS_PER_BRAND, 1, MAX_SESSIONS_PER_BRAND_CAP);
+    return clampInt(
+      brand?.maxSessions ?? brand?.agentMaxSessions ?? prefDefault,
+      DEFAULT_MAX_SESSIONS_PER_BRAND,
+      1,
+      MAX_SESSIONS_PER_BRAND_CAP,
+    );
   },
 
   _sessionsForBrand(uuid) {
@@ -1552,6 +1736,14 @@ export const BrandAgentManager = {
     wait_timeout_s = 30,
     force = false,
     dialog_policy = null,
+    geo = null,
+    timezone = null,
+    accept_language = null,
+    viewport = null,
+    device = null,
+    user_agent = null,
+    trace = false,
+    on_error_screenshot = false,
   }, meta = {}) {
     await BrandCatalog.init();
     if (meta.stillConnected && !meta.stillConnected()) {
@@ -1601,11 +1793,24 @@ export const BrandAgentManager = {
         extraOriginsExpiresAt = Date.now() + clampInt(extra_ttl, 600, 1, 28800) * 1000;
       }
     }
+    let sessionOverrides;
+    try {
+      sessionOverrides = normalizeSessionOverrides(
+        { geo, timezone, accept_language, viewport, device, user_agent },
+        record.localeDefaults ?? null,
+      );
+    } catch (ex) {
+      throw agentError("invalid_params", ex.message, { rpcCode: -32602 });
+    }
     let uploadRoot = resolveBrandUploadRoot(record.uuid) ?? record.uploadDir ?? "";
+    let downloadRoot = resolveBrandDownloadRoot(record.uuid) ?? record.downloadDir ?? "";
     try {
       const roots = await ensureBrandRoots(record.uuid);
       if (roots?.uploadRoot) {
         uploadRoot = roots.uploadRoot;
+      }
+      if (roots?.downloadRoot) {
+        downloadRoot = roots.downloadRoot;
       }
     } catch (ex) {
       console.error("BrandAgentManager: lazy ensureBrandRoots failed", ex);
@@ -1694,6 +1899,13 @@ export const BrandAgentManager = {
       brandSlug: record.slug ?? record.uuid,
       userContextId: record.userContextId,
       uploadRoot,
+      downloadRoot,
+      sessionDownloadDir: downloadRoot ? (typeof PathUtils !== "undefined" ? PathUtils.join(downloadRoot, id) : `${downloadRoot}/${id}`) : "",
+      overrides: sessionOverrides,
+      trace: Boolean(trace),
+      onErrorScreenshot: Boolean(on_error_screenshot || trace),
+      downloads: new Map(),
+      downloadsGen: 0,
       allowedOrigins,
       policyOrigins: [...allowedOrigins],
       requestedNarrowOrigins: Array.isArray(allowed_origins) && allowed_origins.length > 0,
@@ -1732,6 +1944,7 @@ export const BrandAgentManager = {
     };
     this._sessions.set(id, session);
     this._jobOwnerIds.set(jobOwnerId, session);
+    this._syncBrandGeoOverride(record.uuid);
     this._rescheduleSessionExpiry(session);
     if (meta.connectionId || typeof meta.sendEvent === "function") {
       this.bindConnectionToSession(id, meta.connectionId, { sendEvent: meta.sendEvent });
@@ -1747,6 +1960,7 @@ export const BrandAgentManager = {
       throw error;
     }
     this._publishContentPolicies();
+    this._persistSessionRegistry().catch(() => {});
     BrandCatalog.notifyListeners("status");
     return {
       session_id: session.id,
@@ -1757,6 +1971,7 @@ export const BrandAgentManager = {
       brand_name: session.brandName,
       user_context_id: session.userContextId,
       upload_root: session.uploadRoot,
+      download_root: session.downloadRoot,
       allowed_origins: [...session.allowedOrigins],
       expires_at: session.expiresAt,
       hard_expires_at: session.hardExpiresAt,
@@ -1765,9 +1980,110 @@ export const BrandAgentManager = {
     };
   },
 
-  attachSession({ session_id, session_token }, meta = {}) {
-    const session = this._sessions.get(String(session_id ?? ""));
+  async attachSession({ session_id, session_token }, meta = {}) {
+    const sid = String(session_id ?? "");
+    const session = this._sessions.get(sid);
     if (!session || ["stopped", "taken-over"].includes(session.status)) {
+      const recovered = this._recoveredSessions?.get(sid);
+      if (recovered && recovered.expiresAt > Date.now()) {
+        const providedHash = sha256HexString(String(session_token ?? ""));
+        if (!constantTimeStringEqual(recovered.tokenHash, providedHash)) {
+          throw agentError("invalid_session_token", "Invalid per-session token", { rpcCode: -32001 });
+        }
+        const brandRecord = this._findBrand(recovered.brandUuid);
+        if (!brandRecord?.agentAllowed || brandRecord.archived || BrandCatalog.isDeletionPendingCached(brandRecord.uuid)) {
+          this._recoveredSessions.delete(sid);
+          throw agentError("session_lost", "Recovered session profile is no longer available for agent automation");
+        }
+        if (meta.clientAcl && !isBrandAllowedByAcl(meta.clientAcl, brandRecord)) {
+          throw agentError("unauthorized_scope", `Client ${meta.clientAcl.client} is not authorized for profile ${brandRecord.name}`, {
+            rpcCode: -32001,
+          });
+        }
+        this._recoveredSessions.delete(sid);
+        const jobOwnerId = this._allocateJobOwnerId();
+        const leaseEpoch = this._allocateLeaseEpoch();
+        const now = Date.now();
+        const uploadRoot = resolveBrandUploadRoot(brandRecord.uuid) ?? brandRecord.uploadDir ?? "";
+        const downloadRoot = resolveBrandDownloadRoot(brandRecord.uuid) ?? brandRecord.downloadDir ?? "";
+        const policyOrigins = normalizeAllowedOrigins(brandRecord.allowedOrigins);
+        const savedAllowed = Array.isArray(recovered.allowedOrigins)
+          ? normalizeAllowedOrigins(recovered.allowedOrigins)
+          : null;
+        const requestedNarrowOrigins = Boolean(recovered.requestedNarrowOrigins && savedAllowed?.length);
+        const allowedOrigins = requestedNarrowOrigins
+          ? savedAllowed.filter(origin => isOriginAllowed(origin, policyOrigins))
+          : policyOrigins;
+        const rehydrated = {
+          id: sid,
+          token: String(session_token),
+          jobOwnerId,
+          leaseEpoch,
+          brandUuid: brandRecord.uuid,
+          brandName: brandRecord.name,
+          brandSlug: brandRecord.slug ?? brandRecord.uuid,
+          userContextId: brandRecord.userContextId,
+          uploadRoot,
+          downloadRoot,
+          sessionDownloadDir: downloadRoot ? (typeof PathUtils !== "undefined" ? PathUtils.join(downloadRoot, sid) : `${downloadRoot}/${sid}`) : "",
+          overrides: recovered.overrides ?? normalizeSessionOverrides({}, brandRecord.localeDefaults ?? null),
+          trace: Boolean(recovered.trace),
+          onErrorScreenshot: Boolean(recovered.onErrorScreenshot),
+          downloads: new Map(),
+          downloadsGen: 0,
+          allowedOrigins,
+          policyOrigins: [...policyOrigins],
+          requestedNarrowOrigins,
+          frameOrigins: Array.isArray(brandRecord.frameOrigins) ? [...brandRecord.frameOrigins] : [],
+          allowKnownEmbeds: brandRecord.allowKnownEmbeds !== false,
+          extraOrigins: [],
+          extraOriginsExpiresAt: null,
+          createdAt: recovered.createdAt ?? now,
+          lastActivityAt: now,
+          idleTtlMs: recovered.idleTtlMs ?? 600000,
+          expiresAt: Math.min(recovered.hardExpiresAt ?? (now + 600000), now + (recovered.idleTtlMs ?? 600000)),
+          hardExpiresAt: recovered.hardExpiresAt ?? (now + 28800000),
+          orphanGraceS: recovered.orphanGraceS ?? DEFAULT_ORPHAN_GRACE_S,
+          orphanDeadlineAt: null,
+          orphanTimer: null,
+          connectionId: meta.connectionId ?? null,
+          peerPid: Number.isInteger(meta.peerPid) ? meta.peerPid : null,
+          clientName: recovered.clientName ?? String(meta.clientName || ""),
+          clientId: recovered.clientId ?? String(meta.clientId || ""),
+          purpose: recovered.purpose ?? "",
+          status: "active",
+          paused: false,
+          handoff: null,
+          handoffWaiters: new Set(),
+          tabs: new Map(),
+          tabReleases: new Set(),
+          stagedAssets: new Map(),
+          pendingDialogs: new Map(),
+          blockedPrompts: [],
+          dialogPolicy: normalizeDialogPolicy(recovered.dialogPolicy ?? null),
+          permissions: { ...(brandRecord.agentPermissions ?? {}) },
+          events: new SessionEventRing(),
+          _unbindEventListener: null,
+          sessionQueue: new TabActionQueue(),
+          expiryTimer: null,
+        };
+        this._sessions.set(sid, rehydrated);
+        this._jobOwnerIds.set(jobOwnerId, rehydrated);
+        this._syncBrandGeoOverride(brandRecord.uuid);
+        this._rescheduleSessionExpiry(rehydrated);
+        if (meta.connectionId || typeof meta.sendEvent === "function") {
+          this.bindConnectionToSession(sid, meta.connectionId ?? null, { sendEvent: meta.sendEvent });
+        }
+        this._publishContentPolicies();
+        this._persistSessionRegistry().catch(() => {});
+        BrandCatalog.notifyListeners("status");
+        return {
+          ok: true,
+          recovered: true,
+          lost_tabs: Array.isArray(recovered.tabs) ? recovered.tabs : [],
+          ...this.sessionStatus(sid),
+        };
+      }
       throw agentError("session_not_found", "Unknown or expired agent session");
     }
     if (!constantTimeEqual(session.token, session_token)) {
@@ -1793,6 +2109,7 @@ export const BrandAgentManager = {
     this._touchSession(session);
     return {
       ok: true,
+      recovered: false,
       ...this.sessionStatus(session.id),
     };
   },
@@ -2229,6 +2546,10 @@ export const BrandAgentManager = {
     }
     this._sessions.delete(session.id);
     this._jobOwnerIds.delete(session.jobOwnerId);
+    this._syncBrandGeoOverride(session.brandUuid);
+    if (reason !== "shutdown") {
+      this._persistSessionRegistry().catch(() => {});
+    }
     this._wakeBrandSlotWaiters(session.brandUuid);
     for (const waiter of Array.from(session.handoffWaiters)) {
       waiter.resolve({ ok: false, reason });
@@ -2520,7 +2841,7 @@ export const BrandAgentManager = {
     if (!window?.gBrowser) {
       throw agentError("window_unavailable", "No browser window can host an agent tab");
     }
-    const size = normalizeViewport(viewport);
+    const size = normalizeViewport(viewport ?? session.overrides?.viewport ?? DEFAULT_VIEWPORT);
     const principal = Services.scriptSecurityManager.createNullPrincipal({
       userContextId: session.userContextId,
     });
@@ -2596,6 +2917,7 @@ export const BrandAgentManager = {
     }
     browser._brandAgentKeepAlive = true;
     browser._brandAgentJobOwnerId = session.jobOwnerId;
+    this._applyTabOverrides(session, browser);
     if (viewport === null) {
       return;
     }
@@ -2613,7 +2935,7 @@ export const BrandAgentManager = {
   },
 
   _applyViewport(browser, viewport) {
-    const size = normalizeViewport(viewport);
+    const size = normalizeViewport(viewport ?? DEFAULT_VIEWPORT);
     const stack = browser.parentElement;
     if (!browser._brandAgentViewportRestore) {
       browser._brandAgentViewportRestore = {
@@ -2680,6 +3002,7 @@ export const BrandAgentManager = {
     try {
       browser.browsingContext.agentJobOwnerId = 0;
     } catch (ex) {}
+    this._clearTabOverrides(browser);
     browser._brandAgentKeepAlive = false;
     delete browser._brandAgentJobOwnerId;
     if (record.sharedByUser) {
@@ -2885,6 +3208,16 @@ export const BrandAgentManager = {
         httpChan = channel.QueryInterface(Ci.nsIHttpChannel);
       }
     } catch {}
+    if (found.session?.overrides?.acceptLanguage && typeof httpChan?.setRequestHeader === "function") {
+      try {
+        httpChan.setRequestHeader("Accept-Language", found.session.overrides.acceptLanguage, false);
+      } catch {}
+    }
+    if (found.session?.overrides?.userAgent && typeof httpChan?.setRequestHeader === "function") {
+      try {
+        httpChan.setRequestHeader("User-Agent", found.session.overrides.userAgent, false);
+      } catch {}
+    }
     found.record.network?.recordRequestStart({
       key,
       method: httpChan?.requestMethod ?? "GET",
@@ -4827,6 +5160,7 @@ export const BrandAgentManager = {
             if (record.browser?.browsingContext && record.browser.isConnected !== false) {
               record.browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
               record.browser._brandAgentJobOwnerId = session.jobOwnerId;
+              this._applyTabOverrides(session, record.browser);
               if (!record.sharedByUser && record.viewport) {
                 this._applyViewport(record.browser, record.viewport);
               }
@@ -4968,6 +5302,7 @@ export const BrandAgentManager = {
         record.browser.browsingContext.agentJobOwnerId = 0;
       }
     } catch {}
+    this._clearTabOverrides(record.browser);
     if (!record.sharedByUser) {
       this._restoreViewport(record.browser);
     }
@@ -5237,6 +5572,12 @@ export const BrandAgentManager = {
   },
 
   isAgentDownload(input = {}) {
+    if (!input) {
+      return false;
+    }
+    if (this._trackedDownloads.has(input)) {
+      return true;
+    }
     const browsingContext =
       input.browsingContext ??
       input.loadInfo?.browsingContext ??
@@ -5246,7 +5587,10 @@ export const BrandAgentManager = {
     const owner = numberOrZero(
       browsingContext?.top?.agentJobOwnerId ?? input.top?.agentJobOwnerId ?? input.agentJobOwnerId,
     );
-    return !!owner;
+    if (owner) {
+      return true;
+    }
+    return Boolean(this._sessionForDownload(input));
   },
 
   registerOpenedPopupTab(tab) {
@@ -5286,7 +5630,7 @@ export const BrandAgentManager = {
       this._assertSessionMutable(session);
       this._validateNavigation(session, browser.currentURI?.spec ?? "about:blank");
       this._verifyRouteReady(BrandCatalog.getCachedBrand(session.brandUuid));
-      this._leaseBrowser(session, browser, DEFAULT_VIEWPORT);
+      this._leaseBrowser(session, browser, session.overrides?.viewport ?? DEFAULT_VIEWPORT);
     } catch (ex) {
       const win = tab.ownerGlobal;
       try {
@@ -5305,7 +5649,7 @@ export const BrandAgentManager = {
       tab,
       browser,
       window: tab.ownerGlobal,
-      viewport: { ...DEFAULT_VIEWPORT },
+      viewport: { ...(session.overrides?.viewport ?? DEFAULT_VIEWPORT) },
       url,
       openerTabId: openerRecord?.id ?? null,
       popup: true,
@@ -5537,6 +5881,7 @@ export const BrandAgentManager = {
             if (record.browser?.browsingContext) {
               record.browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
             }
+            this._applyTabOverrides(session, record.browser);
           } catch {}
         }
       }
@@ -5600,6 +5945,7 @@ export const BrandAgentManager = {
           selected.browser.browsingContext.agentJobOwnerId = 0;
         }
       } catch {}
+      this._clearTabOverrides(selected.browser);
       if (!selected.sharedByUser) {
         this._restoreViewport(selected.browser);
       }
@@ -5713,6 +6059,8 @@ export const BrandAgentManager = {
     }
     this._sessions.delete(session.id);
     this._jobOwnerIds.delete(session.jobOwnerId);
+    this._syncBrandGeoOverride(session.brandUuid);
+    this._persistSessionRegistry().catch(() => {});
     this._wakeBrandSlotWaiters(session.brandUuid);
     let revealed = !selected;
     try {
@@ -5746,6 +6094,590 @@ export const BrandAgentManager = {
     };
   },
 
+  async evaluatePage(session, params) {
+    const brand = BrandCatalog.getCachedBrand(session.brandUuid);
+    if (brand?.allowEval !== true) {
+      throw agentError("eval_disabled", `Profile ${session.brandName} has page.evaluate disabled (set agent.allow_eval=true via management API to enable)`);
+    }
+    const record = this._tab(session, params.tab_id);
+    const actor = this._actorForTab(record);
+    if (!actor) {
+      throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
+    }
+    const res = await actor.evaluateScript(params, {
+      ...this._actorContext(session, record),
+      snapshotGen: record.snapshotGen,
+    });
+    if (res?.outcome === "timeout") {
+      throw agentError("eval_timeout", res.detail ?? "JavaScript evaluation timed out");
+    }
+    return res;
+  },
+
+  _applyTabOverrides(session, browser) {
+    const bc = browser?.browsingContext;
+    if (!bc) {
+      return;
+    }
+    if (session.sessionDownloadDir) {
+      try {
+        IOUtils.makeDirectory?.(session.sessionDownloadDir, { ignoreExisting: true, permissions: 0o700 })?.catch?.(() => {});
+      } catch {}
+      try {
+        bc.downloadFolderOverride = session.sessionDownloadDir;
+      } catch {}
+    }
+    const ov = session.overrides;
+    if (!ov) {
+      return;
+    }
+    try {
+      if (ov.timezone && "timezoneOverride" in bc) {
+        bc.timezoneOverride = ov.timezone;
+      }
+    } catch {}
+    try {
+      if (ov.acceptLanguage && "languageOverride" in bc) {
+        bc.languageOverride = ov.acceptLanguage;
+      }
+    } catch {}
+    try {
+      if (ov.userAgent && "customUserAgent" in bc) {
+        bc.customUserAgent = ov.userAgent;
+      }
+    } catch {}
+    try {
+      if (ov.dpr && "overrideDPPX" in bc) {
+        bc.overrideDPPX = ov.dpr;
+      }
+    } catch {}
+    try {
+      if (ov.touch && "touchEventsOverride" in bc) {
+        bc.touchEventsOverride = "enabled";
+        bc.setRDMPaneMaxTouchPoints?.(ov.maxTouchPoints || 5);
+      }
+    } catch {}
+    try {
+      if (ov.geo && typeof bc.setGeolocationServiceOverride === "function") {
+        bc.setGeolocationServiceOverride({
+          coords: {
+            latitude: ov.geo.latitude,
+            longitude: ov.geo.longitude,
+            accuracy: ov.geo.accuracy ?? 25,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+          },
+          timestamp: Date.now(),
+        });
+      }
+    } catch {}
+  },
+
+  _clearTabOverrides(browser) {
+    const bc = browser?.browsingContext;
+    if (!bc) {
+      return;
+    }
+    for (const [prop, emptyVal] of [
+      ["downloadFolderOverride", ""],
+      ["timezoneOverride", ""],
+      ["languageOverride", ""],
+      ["customUserAgent", ""],
+      ["overrideDPPX", 0],
+      ["touchEventsOverride", "none"],
+    ]) {
+      try {
+        if (prop in bc) {
+          bc[prop] = emptyVal;
+        }
+      } catch {}
+    }
+    try {
+      bc.setRDMPaneMaxTouchPoints?.(0);
+    } catch {}
+    try {
+      bc.setGeolocationServiceOverride?.(null);
+    } catch {}
+  },
+
+  _syncBrandGeoOverride(brandUuid) {
+    let activeGeo = null;
+    for (const s of this._sessions.values()) {
+      if (s.brandUuid === brandUuid && s.status === "active" && s.overrides?.geo) {
+        activeGeo = s.overrides.geo;
+      }
+    }
+    try {
+      BrandCatalog.setTransientGeoOverride?.(brandUuid, activeGeo);
+    } catch {}
+  },
+
+  async resolveAgentDownloadDirectory(browsingContext) {
+    const ownerId = numberOrZero(browsingContext?.top?.agentJobOwnerId);
+    if (!ownerId) {
+      return "";
+    }
+    const session = this._jobOwnerIds.get(ownerId);
+    if (!session) {
+      return "";
+    }
+    return this._ensureSessionDownloadDir(session);
+  },
+
+  async _initDownloadsObserver() {
+    if (this._downloadsView || !lazy.Downloads?.getList) {
+      return;
+    }
+    try {
+      const list = await lazy.Downloads.getList(lazy.Downloads.ALL);
+      const view = {
+        onDownloadAdded: download => { this._handleDownloadEvent(download, "added"); },
+        onDownloadChanged: download => { this._handleDownloadEvent(download, "changed"); },
+        onDownloadRemoved: () => {},
+      };
+      await list.addView(view);
+      this._downloadsList = list;
+      this._downloadsView = view;
+    } catch (ex) {
+      console.error("BrandAgentManager: unable to attach Downloads observer", ex);
+    }
+  },
+
+  _sessionForDownload(download) {
+    const bcId = numberOrZero(download?.source?.browsingContextId);
+    if (bcId) {
+      try {
+        const bc = typeof BrowsingContext !== "undefined" ? BrowsingContext.get(bcId) : null;
+        const ownerId = numberOrZero(bc?.top?.agentJobOwnerId);
+        if (ownerId && this._jobOwnerIds.has(ownerId)) {
+          return this._jobOwnerIds.get(ownerId);
+        }
+      } catch {}
+    }
+    const targetPath = String(download?.target?.path ?? "");
+    if (targetPath) {
+      for (const session of this._sessions.values()) {
+        if (session.sessionDownloadDir && targetPath.startsWith(session.sessionDownloadDir + "/")) {
+          return session;
+        }
+      }
+    }
+    return null;
+  },
+
+  _handleDownloadEvent(download, kind) {
+    if (!download) {
+      return;
+    }
+    let meta = this._trackedDownloads.get(download);
+    let session = meta ? this._sessions.get(meta.sessionId) : this._sessionForDownload(download);
+    if (!session) {
+      return;
+    }
+    if (!meta) {
+      const id = `d${++this._nextDownloadSeq}`;
+      meta = { id, sessionId: session.id, completedNotified: false };
+      this._trackedDownloads.set(download, meta);
+    }
+    const targetPath = String(download.target?.path ?? "");
+    const filename = targetPath ? (typeof PathUtils !== "undefined" ? PathUtils.filename(targetPath) : targetPath.split("/").pop()) : "";
+    const state = download.succeeded
+      ? "complete"
+      : download.canceled
+        ? "canceled"
+        : download.error
+          ? "failed"
+          : "in_progress";
+    const entry = {
+      id: meta.id,
+      url: String(download.source?.url ?? ""),
+      filename,
+      path: targetPath,
+      bytes: Number(download.currentBytes ?? download.totalBytes ?? 0) || 0,
+      mime: String(download.contentType ?? "application/octet-stream"),
+      state,
+      sha256: session.downloads.get(meta.id)?.sha256 ?? null,
+      gen: ++session.downloadsGen,
+    };
+    session.downloads.set(meta.id, entry);
+    if (kind === "added") {
+      session.events?.emit("download_started", { ...entry });
+    }
+    if (download.succeeded && !meta.completedNotified) {
+      meta.completedNotified = true;
+      (async () => {
+        if (targetPath) {
+          try {
+            await IOUtils.setPermissions(targetPath, 0o600);
+          } catch {}
+          try {
+            const stat = await IOUtils.stat(targetPath);
+            entry.bytes = Number(stat.size) || entry.bytes;
+            if (stat.size <= 50 * 1024 * 1024) {
+              const raw = await IOUtils.read(targetPath);
+              entry.sha256 = sha256HexString(raw);
+            }
+          } catch {}
+        }
+        entry.gen = ++session.downloadsGen;
+        session.downloads.set(meta.id, entry);
+        session.events?.emit("download_completed", { ...entry });
+        try {
+          lazy.BrandAgentAudit?.record?.({
+            session: session.id,
+            client: session.clientName || session.clientId || "",
+            brand: session.brandName,
+            method: "download.completed",
+            url: entry.url,
+            outcome: "ok",
+          });
+        } catch {}
+      })();
+    } else if ((download.error || download.canceled) && !meta.completedNotified) {
+      meta.completedNotified = true;
+      session.events?.emit("download_completed", { ...entry });
+    }
+  },
+
+  listDownloads(session, { since_gen = 0 } = {}) {
+    const threshold = Math.max(0, Number(since_gen) || 0);
+    const downloads = [];
+    for (const item of session.downloads?.values() ?? []) {
+      if (item.gen > threshold) {
+        downloads.push({ ...item });
+      }
+    }
+    return {
+      downloads,
+      gen: session.downloadsGen ?? 0,
+    };
+  },
+
+  async readDownload(session, { id, max_bytes = 65536 } = {}) {
+    const entry = session.downloads?.get(String(id ?? ""));
+    if (!entry || !entry.path) {
+      throw agentError("not_found", `Unknown download id: ${String(id ?? "")}`);
+    }
+    const sessionDir = await this._ensureSessionDownloadDir(session);
+    const base = new FileUtils.File(sessionDir);
+    base.normalize();
+    const target = new FileUtils.File(entry.path);
+    if (typeof target.isSymlink === "function" && target.isSymlink()) {
+      throw agentError("symlink_rejected", "Refusing symlink download artifact");
+    }
+    target.normalize();
+    if (!target.path.startsWith(base.path + "/")) {
+      throw agentError("path_outside_root", "Download file lies outside session download directory");
+    }
+    const cap = Math.min(524288, Math.max(1, Math.floor(Number(max_bytes) || 65536)));
+    const stat = await IOUtils.stat(target.path);
+    const raw = await IOUtils.read(target.path, { maxBytes: cap });
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(raw);
+    return {
+      id: entry.id,
+      filename: entry.filename,
+      mime: entry.mime,
+      text,
+      truncated: Number(stat.size) > raw.byteLength,
+      bytes: Number(stat.size) || raw.byteLength,
+    };
+  },
+
+  async _writePrivateFileAtomic(filePath, bytes) {
+    const parent = typeof PathUtils?.parent === "function" ? PathUtils.parent(filePath) : "";
+    const leaf = typeof PathUtils?.filename === "function" ? PathUtils.filename(filePath) : "agent";
+    let tmpPath;
+    if (typeof IOUtils.createUniqueFile === "function" && parent) {
+      tmpPath = await IOUtils.createUniqueFile(parent, `.${leaf}.tmp`, 0o600);
+      await IOUtils.write(tmpPath, bytes);
+    } else {
+      tmpPath = `${filePath}.tmp-${randomHexToken(6)}`;
+      await IOUtils.write(tmpPath, bytes);
+      try { await IOUtils.setPermissions(tmpPath, 0o600); } catch {}
+    }
+    try {
+      if (typeof IOUtils.move === "function") {
+        await IOUtils.move(tmpPath, filePath);
+      } else {
+        await IOUtils.write(filePath, bytes);
+        try { await IOUtils.remove?.(tmpPath, { ignoreAbsent: true }); } catch {}
+      }
+      try { await IOUtils.setPermissions(filePath, 0o600); } catch {}
+    } catch (ex) {
+      try { await IOUtils.remove?.(tmpPath, { ignoreAbsent: true }); } catch {}
+      throw ex;
+    }
+  },
+
+  async _persistSessionRegistry() {
+    if (typeof PathUtils === "undefined" || !PathUtils.profileDir || typeof IOUtils === "undefined") {
+      return;
+    }
+    const filePath = PathUtils.join(PathUtils.profileDir, "agent-sessions.json");
+    const entries = [];
+    for (const s of this._sessions.values()) {
+      if (["stopped", "taken-over"].includes(s.status) || s.expiresAt <= Date.now()) {
+        continue;
+      }
+      entries.push({
+        id: s.id,
+        brandUuid: s.brandUuid,
+        brandName: s.brandName,
+        tokenHash: sha256HexString(s.token),
+        clientName: s.clientName,
+        clientId: s.clientId,
+        purpose: s.purpose,
+        createdAt: s.createdAt,
+        idleTtlMs: s.idleTtlMs,
+        expiresAt: s.expiresAt,
+        hardExpiresAt: s.hardExpiresAt,
+        orphanGraceS: s.orphanGraceS,
+        allowedOrigins: Array.isArray(s.allowedOrigins) ? [...s.allowedOrigins] : [],
+        requestedNarrowOrigins: Boolean(s.requestedNarrowOrigins),
+        dialogPolicy: s.dialogPolicy ?? null,
+        overrides: s.overrides ?? null,
+        trace: Boolean(s.trace),
+        onErrorScreenshot: Boolean(s.onErrorScreenshot),
+        tabs: Array.from(s.tabs.values(), t => ({
+          tab_id: t.id,
+          url: t.browser?.currentURI?.spec ?? t.url ?? "",
+        })),
+      });
+    }
+    const payload = new TextEncoder().encode(JSON.stringify({ schema_version: 1, sessions: entries }, null, 2) + "\n");
+    try {
+      await this._writePrivateFileAtomic(filePath, payload);
+    } catch {}
+  },
+
+  async _loadRecoveredSessions() {
+    if (typeof PathUtils === "undefined" || !PathUtils.profileDir || typeof IOUtils === "undefined") {
+      return;
+    }
+    const filePath = PathUtils.join(PathUtils.profileDir, "agent-sessions.json");
+    try {
+      const raw = await IOUtils.read(filePath, { maxBytes: 2 * 1024 * 1024 });
+      const parsed = JSON.parse(new TextDecoder("utf-8").decode(raw));
+      const now = Date.now();
+      for (const entry of parsed?.sessions ?? []) {
+        if (entry?.id && entry.tokenHash && entry.brandUuid && Number(entry.expiresAt) > now) {
+          this._recoveredSessions.set(String(entry.id), entry);
+        }
+      }
+    } catch {}
+  },
+
+  async _getOrCreateSessionCookieKey() {
+    if (this._sessionCookieKey) {
+      return this._sessionCookieKey;
+    }
+    if (typeof crypto === "undefined" || !crypto?.subtle) {
+      return null;
+    }
+    const keyPath = PathUtils.join(PathUtils.profileDir, "agent-session-cookies.key");
+    let rawKey = null;
+    try {
+      const existing = await IOUtils.read(keyPath, { maxBytes: 64 });
+      if (existing.byteLength === 32) {
+        rawKey = existing;
+      }
+    } catch {}
+    if (!rawKey) {
+      rawKey = new Uint8Array(32);
+      crypto.getRandomValues(rawKey);
+      await this._writePrivateFileAtomic(keyPath, rawKey);
+    }
+    this._sessionCookieKey = await crypto.subtle.importKey(
+      "raw",
+      rawKey,
+      { name: "AES-GCM" },
+      false,
+      ["encrypt", "decrypt"],
+    );
+    return this._sessionCookieKey;
+  },
+
+  _onCookieChanged(subject) {
+    try {
+      const notification = subject?.QueryInterface?.(Ci.nsICookieNotification) ?? subject;
+      const cookie = notification?.cookie;
+      const uci = numberOrZero(cookie?.originAttributes?.userContextId);
+      if (!uci || !cookie?.isSession) {
+        return;
+      }
+      const brand = BrandCatalog.getCachedBrandByContextId(uci);
+      if (!brand?.persistSessionCookies) {
+        return;
+      }
+      this._scheduleCookieFlush(brand.uuid);
+    } catch {}
+  },
+
+  _scheduleCookieFlush(brandUuid) {
+    if (this._cookieFlushTimers.has(brandUuid)) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this._cookieFlushTimers.delete(brandUuid);
+      this._flushBrandSessionCookies(brandUuid).catch(() => {});
+    }, 1000);
+    this._cookieFlushTimers.set(brandUuid, timer);
+  },
+
+  async _flushAllPersistedSessionCookies() {
+    for (const [uuid, timer] of this._cookieFlushTimers.entries()) {
+      clearTimeout(timer);
+      this._cookieFlushTimers.delete(uuid);
+      await this._flushBrandSessionCookies(uuid).catch(() => {});
+    }
+    for (const brand of BrandCatalog.getCachedBrands?.() ?? []) {
+      if (brand?.persistSessionCookies) {
+        await this._flushBrandSessionCookies(brand.uuid).catch(() => {});
+      }
+    }
+  },
+
+  async _flushBrandSessionCookies(brandUuid) {
+    const brand = BrandCatalog.getCachedBrand(brandUuid);
+    if (!brand?.persistSessionCookies || typeof Services?.cookies?.getCookiesWithOriginAttributes !== "function") {
+      return 0;
+    }
+    const key = await this._getOrCreateSessionCookieKey();
+    if (!key) {
+      return 0;
+    }
+    const cookies = [];
+    for (const c of Services.cookies.getCookiesWithOriginAttributes(JSON.stringify({ userContextId: Number(brand.userContextId) }))) {
+      if (!c.isSession) continue;
+      cookies.push({
+        host: c.host,
+        path: c.path,
+        name: c.name,
+        value: c.value,
+        isSecure: Boolean(c.isSecure),
+        isHttpOnly: Boolean(c.isHttpOnly),
+        isSession: true,
+        sameSite: c.sameSite,
+      });
+    }
+    const storeDir = PathUtils.join(PathUtils.profileDir, "agent-session-cookies");
+    await IOUtils.makeDirectory(storeDir, { ignoreExisting: true, permissions: 0o700 });
+    const iv = new Uint8Array(12);
+    crypto.getRandomValues(iv);
+    const plaintext = new TextEncoder().encode(JSON.stringify({ schema_version: 1, cookies }));
+    const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext));
+    const envelope = new Uint8Array(12 + ciphertext.byteLength);
+    envelope.set(iv, 0);
+    envelope.set(ciphertext, 12);
+    const dest = PathUtils.join(storeDir, `${brand.uuid}.enc`);
+    await this._writePrivateFileAtomic(dest, envelope);
+    return cookies.length;
+  },
+
+  async _restoreAllPersistedSessionCookies() {
+    if (typeof PathUtils === "undefined" || !PathUtils.profileDir || typeof Services?.cookies?.add !== "function") {
+      return 0;
+    }
+    let restored = 0;
+    const brands = (BrandCatalog.getCachedBrands?.() ?? []).filter(b => b?.persistSessionCookies);
+    if (!brands.length) {
+      return 0;
+    }
+    const key = await this._getOrCreateSessionCookieKey();
+    if (!key) {
+      return 0;
+    }
+    const storeDir = PathUtils.join(PathUtils.profileDir, "agent-session-cookies");
+    for (const brand of brands) {
+      if (lazy.BrandRouter?.isContextBlocked?.(brand.userContextId)) {
+        continue;
+      }
+      const src = PathUtils.join(storeDir, `${brand.uuid}.enc`);
+      try {
+        const envelope = await IOUtils.read(src, { maxBytes: 10 * 1024 * 1024 });
+        if (envelope.byteLength <= 12) continue;
+        const iv = envelope.subarray(0, 12);
+        const ciphertext = envelope.subarray(12);
+        const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
+        const parsed = JSON.parse(new TextDecoder("utf-8").decode(plainBuf));
+        const attrs = { userContextId: Number(brand.userContextId) };
+        for (const raw of parsed?.cookies ?? []) {
+          const c = normalizeCookieRecord(raw);
+          if (!c) continue;
+          Services.cookies.add(
+            c.host,
+            c.path,
+            c.name,
+            c.value,
+            c.isSecure,
+            c.isHttpOnly,
+            true,
+            Date.now() + 24 * 3600 * 1000,
+            attrs,
+            c.sameSite,
+            c.isSecure ? 2 : 1,
+          );
+          restored++;
+        }
+      } catch {}
+    }
+    return restored;
+  },
+
+  _scheduleDailyCatalogBackup() {
+    if (this._dailyBackupTimer) {
+      clearTimeout(this._dailyBackupTimer);
+      this._dailyBackupTimer = null;
+    }
+    const run = () => {
+      try {
+        this._admin()?.rotateDailyCatalogBackup?.(7)?.catch?.(() => {});
+      } catch {}
+      this._dailyBackupTimer = setTimeout(run, 24 * 3600 * 1000);
+    };
+    run();
+  },
+
+  async _maybeAttachErrorScreenshot(session, method, params) {
+    if (!params?.tab_id || !session.tabs.has(String(params.tab_id))) {
+      return null;
+    }
+    const safeMethod = String(method ?? "err").replace(/[^a-zA-Z0-9_-]/gu, "_");
+    const filename = `traces/err-${Date.now()}-${safeMethod}.jpg`;
+    const shot = await this.capturePageScreenshot(session, {
+      tab_id: params.tab_id,
+      format: "jpeg",
+      quality: 0.65,
+      max_width: 800,
+      save_to: "download_root",
+      filename,
+    });
+    return shot?.path ?? null;
+  },
+
+  async _recordTraceAction(session, rawEvent) {
+    const clean = sanitizeTraceEvent(rawEvent);
+    const tracePath = await this._resolveConfinedArtifactPath(session, "traces/trace.jsonl", "traces/trace.jsonl");
+    const line = new TextEncoder().encode(JSON.stringify(clean) + "\n");
+    // Ensure initial file creation happens with 0600 permissions before appending.
+    let exists = false;
+    try {
+      await IOUtils.stat(tracePath);
+      exists = true;
+    } catch {}
+    if (!exists) {
+      await this._writePrivateFileAtomic(tracePath, line);
+    } else {
+      await IOUtils.write(tracePath, line, { mode: "appendOrCreate" });
+      try {
+        await IOUtils.setPermissions(tracePath, 0o600);
+      } catch {}
+    }
+    return tracePath;
+  },
+
   async stopAllSessions() {
     await Promise.all([...this._sessions.values()].map(session => this._stopSession(session)));
   },
@@ -5768,11 +6700,25 @@ export const BrandAgentManager = {
         "brandbrowser-agent-webauthn",
         "brandbrowser-agent-auth",
         "brandbrowser-agent-blocked-action",
+        "cookie-changed",
+        "quit-application-granted",
       ]) {
         try {
           Services.obs.removeObserver(this, topic);
         } catch (ex) {}
       }
+    }
+    if (this._dailyBackupTimer) {
+      clearTimeout(this._dailyBackupTimer);
+      this._dailyBackupTimer = null;
+    }
+    await this._flushAllPersistedSessionCookies().catch(() => {});
+    if (this._downloadsList && this._downloadsView) {
+      try {
+        await this._downloadsList.removeView(this._downloadsView);
+      } catch {}
+      this._downloadsList = null;
+      this._downloadsView = null;
     }
     for (const h of this._handoffs.values()) {
       clearTimeout(h.timer);

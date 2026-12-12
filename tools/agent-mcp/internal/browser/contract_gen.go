@@ -934,6 +934,7 @@ var GeneratedTools = []Tool{
 				"height": {Type: "integer", Description: "Viewport height in CSS pixels."},
 			}, Required: []string{"width", "height"}},
 			"device": {Type: "string", Description: "Optional viewport and user-agent preset.", Enum: []string{"desktop", "mobile"}},
+			"user_agent": {Type: "string", Description: "Optional User-Agent string override for this session."},
 			"trace": {Type: "boolean", Description: "Record action trace, compact snapshots, and error screenshots to download_root/traces/."},
 			"on_error_screenshot": {Type: "boolean", Description: "Attach a compact JPEG screenshot path whenever an action fails."},
 		},

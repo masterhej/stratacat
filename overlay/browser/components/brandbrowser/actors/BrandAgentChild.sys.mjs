@@ -15,6 +15,10 @@ import {
   sliceExtractText,
   validateDirectInputValue,
 } from "resource:///modules/brandbrowser/core/BrandAgentSnapshot.mjs";
+import {
+  scrubSensitiveStringsFromValue,
+  truncateEvalResult,
+} from "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs";
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 
 let contentPolicyRegistered = false;
@@ -998,6 +1002,8 @@ export class BrandAgentChild extends JSWindowActorChild {
         return this.findElements(args);
       case "BrandAgent:ScrollDimensions":
         return this.scrollDimensions();
+      case "BrandAgent:EvaluateScript":
+        return this.evaluateScript(args);
       case "BrandAgent:BindFrameElement":
         return this.bindFrameElement(args);
       case "BrandAgent:ReleaseInput":
@@ -2607,6 +2613,136 @@ export class BrandAgentChild extends JSWindowActorChild {
       this._refs.set(expectedSnapshotGen, genMap);
     }
     return this._refFor(element, frameIndex, elementIndex, expectedSnapshotGen, genMap, leaseEpoch);
+  }
+
+  async evaluateScript({
+    expression = "",
+    args = null,
+    world = "isolated",
+    timeout_ms = 5000,
+    max_result_bytes = 20000,
+    expectedSnapshotGen = 0,
+    leaseEpoch = 0,
+  } = {}) {
+    ensureRefState(this, leaseEpoch);
+    const win = this.win;
+    const doc = win?.document;
+    if (!win || !doc) {
+      return { outcome: "navigated", detail: "document unavailable" };
+    }
+    const expr = String(expression ?? "").trim();
+    if (!expr) {
+      return { outcome: "invalid_params", detail: "expression is required" };
+    }
+    let resolvedEl = null;
+    if (args && typeof args === "object" && args.ref) {
+      const resolved = this.resolveRef(args.ref, { expectedSnapshotGen, leaseEpoch });
+      if (!resolved.element) {
+        return { outcome: "stale_ref" };
+      }
+      resolvedEl = resolved.element;
+    }
+
+    const collectSensitiveSecrets = () => {
+      const secrets = [];
+      try {
+        this._walkElements(doc.documentElement ?? doc.body, el => {
+          if (sensitiveKindFor(el)) {
+            const val = inputValue(el);
+            if (val && val.length >= 3) {
+              secrets.push(val);
+            }
+          }
+          return false;
+        });
+      } catch {}
+      return secrets;
+    };
+
+    // Snapshot sensitive field values BEFORE evaluation so an expression cannot
+    // read el.value, clear el.value = "", and evade post-eval scrubbing.
+    const preSecrets = collectSensitiveSecrets();
+
+    const timeoutMs = clamp(Math.floor(Number(timeout_ms) || 5000), 50, 30000);
+    const usePageWorld = world === "page";
+    let timer = null;
+    try {
+      const execPromise = (async () => {
+        // Serialize inside the unprivileged sandbox/content realm so untrusted
+        // page getters and Proxy traps never execute inside chrome code.
+        const safeSerializeSnippet = `
+          const __scVal = await (async function(args, el) {
+            return (
+${expr}
+            );
+          })(__stratacatArgs, __stratacatEl);
+          const __scSeen = new WeakSet();
+          const __scJson = JSON.stringify(__scVal, (k, v) => {
+            if (typeof v === "bigint") return v.toString();
+            if (typeof v === "object" && v !== null) {
+              if (__scSeen.has(v)) return "[Circular]";
+              __scSeen.add(v);
+            }
+            return v;
+          });
+          return __scJson === undefined ? "null" : __scJson;
+        `;
+        if (typeof Cu !== "undefined" && typeof Cu?.Sandbox === "function" && typeof Cu?.evalInSandbox === "function") {
+          const principal = doc.nodePrincipal ?? win;
+          const sandbox = Cu.Sandbox(principal, {
+            sandboxPrototype: usePageWorld ? (win.wrappedJSObject ?? win) : win,
+            wantXrays: !usePageWorld,
+            wantComponents: false,
+            wantExportHelpers: false,
+          });
+          sandbox.__stratacatArgs = Cu.cloneInto(args ?? {}, sandbox);
+          sandbox.__stratacatEl = resolvedEl ? (usePageWorld ? (resolvedEl.wrappedJSObject ?? resolvedEl) : resolvedEl) : null;
+          const wrappedCode = `(async () => { ${safeSerializeSnippet} })()`;
+          const jsonText = await Cu.evalInSandbox(wrappedCode, sandbox, "latest", "stratacat-agent-eval", 1);
+          return typeof jsonText === "string" ? JSON.parse(jsonText) : null;
+        }
+        // Fallback for pure Node/VM unit tests without XPCOM Cu.Sandbox.
+        const targetWin = usePageWorld ? (win.wrappedJSObject ?? win) : win;
+        const fn = new Function(
+          "window",
+          "document",
+          "__stratacatArgs",
+          "__stratacatEl",
+          `return (async () => { ${safeSerializeSnippet} })();`,
+        );
+        const jsonText = await fn(targetWin, targetWin.document, args ?? {}, resolvedEl);
+        return typeof jsonText === "string" ? JSON.parse(jsonText) : null;
+      })();
+
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Evaluation timed out after ${timeoutMs}ms`);
+          err.isEvalTimeout = true;
+          reject(err);
+        }, timeoutMs);
+      });
+
+      const rawValue = await Promise.race([execPromise, timeoutPromise]);
+      const secrets = Array.from(new Set([...preSecrets, ...collectSensitiveSecrets()]));
+      const scrubbed = scrubSensitiveStringsFromValue(rawValue, secrets);
+      const bounded = truncateEvalResult(scrubbed, max_result_bytes);
+      return {
+        outcome: "done",
+        value: bounded.value,
+        truncated: Boolean(bounded.truncated),
+      };
+    } catch (ex) {
+      if (ex?.isEvalTimeout) {
+        return { outcome: "timeout", detail: ex.message };
+      }
+      const secrets = Array.from(new Set([...preSecrets, ...collectSensitiveSecrets()]));
+      const safeDetail = scrubSensitiveStringsFromValue(String(ex?.message ?? ex), secrets);
+      return { outcome: "eval_failed", detail: String(safeDetail).slice(0, 500) };
+    } finally {
+      if (timer != null) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   scrollDimensions() {

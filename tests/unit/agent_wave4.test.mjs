@@ -217,7 +217,7 @@ test("authorizeRpcCall enforces strict 3-tier + client ACL scopes (#16)", () => 
     "unauthorized",
   );
 
-  // Management scope requires managementEnabled === true.
+  // Management scope requires managementEnabled === true (#16, errors.json).
   assert.equal(
     authorizeRpcCall({
       authenticated: true,
@@ -226,7 +226,7 @@ test("authorizeRpcCall enforces strict 3-tier + client ACL scopes (#16)", () => 
       method: "audit.query",
       methodMeta: METHOD_META["audit.query"],
     }).agentCode,
-    "unauthorized_scope",
+    "management_disabled",
   );
   assert.equal(
     authorizeRpcCall({
@@ -557,6 +557,6 @@ test("BrandAgentServer enforces #16 bootstrap isolation, strips session_token, a
   prefs["stratacat.agent.management.enabled"] = false;
   await assert.rejects(
     () => mgmtConn._dispatchAuthenticated({ id: 7, method: "input.click", params: { session_id: "sess-1" } }),
-    err => err.agentCode === "unauthorized_scope",
+    err => err.agentCode === "management_disabled",
   );
 });

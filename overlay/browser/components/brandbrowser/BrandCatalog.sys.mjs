@@ -357,6 +357,16 @@ function normalizeExtraAgentPolicy(raw = {}) {
   const defaultTtlRaw = Number(src.defaultTtlS ?? src.default_ttl_s ?? 600);
   const defaultTtlS = Number.isInteger(defaultTtlRaw) ? Math.min(28800, Math.max(30, defaultTtlRaw)) : 600;
   const persistSessionCookies = src.persistSessionCookies === true || src.persist_session_cookies === true;
+  const rawLocale = src.locale && typeof src.locale === "object" && !Array.isArray(src.locale) ? src.locale : null;
+  const locale = rawLocale
+    ? Object.freeze({
+        ...(rawLocale.timezone ? { timezone: String(rawLocale.timezone) } : {}),
+        ...(rawLocale.accept_language || rawLocale.acceptLanguage
+          ? { accept_language: String(rawLocale.accept_language ?? rawLocale.acceptLanguage) }
+          : {}),
+        ...(rawLocale.geo && typeof rawLocale.geo === "object" ? { geo: Object.freeze({ ...rawLocale.geo }) } : {}),
+      })
+    : null;
   return Object.freeze({
     frameOrigins: Object.freeze(frameOrigins),
     allowKnownEmbeds,
@@ -365,6 +375,7 @@ function normalizeExtraAgentPolicy(raw = {}) {
     maxSessions,
     defaultTtlS,
     persistSessionCookies,
+    locale,
   });
 }
 
@@ -396,6 +407,7 @@ async function writeAgentPolicy(db, uuid, agentAllowed, allowedOrigins, updatedA
         maxSessions: policyObj.maxSessions,
         defaultTtlS: policyObj.defaultTtlS,
         persistSessionCookies: policyObj.persistSessionCookies,
+        ...(policyObj.locale ? { locale: policyObj.locale } : {}),
       }),
       time: updatedAt,
     },
@@ -440,6 +452,7 @@ function rowBrand(row) {
     maxSessions: extraPolicy.maxSessions,
     defaultTtlS: extraPolicy.defaultTtlS,
     persistSessionCookies: extraPolicy.persistSessionCookies,
+    localeDefaults: extraPolicy.locale,
   };
 }
 
@@ -1024,12 +1037,39 @@ export const BrandCatalog = {
   },
 
   _privacyOverrideEntries(updatedUuid, updatedSettings) {
-    return this.getCachedBrands().map(brand => ({
-      userContextId: brand.userContextId,
-      settings: computeEffectiveBrandPrivacy(
-        brand.uuid === updatedUuid ? updatedSettings : brand.privacy, brand.route, brand.vpnProvenance,
-      ),
-    }));
+    return this.getCachedBrands().map(brand => {
+      let basePrivacy = brand.uuid === updatedUuid ? updatedSettings : brand.privacy;
+      const transientGeo = this._transientGeoOverrides?.get?.(brand.uuid);
+      if (transientGeo) {
+        basePrivacy = {
+          ...(basePrivacy ?? {}),
+          geoSpoofEnabled: true,
+          geoSpoofLatitude: transientGeo.latitude,
+          geoSpoofLongitude: transientGeo.longitude,
+          geoSpoofAccuracy: transientGeo.accuracy ?? 25,
+        };
+      }
+      return {
+        userContextId: brand.userContextId,
+        settings: computeEffectiveBrandPrivacy(basePrivacy, brand.route, brand.vpnProvenance),
+      };
+    });
+  },
+
+  setTransientGeoOverride(uuid, geo = null) {
+    if (!this._transientGeoOverrides) {
+      this._transientGeoOverrides = new Map();
+    }
+    if (geo && Number.isFinite(geo.latitude) && Number.isFinite(geo.longitude)) {
+      this._transientGeoOverrides.set(String(uuid), {
+        latitude: Number(geo.latitude),
+        longitude: Number(geo.longitude),
+        accuracy: Number(geo.accuracy ?? 25),
+      });
+    } else {
+      this._transientGeoOverrides.delete(String(uuid));
+    }
+    this.syncPrivacyOverrides();
   },
 
   syncPrivacyOverrides(entries = this._privacyOverrideEntries(), json = serializeBrandPrivacyOverrides(entries)) {
@@ -1340,6 +1380,7 @@ export const BrandCatalog = {
           maxSessions: brand.maxSessions ?? old?.maxSessions,
           defaultTtlS: brand.defaultTtlS ?? old?.defaultTtlS,
           persistSessionCookies: brand.persistSessionCookies ?? old?.persistSessionCookies,
+          locale: brand.localeDefaults ?? old?.localeDefaults ?? null,
         });
         if (old && draft.socialTemplates !== undefined) {
           const retained = new Set((brand.socialTemplates ?? []).map(template => template.id));
@@ -1472,6 +1513,7 @@ export const BrandCatalog = {
         maxSessions: brand.maxSessions ?? 4,
         defaultTtlS: brand.defaultTtlS ?? 600,
         persistSessionCookies: brand.persistSessionCookies === true,
+        locale: brand.localeDefaults ?? null,
       };
     });
   },
@@ -1496,8 +1538,12 @@ export const BrandCatalog = {
         maxSessions: policy.maxSessions ?? policy.max_sessions ?? brand.maxSessions,
         defaultTtlS: policy.defaultTtlS ?? policy.default_ttl_s ?? brand.defaultTtlS,
         persistSessionCookies: policy.persistSessionCookies ?? policy.persist_session_cookies ?? brand.persistSessionCookies,
+        locale: policy.locale === undefined ? brand.localeDefaults : policy.locale,
       });
       await writeAgentPolicy(this._db, brand.uuid, agentAllowed, allowedOrigins, Date.now(), extraPolicy);
+      try {
+        await this._db.execute("PRAGMA wal_checkpoint(PASSIVE)");
+      } catch {}
       await this._refresh();
       this.notifyListeners("brands");
       return {
@@ -1510,6 +1556,7 @@ export const BrandCatalog = {
         maxSessions: extraPolicy.maxSessions,
         defaultTtlS: extraPolicy.defaultTtlS,
         persistSessionCookies: extraPolicy.persistSessionCookies,
+        locale: extraPolicy.locale,
       };
     });
   },
@@ -1540,6 +1587,85 @@ export const BrandCatalog = {
       );
       await this._db.execute("VACUUM INTO :path", { path });
       return path;
+    });
+  },
+  checkpointCatalog() {
+    return this._run(async () => {
+      try {
+        await this._db.execute("PRAGMA wal_checkpoint(PASSIVE)");
+      } catch {}
+      return true;
+    });
+  },
+  restoreCatalogFromFile(sourcePath) {
+    return this._run(async () => {
+      // Validate candidate SQLite backup read-only before replacing live catalog.
+      let probe = null;
+      try {
+        probe = await Sqlite.openConnection({ path: sourcePath, readOnly: true });
+        const check = await probe.execute("PRAGMA integrity_check");
+        const integrity = check?.[0]?.getResultByName("integrity_check");
+        if (integrity !== "ok") {
+          throw new Error(`Backup SQLite integrity_check failed: ${integrity ?? "unknown"}`);
+        }
+        const tables = await probe.execute(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name='brands'",
+        );
+        if (!tables?.length) {
+          throw new Error("Backup SQLite database is missing required 'brands' table");
+        }
+      } finally {
+        if (probe) {
+          try {
+            await probe.close();
+          } catch {}
+        }
+      }
+
+      const dbPath = this.databasePath;
+      if (this._db) {
+        await this._db.close();
+        this._db = null;
+      }
+      for (const suffix of ["-wal", "-shm"]) {
+        try {
+          await IOUtils.remove(dbPath + suffix, { ignoreAbsent: true });
+        } catch {}
+      }
+      await IOUtils.copy(sourcePath, dbPath);
+      this._privacyByBrand.clear();
+      this._retiredContextIds = new Set();
+      this._db = await Sqlite.openConnection({ path: dbPath, sharedMemoryCache: false });
+      await this._db.execute("PRAGMA journal_mode=WAL");
+      await this._db.execute("PRAGMA foreign_keys=ON");
+      await this._db.execute("PRAGMA synchronous=FULL");
+      await this._db.execute("PRAGMA wal_autocheckpoint=64");
+      await this._db.execute("PRAGMA journal_size_limit=2097152");
+      const retired = await this._db.execute(
+        "SELECT user_context_id FROM tombstones WHERE user_context_id IS NOT NULL",
+      );
+      this._retiredContextIds = new Set(numericUserContextIds(
+        retired.map(row => row.getResultByName("user_context_id")),
+      ));
+      for (const row of await this._db.execute("SELECT brand_uuid, settings_json FROM brand_privacy")) {
+        const uuid = row.getResultByName("brand_uuid");
+        try {
+          const stored = JSON.parse(row.getResultByName("settings_json"));
+          this._privacyByBrand.set(uuid, Object.freeze(normalizeBrandPrivacy(stored)));
+        } catch {}
+      }
+      await this._refresh();
+      for (const brand of this._brandCache.values()) {
+        if (!this.isContextIdRetiredCached(brand.userContextId)) {
+          this._ensureIdentity(brand);
+        }
+      }
+      try {
+        await this._flushIdentityService(lazy.ContextualIdentityService);
+      } catch {}
+      this.syncPrivacyOverrides();
+      this.notifyListeners("brands");
+      return true;
     });
   },
 

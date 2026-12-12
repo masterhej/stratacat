@@ -203,6 +203,49 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return flag.ErrHelp
 		}
 		name, args = name+" "+args[0], args[1:]
+	} else if name == "downloads" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent downloads list|read"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent downloads list|read [flags]")
+			return flag.ErrHelp
+		}
+		name, args = name+" "+args[0], args[1:]
+	} else if name == "brand" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent brand create|apply|update|clone|delete|export|import|policy|cookies|storage"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent brand create|apply|update|clone|delete|export|import|policy|cookies|storage [flags]")
+			return flag.ErrHelp
+		}
+		sub := args[0]
+		rest := args[1:]
+		if (sub == "policy" || sub == "cookies" || sub == "storage") && len(rest) > 0 {
+			sub = sub + " " + rest[0]
+			rest = rest[1:]
+		}
+		return runBrandCommand(ctx, sub, rest, o, out, seenTokens)
+	} else if name == "catalog" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent catalog backup|restore"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent catalog backup|restore [flags]")
+			return flag.ErrHelp
+		}
+		return runCatalogCommand(ctx, args[0], args[1:], o, out, seenTokens)
+	} else if name == "audit" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent audit query"))
+		}
+		return runAuditCommand(ctx, args[0], args[1:], o, out, seenTokens)
+	} else if name == "trace" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent trace view <trace.jsonl|dir>"))
+		}
+		return runTraceCommand(args[0], args[1:], o, out)
 	} else if name == "handoff" && len(args) > 0 &&
 		(args[0] == "request" || args[0] == "status" || args[0] == "wait" || args[0] == "complete") {
 		name, args = name+" "+args[0], args[1:]
@@ -621,9 +664,11 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage: stratacat-agent [options] command [arguments]
 Commands:
   mcp, discover, doctor, health, info, version, stage-file
-  brands, session start|attach|status|heartbeat|renew|stop|force-stop|list|forget
+  brands, brand create|apply|update|clone|delete|export|import|policy|cookies|storage
+  catalog backup|restore, audit query, trace view
+  session start|attach|status|heartbeat|renew|stop|force-stop|list|forget
   events, lock, tabs, open, claim, close, release, navigate
-  snapshot, find, extract, fetch, screenshot, save-pdf
+  snapshot, find, extract, fetch, screenshot, save-pdf, eval, downloads list|read
   click, hover, drag, scroll, fill, fill-http-auth, insert, press, select, batch, upload
   wait, dialog, network log|capture|body, console, handoff
 

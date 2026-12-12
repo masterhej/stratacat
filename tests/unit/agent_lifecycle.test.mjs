@@ -142,6 +142,7 @@ async function loadAgentManagerHarness() {
   const lifecycleMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs");
   const observersMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentObservers.mjs");
   const authLogicMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs");
+  const adminLogicMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs");
   const schemaMod = await import("../../overlay/browser/components/brandbrowser/core/BrandSchema.mjs");
 
   const brands = new Map([
@@ -302,13 +303,16 @@ async function loadAgentManagerHarness() {
     },
     BrandTunnelManager: { getTunnelStatus: () => "connected" },
     FileUtils: { File: class {} },
+    ensureBrandDownloadRoot: async () => "/tmp/dl",
     ensureBrandRoots: async uuid => ({ uploadRoot: brands.get(uuid)?.uploadDir ?? "", downloadRoot: "/tmp/dl" }),
+    resolveBrandDownloadRoot: () => "/tmp/dl",
     resolveBrandUploadRoot: uuid => brands.get(uuid)?.uploadDir ?? "",
     MIN_USER_CONTEXT_ID: schemaMod.MIN_USER_CONTEXT_ID,
     ...protocolMod,
     ...lifecycleMod,
     ...observersMod,
     ...authLogicMod,
+    ...adminLogicMod,
   });
 
   const stripped = source

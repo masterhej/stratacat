@@ -33,6 +33,7 @@ export function computeSessionTimings({
   now = Date.now(),
   ttlMs = null,
   ttlS = null,
+  hardTtlS = null,
   orphanGraceS = DEFAULT_ORPHAN_GRACE_S,
 } = {}) {
   const requestedMs = ttlMs != null
@@ -46,7 +47,14 @@ export function computeSessionTimings({
     1000,
     MAX_SESSION_TTL_MS,
   );
-  const hardExpiresAt = now + MAX_SESSION_TTL_MS;
+  const requestedHardMs = hardTtlS != null ? Number(hardTtlS) * 1000 : MAX_SESSION_TTL_MS;
+  const hardTtlMs = clampInt(
+    Number.isFinite(requestedHardMs) && requestedHardMs > 0 ? requestedHardMs : MAX_SESSION_TTL_MS,
+    MAX_SESSION_TTL_MS,
+    idleTtlMs,
+    MAX_SESSION_TTL_MS,
+  );
+  const hardExpiresAt = now + hardTtlMs;
   const expiresAt = Math.min(hardExpiresAt, now + idleTtlMs);
   const graceS = clampInt(orphanGraceS, DEFAULT_ORPHAN_GRACE_S, 1, MAX_ORPHAN_GRACE_S);
   return {

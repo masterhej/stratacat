@@ -23,6 +23,7 @@ import * as Lifecycle from "../../overlay/browser/components/brandbrowser/core/B
 import * as Observers from "../../overlay/browser/components/brandbrowser/core/BrandAgentObservers.mjs";
 import * as Protocol from "../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs";
 import * as AuthLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs";
+import * as AdminLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
@@ -405,7 +406,9 @@ function loadManagerWave5Harness() {
       cleanupSession: async () => {},
     },
     BrandTunnelManager: { getTunnelStatus: () => "connected" },
-    ensureBrandRoots: async () => ({ uploadRoot: "/tmp/upload-w5" }),
+    ensureBrandDownloadRoot: async () => "/tmp/download-w5",
+    ensureBrandRoots: async () => ({ uploadRoot: "/tmp/upload-w5", downloadRoot: "/tmp/download-w5" }),
+    resolveBrandDownloadRoot: () => "/tmp/download-w5",
     resolveBrandUploadRoot: () => "/tmp/upload-w5",
     lazy: {
       BrandWindowController: {
@@ -416,6 +419,7 @@ function loadManagerWave5Harness() {
     ...Observers,
     ...Protocol,
     ...AuthLogic,
+    ...AdminLogic,
     __export: null,
   };
 
