@@ -1,5 +1,6 @@
 // Snapshot, extraction, fetch, and selector/query operations for BrandAgent content actors.
 
+import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
   isOriginAllowed,
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
@@ -362,8 +363,8 @@ export class AgentDomSnapshotAndExtract {
     const effectiveTimeout = timeout_ms != null
       ? Math.max(1, Math.min(maxBudget, Number(timeout_ms) || maxBudget))
       : maxBudget;
-    const setTimer = this.actor?._timers?.setTimeout ?? globalThis.setTimeout;
-    const clearTimer = this.actor?._timers?.clearTimeout ?? globalThis.clearTimeout;
+    const setTimer = this.actor?._timers?.setTimeout ?? setTimeout;
+    const clearTimer = this.actor?._timers?.clearTimeout ?? clearTimeout;
     const timer = setTimer(() => controller.abort(), effectiveTimeout);
     try {
       // Construct the request in this content global. Gecko supplies its principal,

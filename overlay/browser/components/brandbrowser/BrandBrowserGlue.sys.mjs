@@ -91,9 +91,15 @@ function disableBrowserBackupWhenUnattended(branch) {
       !environmentFlag("BRANDBROWSER_ENABLE_AGENT")) {
     return;
   }
-  const pref = "browser.backup.enabled";
-  if (!Services.prefs.prefIsLocked(pref) && !Services.prefs.prefHasUserValue(pref)) {
-    branch.setBoolPref(pref, false);
+  for (const pref of [
+    "browser.backup.enabled",
+    "browser.backup.archive.enabled",
+    "browser.backup.restore.enabled",
+    "browser.backup.scheduled.enabled",
+  ]) {
+    if (!Services.prefs.prefIsLocked(pref) && !Services.prefs.prefHasUserValue(pref)) {
+      branch.setBoolPref(pref, false);
+    }
   }
 }
 

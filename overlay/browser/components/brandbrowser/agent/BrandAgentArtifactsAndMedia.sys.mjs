@@ -208,10 +208,15 @@ export class BrandAgentArtifactsAndMedia {
     const sessionDir = await this.ensureSessionDownloadDir(session);
     let basePath;
     try {
-      const base = new FileUtils.File(sessionDir);
-      if (typeof base.isSymlink === "function" && base.isSymlink()) {
-        throw agentError("path_outside_root", "Session download directory cannot be a symlink");
+      try {
+        assertNotSymlink(sessionDir, "artifact", { checkParents: false });
+      } catch (symErr) {
+        if (symErr?.agentCode === "symlink_rejected") {
+          throw agentError("path_outside_root", "Session download directory cannot be a symlink");
+        }
+        throw symErr;
       }
+      const base = new FileUtils.File(sessionDir);
       base.normalize?.();
       basePath = base.path || sessionDir;
     } catch (ex) {
@@ -223,15 +228,24 @@ export class BrandAgentArtifactsAndMedia {
 
     const assertInsideBase = (candidatePath, { rejectSymlink = true } = {}) => {
       try {
-        const f = new FileUtils.File(candidatePath);
-        if (rejectSymlink && typeof f.isSymlink === "function" && f.isSymlink()) {
-          throw agentError("path_outside_root", "Symlinks are not permitted inside artifact paths");
+        if (rejectSymlink) {
+          try {
+            assertNotSymlink(candidatePath, "artifact", { checkParents: false });
+          } catch (symErr) {
+            if (symErr?.agentCode === "symlink_rejected") {
+              throw agentError("path_outside_root", "Symlinks are not permitted inside artifact paths");
+            }
+            throw symErr;
+          }
         }
+        const f = new FileUtils.File(candidatePath);
         if (typeof f.exists === "function" ? f.exists() : true) {
           f.normalize?.();
           if (f.path && !isPathWithinRoot(basePath, f.path, { allowEqual: true })) {
             throw agentError("path_outside_root", "Resolved artifact path escapes download_root");
           }
+        } else if (!isPathWithinRoot(basePath, candidatePath, { allowEqual: true })) {
+          throw agentError("path_outside_root", "Artifact path escapes download_root");
         }
       } catch (ex) {
         if (ex?.agentCode) {
@@ -524,6 +538,92 @@ export class BrandAgentArtifactsAndMedia {
     if (!pss) {
       throw agentError("pdf_unavailable", "Print settings service is unavailable");
     }
+    const settings = pss.createNewPrintSettings();
+    settings.isInitializedFromPrinter = true;
+    settings.isInitializedFromPrefs = true;
+    settings.outputFormat = Ci.nsIPrintSettings.kOutputFormatPDF;
+    settings.printerName = "stratacat-agent";
+    settings.printSilent = true;
+    if (Ci?.nsIPrintSettings?.kPaperSizeInches !== undefined) {
+      settings.paperSizeUnit = Ci.nsIPrintSettings.kPaperSizeInches;
+    }
+    settings.paperWidth = 8.5;
+    settings.paperHeight = 11.0;
+    settings.usePageRuleSizeAsPaperSize = true;
+    settings.marginTop = 0.4;
+    settings.marginBottom = 0.4;
+    settings.marginLeft = 0.4;
+    settings.marginRight = 0.4;
+    settings.printBGColors = Boolean(print_backgrounds);
+    settings.printBGImages = Boolean(print_backgrounds);
+    settings.scaling = 1.0;
+    settings.shrinkToFit = true;
+    settings.headerStrCenter = "";
+    settings.headerStrLeft = "";
+    settings.headerStrRight = "";
+    settings.footerStrCenter = "";
+    settings.footerStrLeft = "";
+    settings.footerStrRight = "";
+    settings.unwriteableMarginTop = 0;
+    settings.unwriteableMarginLeft = 0;
+    settings.unwriteableMarginBottom = 0;
+    settings.unwriteableMarginRight = 0;
+
+    // Prefer in-memory kOutputDestinationStream (matching Firefox remote/shared/PDF.sys.mjs)
+    // to avoid GTK's /tmp spool file and write atomically with 0600 permissions.
+    const canStream = Boolean(
+      Cc?.["@mozilla.org/storagestream;1"] &&
+      Cc?.["@mozilla.org/binaryinputstream;1"] &&
+      Ci?.nsIStorageStream &&
+      Ci?.nsIBinaryInputStream &&
+      Ci?.nsIPrintSettings?.kOutputDestinationStream !== undefined,
+    );
+    if (canStream) {
+      const storageStream = Cc["@mozilla.org/storagestream;1"].createInstance(Ci.nsIStorageStream);
+      storageStream.init(4096, 0xffffffff);
+      settings.outputDestination = Ci.nsIPrintSettings.kOutputDestinationStream;
+      settings.outputStream = storageStream.getOutputStream(0);
+      try {
+        await bc.print(settings);
+      } catch (ex) {
+        try { storageStream.close(); } catch {}
+        if (ex?.agentCode) {
+          throw ex;
+        }
+        throw agentError("pdf_unavailable", `PDF render failed: ${ex?.message ?? String(ex)}`);
+      }
+      if (!canPrint()) {
+        try { storageStream.close(); } catch {}
+        throw agentError("lease_revoked", "Document changed during PDF render");
+      }
+      let pdfBytes;
+      try {
+        const binStream = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+        binStream.setInputStream(storageStream.newInputStream(0));
+        const available = binStream.available();
+        pdfBytes = available > 0 ? new Uint8Array(binStream.readByteArray(available)) : new Uint8Array(0);
+        binStream.close();
+      } catch (ex) {
+        throw agentError("pdf_unavailable", `Unable to read rendered PDF stream: ${ex?.message ?? String(ex)}`);
+      } finally {
+        try { storageStream.close(); } catch {}
+      }
+      if (pdfBytes.byteLength < PDF_MAGIC.length) {
+        throw agentError("pdf_unavailable", "PDF render produced an empty or truncated file");
+      }
+      const validMagic = PDF_MAGIC.every((byte, idx) => pdfBytes[idx] === byte);
+      if (!validMagic) {
+        throw agentError("pdf_unavailable", "PDF render output failed %PDF header verification");
+      }
+      assertNotSymlink(targetPath, "PDF output", { checkParents: false });
+      await writePrivateFileAtomic(targetPath, pdfBytes, { mode: 0o600, enforceParent0700: false });
+      return {
+        ok: true,
+        path: targetPath,
+        bytes: pdfBytes.byteLength,
+      };
+    }
+
     const parentDir = typeof PathUtils?.parent === "function" ? PathUtils.parent(targetPath) : "";
     const leafName = typeof PathUtils?.filename === "function" ? PathUtils.filename(targetPath) : "page.pdf";
     const tmpPath = parentDir && typeof IOUtils.createUniqueFile === "function"
@@ -534,14 +634,8 @@ export class BrandAgentArtifactsAndMedia {
         await IOUtils.remove?.(tmpPath, { ignoreAbsent: true });
       } catch {}
     };
-    const settings = pss.createNewPrintSettings();
     settings.outputDestination = Ci.nsIPrintSettings.kOutputDestinationFile;
-    settings.outputFormat = Ci.nsIPrintSettings.kOutputFormatPDF;
     settings.toFileName = tmpPath;
-    settings.printSilent = true;
-    settings.showPrintProgress = false;
-    settings.printBGColors = Boolean(print_backgrounds);
-    settings.printBGImages = Boolean(print_backgrounds);
     try {
       await bc.print(settings);
     } catch (ex) {
@@ -714,11 +808,8 @@ export class BrandAgentArtifactsAndMedia {
       } finally {
         if (!completed) {
           const cleanups = await Promise.allSettled(added.map(async asset => {
-            try {
-              await this.fileBroker.removeAsset?.(session.id, asset);
-            } finally {
-              session.stagedAssets.delete(asset.asset_id);
-            }
+            await this.fileBroker.removeAsset?.(session.id, asset);
+            session.stagedAssets.delete(asset.asset_id);
           }));
           for (const cleanup of cleanups) {
             if (cleanup.status === "rejected") {

@@ -255,20 +255,74 @@ function contentPrincipalForOrigin(origin, userContextId) {
   return Services.scriptSecurityManager.createContentPrincipal(uri, { userContextId });
 }
 
+function withParentLocalStorageAccess(fn) {
+  // Firefox 153 LSNG's LocalStorageManager2::CreateStorage (LSObject::CreateForPrincipal)
+  // leaves clientPrincipalInfo unset and fails when dom.storage.client_validation=true.
+  // Toggle it only for the synchronous parent-process principal call and restore immediately.
+  const prefs = Services?.prefs;
+  const prefName = "dom.storage.client_validation";
+  let toggled = false;
+  let hadUserPref = false;
+  let prevValue = true;
+  if (
+    prefs &&
+    typeof prefs.getBoolPref === "function" &&
+    typeof prefs.setBoolPref === "function" &&
+    prefs.getBoolPref(prefName, false) === true
+  ) {
+    hadUserPref = typeof prefs.prefHasUserValue === "function" && prefs.prefHasUserValue(prefName);
+    prevValue = true;
+    prefs.setBoolPref(prefName, false);
+    toggled = true;
+  }
+  try {
+    return fn();
+  } finally {
+    if (toggled) {
+      if (hadUserPref) {
+        prefs.setBoolPref(prefName, prevValue);
+      } else if (typeof prefs.clearUserPref === "function") {
+        prefs.clearUserPref(prefName);
+      } else {
+        prefs.setBoolPref(prefName, prevValue);
+      }
+    }
+  }
+}
+
 function getStorageForOrigin(origin, userContextId) {
   const principal = contentPrincipalForOrigin(origin, userContextId);
   return Services.domStorageManager.createStorage(null, principal, principal, "");
 }
 
-function readLocalStorageForBrand(brand, origins = []) {
+async function readLocalStorageForBrand(brand, origins = []) {
   const uci = Number(brand.userContextId);
   const out = {};
+  const hasAsyncState = typeof Services?.domStorageManager?.getState === "function";
   for (const rawOrigin of origins ?? []) {
     const normalized = normalizeHttpOrigin(rawOrigin);
     if (!normalized) continue;
     const entries = {};
+    if (hasAsyncState) {
+      try {
+        const principal = contentPrincipalForOrigin(normalized, uci);
+        if (typeof Services.domStorageManager.preload === "function") {
+          try {
+            await Services.domStorageManager.preload(principal);
+          } catch {}
+        }
+        const state = await Services.domStorageManager.getState(principal);
+        if (state && typeof state === "object") {
+          for (const [key, val] of Object.entries(state)) {
+            entries[key] = String(val ?? "");
+          }
+        }
+      } catch {}
+      out[normalized] = entries;
+      continue;
+    }
     try {
-      const storage = getStorageForOrigin(normalized, uci);
+      const storage = withParentLocalStorageAccess(() => getStorageForOrigin(normalized, uci));
       const len = Number(storage?.length) || 0;
       for (let i = 0; i < len; i++) {
         const key = storage.key(i);
@@ -287,25 +341,27 @@ function writeLocalStorageToBrand(brand, storageByOrigin, { overwrite = false } 
   let importedKeys = 0;
   let skippedKeys = 0;
   const originsWritten = [];
-  for (const [rawOrigin, entries] of Object.entries(storageByOrigin ?? {})) {
-    const normalized = normalizeHttpOrigin(rawOrigin);
-    if (!normalized) continue;
-    if (!entries || typeof entries !== "object" || Array.isArray(entries)) continue;
-    const storage = getStorageForOrigin(normalized, uci);
-    let wroteAny = false;
-    for (const [k, v] of Object.entries(entries)) {
-      if (!overwrite && storage.getItem(k) !== null) {
-        skippedKeys++;
-        continue;
+  withParentLocalStorageAccess(() => {
+    for (const [rawOrigin, entries] of Object.entries(storageByOrigin ?? {})) {
+      const normalized = normalizeHttpOrigin(rawOrigin);
+      if (!normalized) continue;
+      if (!entries || typeof entries !== "object" || Array.isArray(entries)) continue;
+      const storage = getStorageForOrigin(normalized, uci);
+      let wroteAny = false;
+      for (const [k, v] of Object.entries(entries)) {
+        if (!overwrite && storage.getItem(k) !== null) {
+          skippedKeys++;
+          continue;
+        }
+        storage.setItem(String(k), String(v ?? ""));
+        importedKeys++;
+        wroteAny = true;
       }
-      storage.setItem(String(k), String(v ?? ""));
-      importedKeys++;
-      wroteAny = true;
+      if (wroteAny) {
+        originsWritten.push(normalized);
+      }
     }
-    if (wroteAny) {
-      originsWritten.push(normalized);
-    }
-  }
+  });
   return { imported_keys: importedKeys, skipped_keys: skippedKeys, origins: originsWritten };
 }
 
@@ -1209,7 +1265,7 @@ export const BrandAgentAdmin = {
         const isBlocked = Boolean(BrandRouter.isContextBlocked?.(created.userContextId));
         if (isBlocked) {
           throw adminError(
-            "vpn_kill_switch_blocked",
+            "vpn_blocked",
             "Target brand VPN kill switch is active; refusing to copy cookies into a blocked context",
             { agentData: { target_brand: created.name, target_uuid: created.uuid } },
           );
@@ -1326,7 +1382,7 @@ export const BrandAgentAdmin = {
     const includeIdb = kinds.includes("indexedDB");
     const origins = Array.isArray(params.origins) ? params.origins : [];
 
-    const localStorageData = includeLocal ? readLocalStorageForBrand(brand, origins) : undefined;
+    const localStorageData = includeLocal ? await readLocalStorageForBrand(brand, origins) : undefined;
     const indexedDBData = includeIdb
       ? await readIndexedDBForBrand(brand, origins, { maxBytes: this._maxExportBytes ?? MAX_IMPORT_BYTES })
       : undefined;
@@ -1458,7 +1514,7 @@ export const BrandAgentAdmin = {
         : (brand.allowedOrigins ?? []).filter(p => /^https?:\/\/[^*]+$/iu.test(p));
       const originSet = new Set();
       if (kinds.includes("localStorage")) {
-        bundle.localStorage = readLocalStorageForBrand(brand, origins);
+        bundle.localStorage = await readLocalStorageForBrand(brand, origins);
         for (const origin of Object.keys(bundle.localStorage)) {
           originSet.add(origin);
         }
@@ -1562,7 +1618,7 @@ export const BrandAgentAdmin = {
         const isBlocked = Boolean(BrandRouter.isContextBlocked?.(targetBrand.userContextId));
         if (isBlocked) {
           throw adminError(
-            "vpn_kill_switch_blocked",
+            "vpn_blocked",
             "Target brand VPN kill switch is active; refusing to import state into a blocked context",
             { agentData: { target_brand: targetBrand.name, target_uuid: targetBrand.uuid } },
           );

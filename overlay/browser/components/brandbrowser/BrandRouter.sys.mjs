@@ -216,9 +216,8 @@ export const BrandRouter = {
   handleEvent(event) {
     const tab = event.target;
     const win =
-      tab?.ownerGlobal ??
-      tab?.documentGlobal ??
       tab?.ownerDocument?.defaultView ??
+      tab?.documentGlobal ??
       event.currentTarget;
     if (!win || typeof win !== "object") {
       return;

@@ -2,7 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -70,12 +74,26 @@ func discoverStratacatBinary(t *testing.T) string {
 func TestHeadlessStratacatEndToEnd(t *testing.T) {
 	bin := discoverStratacatBinary(t)
 
-	// Local fixture server with HTML form, password field, and application/json document.
+	const downloadPayload = "stratacat-silent-download-verified-payload-v12\n"
+	wantDownloadHashBytes := sha256.Sum256([]byte(downloadPayload))
+	wantDownloadHash := hex.EncodeToString(wantDownloadHashBytes[:])
+
+	// Local fixture server with HTML form, password fields, download link, gzipped API, and JSON doc.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/json":
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"status":"ok","items":["alpha","beta"],"version":"1.2.0"}`)
+		case "/gzip":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write([]byte(`{"gzip_decoded":true,"marker":"compressed-body-ok"}`))
+			_ = gz.Close()
+		case "/download":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Disposition", `attachment; filename="report.txt"`)
+			fmt.Fprint(w, downloadPayload)
 		default:
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			fmt.Fprint(w, `<!doctype html><html><head><title>Headless Fixture</title></head><body>
@@ -83,9 +101,13 @@ func TestHeadlessStratacatEndToEnd(t *testing.T) {
 				<form id="login">
 					<label for="u">Username</label><input id="u" type="text" name="username">
 					<label for="p">Password</label><input id="p" type="password" name="password">
-					<button id="go" type="button" onclick="document.getElementById('out').textContent='pwlen='+document.getElementById('p').value.length">Submit</button>
+					<label for="p2">Inline Secret</label><input id="p2" type="password" name="inline_secret">
+					<button id="go" type="button" onclick="document.getElementById('out').textContent='pwlen='+document.getElementById('p').value.length+',inlinelen='+document.getElementById('p2').value.length">Submit</button>
 				</form>
+				<a id="dl-link" href="/download">Download Report</a>
+				<button id="gz-btn" type="button" onclick="fetch('/gzip').then(r=>r.text()).then(t=>{document.getElementById('gz-out').textContent=t})">Fetch Gzip</button>
 				<div id="out">idle</div>
+				<div id="gz-out">none</div>
 			</body></html>`)
 		}
 	}))
@@ -101,13 +123,23 @@ func TestHeadlessStratacatEndToEnd(t *testing.T) {
 
 	profileDir := filepath.Join(workDir, "prof")
 	sockDir := filepath.Join(workDir, "sock")
+	fakeHome := filepath.Join(workDir, "home")
+	userDownloads := filepath.Join(fakeHome, "Downloads")
 	os.MkdirAll(profileDir, 0700)
 	os.MkdirAll(sockDir, 0700)
+	os.MkdirAll(userDownloads, 0700)
 
 	mgmtFile := filepath.Join(profileDir, "agent-management.token")
 
 	const secretPassword = "E2E_LIVE_SECRET_PASSWORD_12345!"
+	const inlineSecret = "E2E_INLINE_SECRET_VALUE_98765!"
 	t.Setenv("E2E_TEST_PASS", secretPassword)
+	t.Setenv("E2E_INLINE_PASS", inlineSecret)
+	t.Setenv("STRATACAT_SECRET_ENV_ALLOW", "E2E_INLINE_PASS")
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("XDG_DOWNLOAD_DIR", userDownloads)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(workDir, "cache"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(workDir, "config"))
 	secretsFile := filepath.Join(workDir, "secrets.json")
 	rawSecrets, _ := json.Marshal(map[string]any{
 		"version": 1,
@@ -128,7 +160,7 @@ func TestHeadlessStratacatEndToEnd(t *testing.T) {
 	t.Setenv("STRATACAT_SESSION_TOKEN", "")
 	t.Setenv("XDG_STATE_HOME", filepath.Join(workDir, "state"))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(
@@ -180,23 +212,51 @@ func TestHeadlessStratacatEndToEnd(t *testing.T) {
 			t.Fatalf("CLI %v failed (exit %d):\nstdout: %s\nstderr: %s\nbrowser log:\n%s",
 				args, code, out.String(), errBuf.String(), browserLog.String())
 		}
-		if strings.Contains(out.String(), secretPassword) || strings.Contains(errBuf.String(), secretPassword) {
+		if strings.Contains(out.String(), secretPassword) || strings.Contains(errBuf.String(), secretPassword) ||
+			strings.Contains(out.String(), inlineSecret) || strings.Contains(errBuf.String(), inlineSecret) {
 			t.Fatalf("SECRET LEAKED during %v!", args)
 		}
 		return out.String()
 	}
 
-	// 1. Create an agent-enabled brand headlessly via Tier-3 management CLI (#11).
-	agentCfg, _ := json.Marshal(map[string]any{
-		"enabled":        true,
-		"navigate_allow": []string{srv.URL},
-	})
-	runCLI("brand", "create", "--name", "E2E Brand", "--agent", string(agentCfg))
+	// 1. Declarative YAML brand apply + idempotency against LIVE Gecko brands.list (#11)!
+	brandsYAML := fmt.Sprintf(`brands:
+  - name: E2E Brand
+    color: "#2563eb"
+    agent:
+      enabled: true
+      max_sessions_per_brand: 2
+      navigate_allow:
+        - %q
+`, srv.URL)
+	brandsYAMLPath := filepath.Join(workDir, "brands.yaml")
+	if err := os.WriteFile(brandsYAMLPath, []byte(brandsYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	apply1 := runCLI("brand", "apply", "-f", brandsYAMLPath)
+	var applyRes1 struct {
+		Created   []string `json:"created"`
+		Updated   []string `json:"updated"`
+		Unchanged []string `json:"unchanged"`
+	}
+	if err := json.Unmarshal([]byte(apply1), &applyRes1); err != nil || !reflect.DeepEqual(applyRes1.Created, []string{"E2E Brand"}) {
+		t.Fatalf("brand apply run 1 unexpected: %s (err=%v)", apply1, err)
+	}
+	apply2 := runCLI("brand", "apply", "-f", brandsYAMLPath)
+	var applyRes2 struct {
+		Created   []string `json:"created"`
+		Updated   []string `json:"updated"`
+		Unchanged []string `json:"unchanged"`
+	}
+	if err := json.Unmarshal([]byte(apply2), &applyRes2); err != nil ||
+		len(applyRes2.Created) != 0 || len(applyRes2.Updated) != 0 || !reflect.DeepEqual(applyRes2.Unchanged, []string{"E2E Brand"}) {
+		t.Fatalf("brand apply run 2 was NOT idempotent against live Gecko: %s", apply2)
+	}
 
-	// 2. Start session.
-	runCLI("session", "start", "--brand", "E2E Brand", "--client-name", "e2e-test")
+	// 2. Start session with --trace enabled.
+	runCLI("session", "start", "--brand", "E2E Brand", "--client-name", "e2e-test", "--trace")
 
-	// 3. Open HTML fixture, take compact snapshot, inject secret via fill-secret (#12), click Submit!
+	// 3. Open HTML fixture, take compact snapshot, inject alias AND inline secret via fill-secret (#12), click Submit!
 	openedJSON := runCLI("open", srv.URL+"/")
 	var opened struct {
 		TabID string `json:"tab_id"`
@@ -210,34 +270,94 @@ func TestHeadlessStratacatEndToEnd(t *testing.T) {
 		Tree json.RawMessage `json:"tree"`
 	}
 	_ = json.Unmarshal([]byte(snapJSON), &snap)
-	findJSON := runCLI("find", opened.TabID, "--name", "Password")
-	var found struct {
-		Matches []struct {
-			Ref string `json:"ref"`
-		} `json:"matches"`
+	findRef := func(name string) string {
+		t.Helper()
+		raw := runCLI("find", opened.TabID, "--name", name)
+		var found struct {
+			Matches []struct {
+				Ref string `json:"ref"`
+			} `json:"matches"`
+		}
+		if err := json.Unmarshal([]byte(raw), &found); err != nil || len(found.Matches) == 0 {
+			t.Fatalf("could not find %q: %s", name, raw)
+		}
+		return found.Matches[0].Ref
 	}
-	if err := json.Unmarshal([]byte(findJSON), &found); err != nil || len(found.Matches) == 0 {
-		t.Fatalf("could not find Password field: %s", findJSON)
-	}
-	runCLI("fill-secret", opened.TabID, found.Matches[0].Ref, "e2e/login")
-
-	goJSON := runCLI("find", opened.TabID, "--name", "Submit")
-	var goFound struct {
-		Matches []struct {
-			Ref string `json:"ref"`
-		} `json:"matches"`
-	}
-	if err := json.Unmarshal([]byte(goJSON), &goFound); err != nil || len(goFound.Matches) == 0 {
-		t.Fatalf("could not find Submit button: %s", goJSON)
-	}
-	runCLI("click", opened.TabID, goFound.Matches[0].Ref)
+	runCLI("fill-secret", opened.TabID, findRef("Password"), "e2e/login")
+	inlineDesc, _ := json.Marshal(map[string]any{
+		"source":  "env",
+		"name":    "E2E_INLINE_PASS",
+		"origins": []string{srv.URL},
+	})
+	runCLI("fill-secret", opened.TabID, findRef("Inline Secret"), "--secret", string(inlineDesc))
+	runCLI("click", opened.TabID, findRef("Submit"))
 	extHTML := runCLI("extract", opened.TabID, "--mode", "markdown")
-	wantLen := fmt.Sprintf("pwlen=%d", len(secretPassword))
+	wantLen := fmt.Sprintf("pwlen=%d,inlinelen=%d", len(secretPassword), len(inlineSecret))
 	if !strings.Contains(extHTML, wantLen) {
 		t.Fatalf("expected %q in extracted page text, got: %s", wantLen, extHTML)
 	}
 
-	// 4. Navigate to application/json endpoint and verify extract works (#6)!
+	// 4. Gzipped network response body capture & decompression (#28)!
+	runCLI("network", "capture", opened.TabID, "--enabled", "--url-glob", "*/gzip*")
+	runCLI("click", opened.TabID, findRef("Fetch Gzip"))
+	runCLI("wait", opened.TabID, "--text", "compressed-body-ok", "--timeout-ms", "10000")
+	netLogJSON := runCLI("network", "log", opened.TabID, "--filter", `{"url_glob":"*/gzip*"}`)
+	var netLog struct {
+		Entries []struct {
+			ID  string `json:"id"`
+			URL string `json:"url"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(netLogJSON), &netLog); err != nil || len(netLog.Entries) == 0 {
+		t.Fatalf("expected gzip request in network log: %s", netLogJSON)
+	}
+	bodyJSON := runCLI("network", "body", opened.TabID, netLog.Entries[0].ID)
+	if !strings.Contains(bodyJSON, "compressed-body-ok") {
+		t.Fatalf("expected decompressed gzip body from network body, got: %s", bodyJSON)
+	}
+
+	// 5. Silent agent download into download_root/<session_id>/ with SHA-256 and ZERO files in ~/Downloads (#23)!
+	runCLI("click", opened.TabID, findRef("Download Report"))
+	var dlID string
+	dlDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(dlDeadline) {
+		listJSON := runCLI("downloads", "list")
+		var dlList struct {
+			Downloads []struct {
+				ID     string `json:"id"`
+				State  string `json:"state"`
+				SHA256 string `json:"sha256"`
+				Path   string `json:"path"`
+			} `json:"downloads"`
+		}
+		if json.Unmarshal([]byte(listJSON), &dlList) == nil {
+			for _, d := range dlList.Downloads {
+				if d.State == "complete" && d.SHA256 != "" {
+					if d.SHA256 != wantDownloadHash {
+						t.Fatalf("download sha256 = %s, want %s", d.SHA256, wantDownloadHash)
+					}
+					dlID = d.ID
+					break
+				}
+			}
+		}
+		if dlID != "" {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if dlID == "" {
+		t.Fatalf("silent download did not complete with SHA-256 within timeout")
+	}
+	dlReadJSON := runCLI("downloads", "read", dlID)
+	if !strings.Contains(dlReadJSON, "stratacat-silent-download-verified-payload-v12") {
+		t.Fatalf("downloads read missing expected content: %s", dlReadJSON)
+	}
+	if entries, _ := os.ReadDir(userDownloads); len(entries) != 0 {
+		t.Fatalf("silent agent download leaked into user HOME/Downloads: %v", entries)
+	}
+
+	// 6. Navigate to application/json endpoint and verify extract works (#6)!
 	runCLI("navigate", opened.TabID, srv.URL+"/json")
 	runCLI("wait", opened.TabID, "--state", "complete", "--timeout-ms", "10000")
 	extJSON := runCLI("extract", opened.TabID, "--mode", "markdown")
@@ -245,6 +365,27 @@ func TestHeadlessStratacatEndToEnd(t *testing.T) {
 		t.Fatalf("expected JSON body in extract output (#6), got: %s", extJSON)
 	}
 
-	// 5. Stop session cleanly.
-	runCLI("session", "stop")
+	// 7. Stop session cleanly and render HTML report from the generated .zip trace (#51)!
+	stopJSON := runCLI("session", "stop")
+	var stopped struct {
+		TraceArchive string `json:"trace_archive"`
+	}
+	if err := json.Unmarshal([]byte(stopJSON), &stopped); err != nil || !strings.HasSuffix(stopped.TraceArchive, ".zip") {
+		t.Fatalf("session stop did not return .zip trace_archive: %s", stopJSON)
+	}
+	traceHTMLPath := filepath.Join(workDir, "trace-report.html")
+	runCLI("trace", "view", stopped.TraceArchive, "--out", traceHTMLPath)
+	htmlRaw, err := os.ReadFile(traceHTMLPath)
+	if err != nil || !strings.Contains(string(htmlRaw), "Stratacat Agent Action Trace") {
+		t.Fatalf("trace view did not produce valid HTML report from Gecko ZIP: err=%v", err)
+	}
+
+	// 8. Verify ZERO secret leakage across browser logs AND audit.query!
+	auditJSON := runCLI("audit", "query", "--limit", "200")
+	if strings.Contains(auditJSON, secretPassword) || strings.Contains(auditJSON, inlineSecret) {
+		t.Fatalf("SECRET LEAKED into audit log!")
+	}
+	if strings.Contains(browserLog.String(), secretPassword) || strings.Contains(browserLog.String(), inlineSecret) {
+		t.Fatalf("SECRET LEAKED into browser stdout/stderr log!")
+	}
 }

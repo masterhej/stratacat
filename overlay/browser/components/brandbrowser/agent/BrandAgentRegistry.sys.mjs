@@ -211,6 +211,32 @@ export class BrandAgentRegistry {
       }
       throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
     }
+    if (record.tab?.closing || record.browser?.isConnected === false) {
+      throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
+    }
+    const bc = record.browser?.browsingContext;
+    if (bc) {
+      const attrs = bc.originAttributes;
+      if (attrs?.privateBrowsingId) {
+        throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
+      }
+      if (
+        attrs &&
+        attrs.userContextId != null &&
+        session?.userContextId != null &&
+        numberOrZero(attrs.userContextId) !== numberOrZero(session.userContextId)
+      ) {
+        throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
+      }
+      if (
+        record.state !== "handoff" &&
+        bc.agentJobOwnerId != null &&
+        session?.jobOwnerId != null &&
+        numberOrZero(bc.agentJobOwnerId) !== numberOrZero(session.jobOwnerId)
+      ) {
+        throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
+      }
+    }
     return record;
   }
 

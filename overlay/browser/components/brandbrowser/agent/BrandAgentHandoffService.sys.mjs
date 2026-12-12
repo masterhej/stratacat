@@ -880,9 +880,6 @@ export class BrandAgentHandoffService {
     }
 
     if (!hardStop && selected) {
-      if (this._isHeadless()) {
-        throw agentError("handoff_failed", "Interactive tab takeover is unavailable in headless mode");
-      }
       const preWin = tabWindow(selected.tab) ?? selected.window ?? targetWindow;
       const preController = lazy.BrandWindowController?.forWindow?.(preWin);
       if (!selected.tab?.isConnected || !preWin?.gBrowser || !preController?.switchBrand) {

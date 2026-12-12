@@ -226,7 +226,7 @@ export class BrandWindowController {
       return;
     }
     const tab = this.backend.getAgentTabElement?.(payload.tab_id);
-    const tabWin = tab?.ownerGlobal ?? tab?.ownerDocument?.defaultView;
+    const tabWin = tab?.ownerDocument?.defaultView;
     if (!tab || tabWin !== this.window || !tab.isConnected) {
       return;
     }
@@ -256,7 +256,7 @@ export class BrandWindowController {
       if (existing) {
         box.removeNotification(existing);
       }
-      const tabWin = tab?.ownerGlobal ?? tab?.ownerDocument?.defaultView;
+      const tabWin = tab?.ownerDocument?.defaultView;
       if (tab?.isConnected && tabWin === this.window) {
         this.filterTab(tab);
         this.updateTabAgentState(tab);

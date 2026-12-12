@@ -110,6 +110,7 @@ const sessionService = new BrandAgentSessionService({
   clearSecretNonces: sid => navService.clearSecretNoncesForSession(sid),
   adminResolver: () => BrandAgentManager._admin(),
   tabResolver: (s, id) => BrandAgentManager._tab(s, id),
+  sharedTabsResolver: id => BrandAgentManager._sharedTabsForBrand(id),
   ...timers,
 });
 
@@ -118,6 +119,13 @@ const touchIfSession = p => {
     const sess = registry.getSession(p.session_id);
     if (sess && registry.isSessionLive(sess)) sessionService.touchSession(sess);
   }
+};
+const requireMutableControl = p => {
+  const sess = sessionService.requireSession(p?.session_id);
+  sessionService.touchSession(sess);
+  const rec = p?.tab_id ? sess.tabs.get(String(p.tab_id)) ?? null : null;
+  sessionService.assertSessionMutable(sess, rec);
+  return sess;
 };
 const DIRECT_RPC = Object.freeze({
   "brands.list": (_p, m) => sessionService.listAgentBrands(m),
@@ -131,8 +139,8 @@ const DIRECT_RPC = Object.freeze({
   "events.poll": p => sessionService.pollEvents(p.session_id, p),
   "brand.lock": p => sessionService.handleBrandLock(p),
   "tab.list": p => { touchIfSession(p); return tabController.listTabs(p.session_id, p); },
-  "dialog.handle": p => { touchIfSession(p); return dialogsAndAuth.handleDialog(p); },
-  "input.fill_http_auth": p => { touchIfSession(p); return dialogsAndAuth.fillHttpAuth(p); },
+  "dialog.handle": p => { requireMutableControl(p); return dialogsAndAuth.handleDialog(p); },
+  "input.fill_http_auth": p => { requireMutableControl(p); return dialogsAndAuth.fillHttpAuth(p); },
   "network.log": p => { touchIfSession(p); return networkObserver.networkLog(p); },
   "network.capture": p => { touchIfSession(p); return networkObserver.networkCapture(p); },
   "network.body": p => { touchIfSession(p); return networkObserver.networkBody(p); },
@@ -410,7 +418,9 @@ export const BrandAgentManager = {
       !principal.originAttributes?.privateBrowsingId &&
       numberOrZero(principal.originAttributes?.userContextId) === numberOrZero(session.userContextId) &&
       /^https?:\/\//iu.test(spec) &&
-      policyEnforcer.mayLoadDocument(session, found.record, spec, windowGlobal.browsingContext !== windowGlobal.browsingContext?.top),
+      (windowGlobal.browsingContext !== windowGlobal.browsingContext?.top
+        ? policyEnforcer.isSubframeAllowedForTab(session, found.record, spec)
+        : policyEnforcer.isNavigationAllowedForTab(session, found.record, spec)),
     );
   },
 
@@ -466,8 +476,11 @@ bindDelegates(BrandAgentManager, registry, [
   "isContextLeased", "sessionForToken", "getLiveOverview", "getTabAgentState", "getTabAgentHolder", ["_tab", "getTabRecord"],
 ]);
 bindDelegates(BrandAgentManager, tabController, [
-  "toggleTabAgentShare", "attachWindow", "detachWindow", "_actorForTab",
+  "toggleTabAgentShare", "attachWindow", "detachWindow", "listTabs", "openTab", "_actorForTab",
   ["_createTabRecord", "createTabRecord"], ["_applyTabOverrides", "applyTabOverrides"], ["_clearTabOverrides", "clearTabOverrides"],
+]);
+bindDelegates(BrandAgentManager, navService, [
+  "capturePageSnapshot", "performInput", "waitFor", ["_inputBatch", "inputBatch"],
 ]);
 bindDelegates(BrandAgentManager, dialogsAndAuth, [
   "handleIncomingPrompt", "handleBeforeUnload", "handleIncomingAuth", "handlePermissionPrompt", "noteBlockedAction",
@@ -486,7 +499,8 @@ bindDelegates(BrandAgentManager, handoffService, [
 bindDelegates(BrandAgentManager, sessionService, [
   "getHealthSummary", "getSessionSummary", "getAgentBrandSnapshot", "getTabElement", "getTabHolderInfo",
   "stopAllSessions", "bindConnectionToSession", "onConnectionClosed", "listAgentBrands", "startSession",
-  "attachSession", "sessionStatus", "stopSession", "expireSession",
+  "attachSession", "sessionStatus", "stopSession", "expireSession", "_sharedTabsForBrand",
+  ["_stopSession", "stopSessionRecord"],
   ["_sweepStrayAgentTabs", "sweepStrayAgentTabs"], ["_persistSessionRegistry", "persistSessionRegistry"],
   ["_loadRecoveredSessions", "loadRecoveredSessions"], ["_withSessionMutation", "withSessionMutation"],
 ]);

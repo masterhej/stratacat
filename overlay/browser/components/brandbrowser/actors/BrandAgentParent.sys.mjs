@@ -979,7 +979,7 @@ export class BrandAgentParent extends JSWindowActorParent {
     const result = await frameInfo.actor._query("InspectRef", {
       ...params,
       expectedSnapshotGen: context.snapshotGen ?? 0,
-      leaseEpoch: context.leaseEpoch ?? 0,
+      leaseEpoch: handoffReadOk ? 0 : (context.leaseEpoch ?? 0),
       ...(handoffReadOk ? { allowHandoffRead: true, jobOwnerId: context.jobOwnerId } : {}),
     });
     if (result.box && (params.scrollIntoView || handoffReadOk)) {
@@ -993,7 +993,7 @@ export class BrandAgentParent extends JSWindowActorParent {
           browsingContextId: current.browsingContextId,
           ref: current.hostRef,
           expectedSnapshotGen: parent.snapshotGen,
-          leaseEpoch: context.leaseEpoch ?? 0,
+          leaseEpoch: handoffReadOk ? 0 : (context.leaseEpoch ?? 0),
           box: result.box,
           ...(handoffReadOk ? { allowHandoffRead: true, jobOwnerId: context.jobOwnerId } : {}),
         });

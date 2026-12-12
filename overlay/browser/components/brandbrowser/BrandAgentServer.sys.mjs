@@ -893,8 +893,11 @@ export const BrandAgentServer = {
       return;
     }
     // Parent directories must not be world-writable unless sticky (e.g. /tmp, /private/tmp).
+    // Note: Gecko's IOUtils.stat().permissions masks st_mode to low 9 bits (0o777), stripping
+    // the sticky bit (0o1000) on POSIX, so canonical system sticky temp roots are recognized explicitly.
+    const KNOWN_STICKY_TEMP_DIRS = new Set(["/tmp", "/var/tmp", "/private/tmp"]);
     const worldWritable = Boolean(mode & 0o002);
-    const sticky = Boolean(mode & 0o1000);
+    const sticky = Boolean(mode & 0o1000) || (KNOWN_STICKY_TEMP_DIRS.has(path) && (mode & 0o777) === 0o777);
     if (worldWritable && !sticky) {
       throw new Error(`Unsafe agent socket directory: ${path}`);
     }

@@ -1101,9 +1101,9 @@ index e46f849..f1bf483 100644
               aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWWINDOW ||
               aOpenLocation == nsIBrowserDOMWindow::OPEN_PRINT_BROWSER);
 
-+  if (agentJobOwnerId &&
-+      (aForPrinting ||
-+       aOpenLocation == nsIBrowserDOMWindow::OPEN_PRINT_BROWSER)) {
++  // Block page-initiated window.print() while allowing parent-initiated
++  // browsingContext.print() PDF export (PrintKind::InternalPrint).
++  if (agentJobOwnerId && aForWindowDotPrint) {
 +    aResult = NS_ERROR_ABORT;
 +    return IPC_OK();
 +  }

@@ -113,6 +113,7 @@ export class BrandAgentSessionService {
     clearSecretNonces = null,
     adminResolver = null,
     tabResolver = null,
+    sharedTabsResolver = null,
     now = () => Date.now(),
     setTimer = (fn, ms) => setTimeout(fn, ms),
     clearTimer = id => clearTimeout(id),
@@ -164,6 +165,9 @@ export class BrandAgentSessionService {
     this._tabResolver = typeof tabResolver === "function"
       ? tabResolver
       : (session, tabId) => this.registry.getTabRecord(session, tabId);
+    this._sharedTabsResolver = typeof sharedTabsResolver === "function"
+      ? sharedTabsResolver
+      : userContextId => this._sharedTabsForBrand(userContextId);
     this._now = now;
     this._setTimer = setTimer;
     this._clearTimer = clearTimer;
@@ -275,12 +279,14 @@ export class BrandAgentSessionService {
     );
   }
 
-  _sharedTabsForBrand(userContextId) {
+  _sharedTabsForBrand(userContextId, windowsOverride = null) {
     const tabs = [];
-    let windows = [];
-    try {
-      windows = Services?.wm?.getEnumerator?.("navigator:browser") ?? [];
-    } catch {}
+    let windows = windowsOverride ?? [];
+    if (!windowsOverride) {
+      try {
+        windows = Services?.wm?.getEnumerator?.("navigator:browser") ?? [];
+      } catch {}
+    }
     for (const win of windows) {
       for (const tab of win?.gBrowser?.tabs ?? []) {
         if (this.registry.sharedTabs.get(tab) === userContextId &&
@@ -328,7 +334,7 @@ export class BrandAgentSessionService {
         const sessions = this.registry.sessionsForBrand(brand.uuid);
         const primary = sessions[0] ?? null;
         const holders = sessions.map(formatPublicHolder).filter(Boolean);
-        const shared = brand.agentAllowed ? this._sharedTabsForBrand(brand.userContextId) : [];
+        const shared = brand.agentAllowed ? this._sharedTabsResolver(brand.userContextId) : [];
         const canExposePrimaryId = isManagement || (primary && ownedSessionIds.has(String(primary.id)));
         const maxSessions = this.maxSessionsForBrand(brand);
         const permissions = brand.agentPermissions && typeof brand.agentPermissions === "object"
@@ -699,7 +705,7 @@ export class BrandAgentSessionService {
     }
     try {
       if (claim_shared_tabs !== false) {
-        for (const tab of this._sharedTabsForBrand(session.userContextId)) {
+        for (const tab of this._sharedTabsResolver(session.userContextId)) {
           if (!this.registry.tabByElement.has(tab)) {
             this.tabController.attachSharedTab(session, tab);
           }

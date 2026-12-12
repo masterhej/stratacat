@@ -154,7 +154,7 @@ function extractBrowsingContext(subject) {
 
 function inputBrowsingContext(input) {
   try {
-    return input?.ownerDocument?.browsingContext ?? input?.ownerGlobal?.browsingContext ?? null;
+    return input?.ownerDocument?.browsingContext ?? input?.ownerDocument?.defaultView?.browsingContext ?? null;
   } catch (ex) {
     return null;
   }

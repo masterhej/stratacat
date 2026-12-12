@@ -609,7 +609,7 @@ export class BrandAgentTabController {
     }
     if (typeof bc.setGeolocationServiceOverride === "function") {
       try {
-        bc.setGeolocationServiceOverride(null);
+        bc.setGeolocationServiceOverride();
       } catch (error) {
         structuredOverrideWarning("setGeolocationServiceOverride", { error: String(error?.message ?? error) });
       }
@@ -985,7 +985,6 @@ export class BrandAgentTabController {
     const owner = this.registry.getSessionByJobOwnerId(tabJobOwnerId(tab));
     const record = owner && Array.from(owner.tabs.values()).find(item => item.tab === tab);
     if (record) {
-      await record.actionQueue?.drain?.().catch(() => {});
       await this.releaseTab(owner, record);
       return { shared: false, state: null };
     }
@@ -1291,6 +1290,9 @@ export class BrandAgentTabController {
         opener_tab_id: record.openerTabId ?? null,
         url: record.browser?.currentURI?.spec ?? record.url ?? "",
       });
+    }
+    if (record.sharedByUser || record.blockMedia) {
+      this.policyEnforcer.publishContentPolicies();
     }
     this.registry.wakeTabClaimWaiters(record.id, true);
     this._notifyStatus();

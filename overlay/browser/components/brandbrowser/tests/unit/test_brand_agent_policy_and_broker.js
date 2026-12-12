@@ -18,6 +18,8 @@ add_task(async function policySurvivesReopenAndLegacyRowsDefaultToDisabled() {
     allowKnownEmbeds: true,
     allowSessionOrigins: false,
     allowEval: false,
+    allowSensitiveReads: false,
+    agentPermissions: {},
     maxSessions: 4,
     defaultTtlS: 600,
     persistSessionCookies: false,
@@ -401,9 +403,11 @@ add_task(async function rejectedPopupClosesAfterTabOpenDispatch() {
       browsingContext: { agentJobOwnerId: 99 },
       stop() { calls.push("stop"); },
     },
-    ownerGlobal: {
-      queueMicrotask: callback => Promise.resolve().then(callback),
-      gBrowser: { removeTab(closing) { Assert.equal(closing, tab); calls.push("close"); } },
+    ownerDocument: {
+      defaultView: {
+        queueMicrotask: callback => Promise.resolve().then(callback),
+        gBrowser: { removeTab(closing) { Assert.equal(closing, tab); calls.push("close"); } },
+      },
     },
   };
   Assert.equal(manager.registerOpenedPopupTab(tab), null);
@@ -413,17 +417,35 @@ add_task(async function rejectedPopupClosesAfterTabOpenDispatch() {
 });
 
 add_task(async function staleSnapshotAndCroppedScreenshotPreservePublishedGeneration() {
-  const record = { snapshotGen: 7 };
-  const agent = Object.create(manager);
-  agent._tab = () => record;
-  const session = { jobOwnerId: 5, pendingDialogs: new Map() };
+  const { BrandAgentRegistry } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/agent/BrandAgentRegistry.sys.mjs"
+  );
+  const { BrandAgentNavigationAndWait } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/agent/BrandAgentNavigationAndWait.sys.mjs"
+  );
+  const { BrandAgentArtifactsAndMedia } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/agent/BrandAgentArtifactsAndMedia.sys.mjs"
+  );
+  const registry = new BrandAgentRegistry();
+  const session = registry.registerSession({
+    id: "snap-test-session",
+    brandUuid: "snap-brand",
+    brandName: "Snap Brand",
+    userContextId: 2,
+    status: "active",
+    expiresAt: Date.now() + 60000,
+  });
   const context = { agentJobOwnerId: session.jobOwnerId };
-  record.browser = { browsingContext: context };
+  const record = {
+    id: "snap-tab-1",
+    snapshotGen: 7,
+    browser: { browsingContext: context },
+  };
+  registry.registerTab(session, record);
   context.currentWindowGlobal = {
     browsingContext: context,
     drawSnapshot() { throw new Error("A stale crop cannot be drawn"); },
   };
-  agent.isWindowAuthorized = global => global === context.currentWindowGlobal;
   const actor = {
     captureSnapshot: () => ({ outcome: "stale_ref" }),
     inspectRef(params, options) {
@@ -431,12 +453,22 @@ add_task(async function staleSnapshotAndCroppedScreenshotPreservePublishedGenera
       return { outcome: "stale_ref" };
     },
   };
-  agent._actorForTab = () => actor;
+  const nav = new BrandAgentNavigationAndWait({
+    registry,
+    tabResolver: () => record,
+    actorResolver: () => actor,
+  });
+  const media = new BrandAgentArtifactsAndMedia({
+    registry,
+    tabResolver: () => record,
+    actorResolver: () => actor,
+    isWindowAuthorized: global => global === context.currentWindowGlobal,
+  });
   const ref = "@f0e1";
-  Assert.deepEqual(await agent.capturePageSnapshot(session, { scope_ref: ref }), { outcome: "stale_ref" });
+  Assert.deepEqual(await nav.capturePageSnapshot(session, { scope_ref: ref }), { outcome: "stale_ref" });
   Assert.equal(record.snapshotGen, 7);
   actor.captureSnapshot = () => { throw new Error("Screenshot replaced the snapshot"); };
-  Assert.deepEqual(await agent.capturePageScreenshot(session, { ref, annotate: true }), { outcome: "stale_ref" });
+  Assert.deepEqual(await media.capturePageScreenshot(session, { ref, annotate: true }), { outcome: "stale_ref" });
   Assert.equal(record.snapshotGen, 7);
 });
 
@@ -471,21 +503,27 @@ add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function nati
 });
 
 add_task(async function failedUploadsRollBackOnlyTheirNewCopies() {
-  const agent = Object.create(manager);
+  const { BrandAgentArtifactsAndMedia } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/agent/BrandAgentArtifactsAndMedia.sys.mjs"
+  );
   const session = { id: "rollback", uploadRoot: PathUtils.profileDir, status: "active", stagedAssets: new Map() };
   const stage = await broker.ensureSessionStaging(session);
   const existing = { asset_id: "existing", size: 1 };
   session.stagedAssets.set(existing.asset_id, existing);
   const record = { snapshotGen: 1 };
-  agent._tab = () => record;
   let multiple = false;
-  agent._actorForTab = () => ({
-    inspectRef: () => ({ outcome: "ready", is_file_input: true, multiple }),
-    directUpload: () => ({ outcome: "stale_ref" }),
+  const media = new BrandAgentArtifactsAndMedia({
+    fileBroker: broker,
+    tabResolver: () => record,
+    actorResolver: () => ({
+      inspectRef: () => ({ outcome: "ready", is_file_input: true, multiple }),
+      directUpload: () => ({ outcome: "stale_ref" }),
+    }),
   });
-  agent._assetPayload = () => ({});
+  const realStageFile = media.stageFile.bind(media);
+  media._assetPayload = () => ({});
   const staged = [];
-  agent.stageFile = async (_, path) => {
+  media.stageFile = async (_, path) => {
     if (path === "missing") {
       throw new Error("Missing candidate");
     }
@@ -495,7 +533,7 @@ add_task(async function failedUploadsRollBackOnlyTheirNewCopies() {
     session.stagedAssets.set(path, asset);
     return asset;
   };
-  const upload = paths => agent.uploadFiles(session, { tab_id: "tab", ref: "@f0e1", asset_ids: ["existing"], paths });
+  const upload = paths => media.uploadFiles(session, { tab_id: "tab", ref: "@f0e1", asset_ids: ["existing"], paths });
   try {
     Assert.equal((await upload(["first"])).outcome, "multiple_not_allowed");
     Assert.equal(staged.length, 0);
@@ -518,12 +556,12 @@ add_task(async function failedUploadsRollBackOnlyTheirNewCopies() {
     await broker.removeAsset(session.id, session.stagedAssets.get("third"));
     session.stagedAssets.delete("third");
     existing.size = 512 * 1024 * 1024;
-    await Assert.rejects(manager.stageFile(session, "one-more"), /quota/);
+    await Assert.rejects(realStageFile(session, "one-more"), /quota/);
     existing.size = 0;
     for (let i = 1; i < 64; i++) {
       session.stagedAssets.set(i, { size: 0 });
     }
-    await Assert.rejects(manager.stageFile(session, "one-more"), /quota/);
+    await Assert.rejects(realStageFile(session, "one-more"), /quota/);
   } finally {
     await broker.cleanupSession(session.id);
   }
@@ -537,7 +575,7 @@ add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
   const win = { gBrowser: { tabs: [], removeTab(tab) { tab.closedByAgent = true; } } };
   function makeTab(id, origin, attrs = {}) {
     const tab = {
-      isConnected: true, ownerGlobal: win,
+      isConnected: true, ownerDocument: { defaultView: win },
       linkedBrowser: {
         isConnected: true, audioMuted: true, contentTitle: "Warm tab " + id,
         currentURI: Services.io.newURI(origin + "/warm"),
@@ -553,8 +591,10 @@ add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
     win.gBrowser.tabs.push(tab);
     return tab;
   }
-  const agent = Object.create(manager);
-  agent._sharedTabsForBrand = id => manager._sharedTabsForBrand(id, [win]);
+  const origSharedTabs = manager._sharedTabsForBrand;
+  manager._sharedTabsForBrand = id => origSharedTabs.call(manager, id, [win]);
+  registerCleanupFunction(() => { manager._sharedTabsForBrand = origSharedTabs; });
+  const agent = manager;
   const first = makeTab(1, "https://first.example");
   const second = makeTab(2, "https://second.example");
   second.linkedBrowser.getBoundingClientRect = () => ({ width: 0, height: 0 });
@@ -631,7 +671,7 @@ add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
     await agent.toggleTabAgentShare(first);
     Assert.deepEqual(await agent.dispatch("tab.close", {
       session_id: session.id, tab_id: agent.listTabs(session.id).tabs[0].tab_id,
-    }), { ok: true, released: true, released_to: "human" });
+    }), { ok: true, closed_tabs: 0, released: true, released_to: "human" });
     Assert.equal(agent.getTabAgentState(first), null);
     Assert.ok(!first.closedByAgent);
     checkOrigins();
@@ -661,7 +701,8 @@ add_task(async function fetchRequiresAllowedOriginsAndTheSameLeasedBrand() {
   const brand = await backend.saveBrand({
     name: "Fetch guard", agentAllowed: true, allowedOrigins: ["https://read.example"],
   });
-  const agent = Object.create(manager);
+  const origActorForTab = manager._actorForTab;
+  const agent = manager;
   const started = await agent.startSession({ brand: brand.uuid });
   const session = agent.sessionForToken(started.session_token);
   const browser = {
@@ -730,14 +771,18 @@ add_task(async function fetchRequiresAllowedOriginsAndTheSameLeasedBrand() {
     });
     Assert.deepEqual(await agent.dispatch("page.fetch", { ...params, tab_id: shared.id, url }), { outcome: "lease_revoked" });
   } finally {
+    manager._actorForTab = origActorForTab;
     session.tabs.delete(record.id);
     await agent.stopSession(session.id);
   }
 });
 
 add_task(async function contentFetchUsesCredentialsAndBoundsTheResponse() {
-  const { BrandAgentChild } = ChromeUtils.importESModule(
-    "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
+  const { AgentRefStore } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/child/AgentRefStore.sys.mjs"
+  );
+  const { AgentDomSnapshotAndExtract } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/child/AgentDomSnapshotAndExtract.sys.mjs"
   );
   const url = "https://read.example/data";
   let response = { type: "opaqueredirect", url: "" };
@@ -751,7 +796,9 @@ add_task(async function contentFetchUsesCredentialsAndBoundsTheResponse() {
       return response;
     },
   };
-  const fetch = extra => BrandAgentChild.prototype.fetchPage.call({ win }, {
+  const fakeActor = { win, get document() { return win.document; } };
+  const domHelper = new AgentDomSnapshotAndExtract(fakeActor, new AgentRefStore(fakeActor));
+  const fetch = extra => domHelper.fetchPage({
     url, userContextId: 7, allowedOrigins: ["https://read.example"], expiresAt: Date.now() + 30000, cache: "force-cache", ...extra,
   });
   const denied = await fetch({ url: "https://denied.example" });
@@ -791,28 +838,30 @@ add_task(async function contentFetchUsesCredentialsAndBoundsTheResponse() {
 });
 
 add_task(async function batchHonorsFailureAndCapturesOnlyTheRequestedSnapshot() {
+  const { BrandAgentNavigationAndWait } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/agent/BrandAgentNavigationAndWait.sys.mjs"
+  );
   const calls = [];
-  const agent = Object.create(manager);
-  agent._tab = () => ({});
-  agent.performInput = async (session, action, params) => {
+  const nav = new BrandAgentNavigationAndWait({ tabResolver: () => ({}) });
+  nav.performInput = async (session, action, params) => {
     calls.push([action, params.tab_id]);
     return { outcome: action === "click" ? "stale_ref" : "done" };
   };
-  agent.waitFor = async () => ({ outcome: "done" });
-  agent.capturePageSnapshot = async (session, params) => ({ interactive: params.interactive_only });
+  nav.waitFor = async () => ({ outcome: "done" });
+  nav.capturePageSnapshot = async (session, params) => ({ interactive: params.interactive_only });
   const request = {
     tab_id: "one",
     steps: [{ action: "click", ref: "@f0e1" }, { action: "fill", ref: "@f0e2", text: "" },
       { action: "wait_for", state: "complete" }],
   };
   const session = { status: "active" };
-  const expired = await agent._inputBatch(session, {
+  const expired = await nav.inputBatch(session, {
     ...request, deadline_ms: Date.now() - 1, continue_on_error: true, snapshot_after: true,
   });
   Assert.deepEqual(expired, { outcome: "timeout", completed_steps: 0, total_steps: 3, results: [] });
-  const stopped = await agent._inputBatch(session, request);
+  const stopped = await nav.inputBatch(session, request);
   Assert.deepEqual(stopped, { outcome: "stale_ref", completed_steps: 0, total_steps: 3, results: [{ outcome: "stale_ref" }] });
-  const continued = await agent._inputBatch(session, {
+  const continued = await nav.inputBatch(session, {
     ...request, continue_on_error: true, snapshot_after: true, interactive_only: true,
   });
   Assert.equal(continued.completed_steps, 2);
@@ -822,52 +871,52 @@ add_task(async function batchHonorsFailureAndCapturesOnlyTheRequestedSnapshot() 
 });
 
 add_task(async function batchDeadlineAfterStep() {
-  const agent = Object.create(manager);
-  agent._tab = () => ({});
-  agent.capturePageSnapshot = () => { throw new Error("Snapshot started after deadline"); };
-  const clock = Cu.getGlobalForObject(manager._inputBatch).Date;
-  const originalNow = clock.now;
-  const deadline = originalNow() + 1000;
-  let now;
-  try {
-    clock.now = () => now;
-    for (const [outcome, count, snapshot, expected] of [
-      ["done", 1, false, "done"],
-      ["done", 2, false, "timeout"],
-      ["done", 1, true, "timeout"],
-      ["stale_ref", 1, false, "stale_ref"],
-      ["stale_ref", 2, true, "stale_ref"],
-    ]) {
-      now = deadline - 1;
-      agent.performInput = () => {
-        now = deadline;
-        return { outcome };
-      };
-      const response = await agent._inputBatch({ status: "active" }, {
-        steps: Array(count).fill({ action: "click", ref: "@f0e1" }), tab_id: "one",
-        deadline_ms: deadline, continue_on_error: true, snapshot_after: snapshot,
-      });
-      Assert.deepEqual(response, {
-        outcome: expected, results: [{ outcome }], total_steps: count,
-        completed_steps: outcome === "done" ? 1 : 0,
-      });
-    }
-  } finally {
-    clock.now = originalNow;
+  const { BrandAgentNavigationAndWait } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/agent/BrandAgentNavigationAndWait.sys.mjs"
+  );
+  const deadline = Date.now() + 1000;
+  let now = deadline - 1;
+  const nav = new BrandAgentNavigationAndWait({ tabResolver: () => ({}), now: () => now });
+  nav.capturePageSnapshot = () => { throw new Error("Snapshot started after deadline"); };
+  for (const [outcome, count, snapshot, expected] of [
+    ["done", 1, false, "done"],
+    ["done", 2, false, "timeout"],
+    ["done", 1, true, "timeout"],
+    ["stale_ref", 1, false, "stale_ref"],
+    ["stale_ref", 2, true, "stale_ref"],
+  ]) {
+    now = deadline - 1;
+    nav.performInput = () => {
+      now = deadline;
+      return { outcome };
+    };
+    const response = await nav.inputBatch({ status: "active" }, {
+      steps: Array(count).fill({ action: "click", ref: "@f0e1" }), tab_id: "one",
+      deadline_ms: deadline, continue_on_error: true, snapshot_after: snapshot,
+    });
+    Assert.deepEqual(response, {
+      outcome: expected, results: [{ outcome }], total_steps: count,
+      completed_steps: outcome === "done" ? 1 : 0,
+    });
   }
 });
 
 add_task(function extractBoundsTextAndOnlyDisclosesCookieNames() {
-  const { BrandAgentChild } = ChromeUtils.importESModule(
-    "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
+  const { AgentRefStore } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/child/AgentRefStore.sys.mjs"
+  );
+  const { AgentDomSnapshotAndExtract } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/child/AgentDomSnapshotAndExtract.sys.mjs"
   );
   const document = {
     location: { href: "https://allowed.example" }, title: "Account",
     cookie: "session=secret=with=padding; pref=another-secret; session=duplicate; =nameless-secret",
-    body: { innerText: "x".repeat(300) },
+    body: { nodeType: 1, localName: "body", childNodes: [{ nodeType: 3, data: "x".repeat(300) }] },
   };
-  const actor = { win: { document }, _refs: new Map(), resolveRef: () => ({ element: null }) };
-  const extract = params => BrandAgentChild.prototype.extractPage.call(actor, params);
+  const actor = { win: { document }, get document() { return document; } };
+  const refStore = new AgentRefStore(actor);
+  const domHelper = new AgentDomSnapshotAndExtract(actor, refStore);
+  const extract = params => domHelper.extractPage(params);
   const result = extract({ mode: "text", max_chars: 1 });
   Assert.deepEqual(result.cookie_names, ["session", "pref"]);
   Assert.ok(!JSON.stringify(result).includes("secret"));
@@ -881,8 +930,14 @@ add_task(function extractBoundsTextAndOnlyDisclosesCookieNames() {
 });
 
 add_task(async function extractReadableContentAndRedactPasswords() {
-  const { BrandAgentChild } = ChromeUtils.importESModule(
-    "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
+  const { AgentRefStore } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/child/AgentRefStore.sys.mjs"
+  );
+  const { AgentDomSnapshotAndExtract } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/child/AgentDomSnapshotAndExtract.sys.mjs"
+  );
+  const { AgentInputSynthesizer } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/child/AgentInputSynthesizer.sys.mjs"
   );
   const browser = Services.appShell.createWindowlessBrowser(false);
   let elementProto;
@@ -903,8 +958,11 @@ add_task(async function extractReadableContentAndRedactPasswords() {
       <table><caption>Orders</caption><tr><th>Item</th><th>Total</th></tr>
         <tr><td>Book</td><td>12</td></tr></table>`;
     doc.querySelector("input").value = "private-password-value";
-    const actor = { win: doc.defaultView, _refs: new Map() };
-    const extract = mode => BrandAgentChild.prototype.extractPage.call(actor, { mode });
+    const actor = { win: doc.defaultView, document: doc, browsingContext: { id: 1 }, innerWindowId: 1, principalOrigin: "null" };
+    const refStore = new AgentRefStore(actor);
+    const domHelper = new AgentDomSnapshotAndExtract(actor, refStore);
+    const inputHelper = new AgentInputSynthesizer(actor, refStore);
+    const extract = mode => domHelper.extractPage({ mode });
     const all = extract("all");
     Assert.equal(all.outcome, "done");
     for (const mode of ["markdown", "text", "links", "forms", "tables"]) {
@@ -926,23 +984,20 @@ add_task(async function extractReadableContentAndRedactPasswords() {
     const { BrandAgentParent } = ChromeUtils.importESModule(
       "resource:///modules/brandbrowser/actors/BrandAgentParent.sys.mjs"
     );
-    const child = BrandAgentChild.prototype;
     const field = doc.querySelector("input");
-    Object.assign(actor, {
-      _elementIds: new WeakMap(), _refFor: child._refFor, _serializeElement: child._serializeElement,
-      snapshotMetadata: child.snapshotMetadata, browsingContext: { id: 1 },
-      resolveRef: () => ({ element: field }), _focusEditable: () => ({ element: field, outcome: "ready" }),
-      _nextFrame() {},
-    });
+    refStore.resolveRef = () => ({ element: field });
+    refStore.lookupRef = () => ({ element: field });
+    inputHelper._focusEditable = () => ({ element: field, outcome: "ready" });
+    inputHelper._nextFrame = () => {};
     const parent = {
       _snapshotGen: 0, _assertAgentContext() {},
-      _collectTree: gen => child.captureSnapshot.call(actor, { snapshotGen: gen, scopeRef: "@f0e1" }),
+      _collectTree: gen => domHelper.captureSnapshot({ snapshotGen: gen, scopeRef: "@f0e1" }),
     };
     for (const autocomplete of ["", "section-login current-password", "new-password"]) {
       field.type = autocomplete ? "text" : "password";
       field.setAttribute("autocomplete", autocomplete);
       const secret = field.value = "private-password-value";
-      Assert.equal(child.inspectRef.call(actor, { ref: "@f0e1" }).value, "");
+      Assert.equal(domHelper.inspectRef({ ref: "@f0e1" }).value, "");
       for (const format of ["json", "compact"]) {
         const snapshot = await BrandAgentParent.prototype.captureSnapshot.call(parent, { format });
         Assert.ok(!JSON.stringify(snapshot).includes(secret));
@@ -957,7 +1012,7 @@ add_task(async function extractReadableContentAndRedactPasswords() {
         for (const outcome of ["done", "value_mismatch", "input_failed"]) {
           field.value = secret;
           field.setSelectionRange(secret.length, secret.length);
-          actor._textInputProcessor = () => ({
+          inputHelper._textInputProcessor = () => ({
             commitCompositionWith(text) {
               if (outcome === "input_failed") {
                 throw new Error(secret);
@@ -967,7 +1022,7 @@ add_task(async function extractReadableContentAndRedactPasswords() {
               }
             },
           });
-          const reply = await child[method].call(actor, { ref: "@f0e1", text: "x", clear: false });
+          const reply = await inputHelper[method]({ ref: "@f0e1", text: "x", clear: false });
           Assert.equal(reply.outcome, outcome);
           Assert.equal(reply.value_after, "");
           Assert.ok(!JSON.stringify(reply).includes(secret));

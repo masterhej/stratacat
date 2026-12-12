@@ -59,7 +59,6 @@ function activeBrand(win) {
   const id = embedder?.hasAttribute?.("usercontextid")
     ? Number(embedder.getAttribute("usercontextid"))
     : BrandRouter.activeWindowUserContextId(
-        win.docShell?.chromeEventHandler?.ownerGlobal ??
         win.docShell?.chromeEventHandler?.ownerDocument?.defaultView,
       );
   if (!(id > 0)) {

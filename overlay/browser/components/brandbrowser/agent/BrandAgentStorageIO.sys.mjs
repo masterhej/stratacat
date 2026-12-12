@@ -103,21 +103,23 @@ export function assertNotSymlink(filePath, label = "file", { checkParents = true
   }
 }
 
-function normalizeNativePath(value) {
-  requirePathUtils();
-  const raw = String(value ?? "");
-  if (!raw || raw.includes("\0")) {
-    throw agentError("invalid_params", "Path must be a non-empty string without null bytes");
-  }
-  if (typeof PathUtils.normalize === "function") {
-    try {
-      return PathUtils.normalize(raw);
-    } catch (error) {
-      throw agentError("invalid_params", `Invalid path: ${error?.message ?? raw}`);
-    }
-  }
+function isPathNotFoundError(error) {
+  const msg = String(error?.message ?? error ?? "");
+  return (
+    error?.name === "NotFoundError" ||
+    error?.code === "ENOENT" ||
+    (typeof Cr !== "undefined" &&
+      (error?.result === Cr?.NS_ERROR_FILE_NOT_FOUND ||
+        error?.result === Cr?.NS_ERROR_FILE_TARGET_DOES_NOT_EXIST)) ||
+    /NS_ERROR_FILE_NOT_FOUND|NS_ERROR_FILE_TARGET_DOES_NOT_EXIST|NS_ERROR_FILE_UNRECOGNIZED_PATH|ENOENT|No such file/iu.test(msg)
+  );
+}
+
+function lexicalNormalizePath(raw) {
   const prefixMatch = /^([A-Za-z]:[\\/]+|[\\/]+)/u.exec(raw);
-  const prefix = prefixMatch ? prefixMatch[1].replace(/\\/gu, "/") : "";
+  const prefix = prefixMatch
+    ? (isWindowsPlatform() ? prefixMatch[1].replace(/\//gu, "\\") : prefixMatch[1].replace(/\\/gu, "/"))
+    : "";
   const rest = prefix ? raw.slice(prefixMatch[0].length) : raw;
   const parts = [];
   for (const part of rest.split(/[\\/]+/u)) {
@@ -133,7 +135,56 @@ function normalizeNativePath(value) {
       parts.push(part);
     }
   }
-  return prefix + parts.join(isWindowsPlatform() ? "\\" : "/");
+  const sep = isWindowsPlatform() ? "\\" : "/";
+  if (!parts.length && prefix) {
+    return prefix;
+  }
+  return prefix + parts.join(sep);
+}
+
+function normalizeNativePath(value) {
+  requirePathUtils();
+  const raw = String(value ?? "");
+  if (!raw || raw.includes("\0")) {
+    throw agentError("invalid_params", "Path must be a non-empty string without null bytes");
+  }
+  const lexical = lexicalNormalizePath(raw);
+  if (typeof PathUtils.normalize !== "function") {
+    return lexical;
+  }
+  try {
+    return PathUtils.normalize(lexical);
+  } catch (error) {
+    if (!isPathNotFoundError(error)) {
+      throw agentError("invalid_params", `Invalid path: ${error?.message ?? raw}`);
+    }
+  }
+  // Firefox 153 PathUtils.normalize() resolves realpath and throws NS_ERROR_FILE_NOT_FOUND
+  // when a target file or directory has not been created yet. Resolve the nearest existing
+  // ancestor canonically and re-join the uncreated trailing segments.
+  if (typeof PathUtils.parent !== "function" || typeof PathUtils.filename !== "function") {
+    return lexical;
+  }
+  const trailing = [];
+  let cur = lexical;
+  for (let depth = 0; depth < 64; depth++) {
+    const parent = PathUtils.parent(cur);
+    const leaf = PathUtils.filename(cur);
+    if (!parent || parent === cur || !leaf) {
+      break;
+    }
+    trailing.unshift(leaf);
+    cur = parent;
+    try {
+      const resolvedBase = PathUtils.normalize(cur);
+      return PathUtils.join(resolvedBase, ...trailing);
+    } catch (error) {
+      if (!isPathNotFoundError(error)) {
+        throw agentError("invalid_params", `Invalid path: ${error?.message ?? raw}`);
+      }
+    }
+  }
+  return lexical;
 }
 
 function splitPathComponents(value) {

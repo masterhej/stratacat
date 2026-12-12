@@ -468,7 +468,12 @@ test("L2 BrandAgentTabController: atomic claimTab swap, closeTab dialog/handoff 
     overrideDPPX: 0,
     touchEventsOverride: "none",
     setRDMPaneMaxTouchPoints(n) { touchPts = n; },
-    setGeolocationServiceOverride(pos) { geoSet = pos; },
+    setGeolocationServiceOverride(...args) {
+      if (args.length > 0 && (args[0] === null || typeof args[0] !== "object")) {
+        throw new TypeError("BrowsingContext.setGeolocationServiceOverride: Argument 1 is not an object.");
+      }
+      geoSet = args.length ? args[0] : null;
+    },
   };
   let removedTab = false;
   const win = {
@@ -895,4 +900,119 @@ test("L2 BrandAgentCookiePersistence: single-flight AES key, immediate flush, en
   assert.equal(storedCookies[0].name, "sid");
   assert.equal(storedCookies[0].value, "session-secret");
   assert.equal(storedCookies[0].isSession, true);
+});
+
+test("Firefox 153 realpath/isSymlink semantics: non-existent target paths succeed while real & dangling symlinks fail closed", async () => {
+  const vfs = makeVirtualFS();
+  const symlinks = new Set(["/brand-dl/sess-1/link.pdf", "/brand-dl/sess-1/dangling.pdf"]);
+  const existing = new Set(["/", "/brand-dl", "/brand-dl/sess-1", "/brand-dl/sess-1/link.pdf"]);
+  const Cr = {
+    NS_ERROR_FILE_NOT_FOUND: 0x80520012,
+    NS_ERROR_FILE_TARGET_DOES_NOT_EXIST: 0x80520006,
+  };
+  const strictPathUtils = {
+    ...vfs.PathUtils,
+    normalize(p) {
+      const clean = path.posix.normalize(String(p));
+      if (!existing.has(clean)) {
+        const err = new Error(`PathUtils.normalize: NS_ERROR_FILE_NOT_FOUND (${clean})`);
+        err.result = Cr.NS_ERROR_FILE_NOT_FOUND;
+        throw err;
+      }
+      return clean;
+    },
+  };
+  class StrictNsIFile {
+    constructor(p) {
+      this.path = p;
+    }
+    exists() {
+      return existing.has(this.path);
+    }
+    isSymlink() {
+      if (symlinks.has(this.path)) {
+        return true;
+      }
+      if (!existing.has(this.path)) {
+        const err = new Error(`Component returned failure code: 0x80520012 (NS_ERROR_FILE_NOT_FOUND) [nsIFile.isSymlink]`);
+        err.result = Cr.NS_ERROR_FILE_NOT_FOUND;
+        throw err;
+      }
+      return false;
+    }
+    normalize() {
+      this.path = strictPathUtils.normalize(this.path);
+    }
+  }
+  const loader = createGeckoModuleLoader({
+    mocks: {
+      "resource://gre/modules/FileUtils.sys.mjs": { FileUtils: { File: StrictNsIFile } },
+      "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs": {
+        ensureBrandDownloadRoot: async () => "/brand-dl",
+        resolveBrandDownloadRoot: () => "/brand-dl",
+        resolveBrandUploadRoot: () => "/brand-up",
+      },
+      "resource:///modules/brandbrowser/BrandCatalog.sys.mjs": {
+        BrandCatalog: { getCachedBrand: () => null },
+      },
+      "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs": {
+        BrandAgentFileBroker: {},
+      },
+      "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs": {
+        BrandTunnelManager: {},
+      },
+    },
+    globals: {
+      PathUtils: strictPathUtils,
+      IOUtils: {
+        ...vfs.IOUtils,
+        async makeDirectory(dir, opts) {
+          await vfs.IOUtils.makeDirectory(dir, opts);
+          existing.add(path.posix.normalize(String(dir)));
+        },
+        async stat(p) {
+          const clean = path.posix.normalize(String(p));
+          if (existing.has(clean) && !symlinks.has(clean)) {
+            return { type: "directory", size: 0, permissions: 0o700 };
+          }
+          const err = new Error(`ENOENT: ${clean}`);
+          err.name = "NotFoundError";
+          throw err;
+        },
+      },
+      Services: { appinfo: { OS: "Linux" } },
+      Cr,
+    },
+  });
+
+  const io = loader.load("overlay/browser/components/brandbrowser/agent/BrandAgentStorageIO.sys.mjs");
+  const { BrandAgentArtifactsAndMedia } = loader.load(
+    "overlay/browser/components/brandbrowser/agent/BrandAgentArtifactsAndMedia.sys.mjs",
+  );
+
+  // StorageIO resolves non-existent nested path cleanly under real Firefox 153 PathUtils.normalize
+  assert.equal(io.resolveConfinedPath("/brand-dl", "sess-1", "nested/new-report.pdf"), "/brand-dl/sess-1/nested/new-report.pdf");
+  assert.doesNotThrow(() => io.assertNotSymlink("/brand-dl/sess-1/new-report.pdf", "artifact", { checkParents: false }));
+  assert.throws(
+    () => io.assertNotSymlink("/brand-dl/sess-1/link.pdf", "artifact", { checkParents: false }),
+    err => err.agentCode === "symlink_rejected",
+  );
+  assert.throws(
+    () => io.assertNotSymlink("/brand-dl/sess-1/dangling.pdf", "artifact", { checkParents: false }),
+    err => err.agentCode === "symlink_rejected",
+  );
+
+  // ArtifactsAndMedia resolves non-existent PDF target cleanly and rejects both real & dangling symlinks
+  const media = new BrandAgentArtifactsAndMedia();
+  const session = { id: "sess-1", brandUuid: "b1" };
+  const target = await media.resolveConfinedArtifactPath(session, "reports/audit-live.pdf", "fallback.pdf");
+  assert.equal(target, "/brand-dl/sess-1/reports/audit-live.pdf");
+  await assert.rejects(
+    media.resolveConfinedArtifactPath(session, "link.pdf", "fallback.pdf"),
+    err => err.agentCode === "path_outside_root",
+  );
+  await assert.rejects(
+    media.resolveConfinedArtifactPath(session, "dangling.pdf", "fallback.pdf"),
+    err => err.agentCode === "path_outside_root",
+  );
 });

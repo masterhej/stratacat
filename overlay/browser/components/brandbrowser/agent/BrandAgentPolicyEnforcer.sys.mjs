@@ -323,8 +323,13 @@ export class BrandAgentPolicyEnforcer {
     return policies;
   }
 
-  publishContentPolicies({ immediate = false } = {}) {
+  publishContentPolicies({ immediate = true } = {}) {
     if (immediate || this._publishCoalesceMs < 0) {
+      if (this._publishTimer != null) {
+        this._clearTimer(this._publishTimer);
+        this._publishTimer = null;
+      }
+      this._publishPromise = null;
       return Promise.resolve(this._publishContentPoliciesNow());
     }
     if (this._publishPromise) {
