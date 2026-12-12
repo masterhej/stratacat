@@ -1,4 +1,8 @@
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import {
+  AGENT_EPHEMERAL_ATTR,
+  isAgentEphemeralTabState,
+} from "resource:///modules/brandbrowser/core/BrandAgentLifecycle.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -523,11 +527,14 @@ export const BrandRouter = {
     };
     scrubCookies(sessionState);
 
+    const keepTabState = tab =>
+      !isAgentEphemeralTabState(tab) && keepContext(tabStateContextId(tab));
+
     const keepGroup = group => {
       if (!Array.isArray(group?.tabs)) {
         return false;
       }
-      group.tabs = group.tabs.filter(tab => keepContext(tabStateContextId(tab)));
+      group.tabs = group.tabs.filter(keepTabState);
       return group.tabs.length > 0;
     };
     const scrubWindow = (windowState, keepEmptyWindow) => {
@@ -544,7 +551,7 @@ export const BrandRouter = {
         const selected = windowState.tabs[windowState.selected - 1];
         replaceArrayContents(
           windowState.tabs,
-          windowState.tabs.filter((tab) => keepContext(tabStateContextId(tab))),
+          windowState.tabs.filter(keepTabState),
         );
         if (windowState.selected !== undefined) {
           windowState.selected = Math.max(
@@ -560,7 +567,7 @@ export const BrandRouter = {
         replaceArrayContents(
           windowState._closedTabs,
           windowState._closedTabs.filter((closedTab) =>
-            keepContext(tabStateContextId(closedTab?.state ?? closedTab)),
+            keepTabState(closedTab?.state ?? closedTab),
           ),
         );
       }
@@ -568,7 +575,7 @@ export const BrandRouter = {
         replaceArrayContents(
           windowState.closedTabs,
           windowState.closedTabs.filter((closedTab) =>
-            keepContext(tabStateContextId(closedTab?.state ?? closedTab)),
+            keepTabState(closedTab?.state ?? closedTab),
           ),
         );
       }
@@ -605,7 +612,11 @@ export const BrandRouter = {
   },
 
   noteClosedTab(tab) {
-    if (tab?.linkedBrowser?._brandAgentJobOwnerId || tab?.linkedBrowser?.browsingContext?.agentJobOwnerId) {
+    if (
+      tab?.getAttribute?.(AGENT_EPHEMERAL_ATTR) === "1" ||
+      tab?.linkedBrowser?._brandAgentJobOwnerId ||
+      tab?.linkedBrowser?.browsingContext?.agentJobOwnerId
+    ) {
       return null;
     }
     let userContextId = contextIdFromBrowserLike(tab);

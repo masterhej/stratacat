@@ -469,13 +469,15 @@ diff --git a/browser/components/tabbrowser/content/tabbrowser.js b/browser/compo
          b = NewTabPagePreloading.getPreloadedBrowser(window);
          if (b) {
            usingPreloadedContent = true;
-@@ -4381,6 +4401,10 @@
+@@ -4381,6 +4401,12 @@
          });
        }
  
 +      if (agentJobOwnerId) {
 +        b._brandAgentKeepAlive = true;
 +        b._brandAgentJobOwnerId = agentJobOwnerId;
++        tab.setAttribute("stratacat-agent-owned", "1");
++        tab.setAttribute("stratacat-agent-ephemeral", "1");
 +      }
        tab.linkedBrowser = b;
  
@@ -853,3 +855,50 @@ diff --git a/toolkit/mozapps/handling/ContentDispatchChooser.sys.mjs b/toolkit/m
      const isStandardProtocol = E10SUtils.STANDARD_SAFE_PROTOCOLS.includes(
        aURI.scheme
      );
+diff --git a/browser/components/sessionstore/TabState.sys.mjs b/browser/components/sessionstore/TabState.sys.mjs
+--- a/browser/components/sessionstore/TabState.sys.mjs
++++ b/browser/components/sessionstore/TabState.sys.mjs
+@@ -75,6 +75,14 @@
+     }
+ 
+     tabData.hidden = tab.hidden;
++
++    if (
++      tab.getAttribute("stratacat-agent-ephemeral") === "1" ||
++      browser?._brandAgentKeepAlive ||
++      browser?.browsingContext?.agentJobOwnerId > 0
++    ) {
++      tabData.stratacatAgentEphemeral = true;
++    }
+ 
+     if (browser.audioMuted) {
+       tabData.muted = true;
+diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/components/sessionstore/SessionStore.sys.mjs
+--- a/browser/components/sessionstore/SessionStore.sys.mjs
++++ b/browser/components/sessionstore/SessionStore.sys.mjs
+@@ -7553,6 +7553,12 @@
+    * @returns boolean
+    */
+   _shouldSaveTabState: function ssi_shouldSaveTabState(aTabState) {
++    if (
++      aTabState?.stratacatAgentEphemeral ||
++      aTabState?.attributes?.["stratacat-agent-ephemeral"] === "1"
++    ) {
++      return false;
++    }
+     // If the tab has only a transient about: history entry, no other
+     // session history, and no userTypedValue, then we don't actually want to
+     // store this tab's data.
+@@ -7598,6 +7604,12 @@
+    * @returns boolean
+    */
+   _shouldSaveTab: function ssi_shouldSaveTab(aTabState) {
++    if (
++      aTabState?.stratacatAgentEphemeral ||
++      aTabState?.attributes?.["stratacat-agent-ephemeral"] === "1"
++    ) {
++      return false;
++    }
+     // If the tab has one of the following transient about: history entry, no
+     // userTypedValue, and no customizemode attribute, then we don't actually
+     // want to write this tab's data to disk.

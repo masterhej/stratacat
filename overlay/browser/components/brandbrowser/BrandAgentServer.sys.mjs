@@ -4,6 +4,7 @@ import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
   AGENT_CAPABILITIES,
   AGENT_PROTOCOL_VERSION,
+  METHOD_META,
   NdjsonFramer,
   computeAgentSocketLayout,
   isControlLaneMethod,
@@ -80,14 +81,18 @@ function errorDataFor(ex) {
   return payload;
 }
 
+let nextConnectionId = 0;
+
 class AgentClientConnection {
   constructor(server, transport) {
     this.server = server;
     this.transport = transport;
+    this.connectionId = `conn-${++nextConnectionId}`;
     this.framer = new NdjsonFramer({ maxLineBytes: MAX_LINE_BYTES });
     this.authenticated = false;
     this.authScope = null;
     this.sessionId = null;
+    this.boundSessionIds = new Set();
     this.clientName = "";
     this.closed = false;
     this.pendingRequests = 0;
@@ -206,6 +211,13 @@ class AgentClientConnection {
       error.agentCode = "not_authenticated";
       throw error;
     }
+    const methodMeta = METHOD_META[method];
+    if (methodMeta?.auth_tier === "management" && this.authScope !== "management") {
+      const error = new Error(`Method ${method} requires management scope`);
+      error.rpcCode = -32001;
+      error.agentCode = "unauthorized_scope";
+      throw error;
+    }
     if (this.authScope === "session" && (params.session_id !== this.sessionId ||
         method === "session.start" || method === "brands.list")) {
       const error = new Error("This connection is restricted to a different agent session");
@@ -213,7 +225,7 @@ class AgentClientConnection {
       error.agentCode = "session_mismatch";
       throw error;
     }
-    if (params.session_token != null) {
+    if (params.session_token != null && method !== "session.attach") {
       const tokenSession = BrandAgentManager.sessionForToken(params.session_token);
       if (!tokenSession || (params.session_id && tokenSession.id != params.session_id)) {
         const error = new Error("Invalid per-session token");
@@ -222,12 +234,22 @@ class AgentClientConnection {
         throw error;
       }
     }
-    return BrandAgentManager.dispatch(method, params, {
+    const result = await BrandAgentManager.dispatch(method, params, {
       controlLane: isControlLaneMethod(method),
+      connectionId: this.connectionId,
       clientName: this.clientName,
       authScope: this.authScope,
+      sendEvent: event => this.send({ jsonrpc: "2.0", method: "agent.event", params: event }),
       stillConnected: () => !this.closed && this.server.listening && this.server._enabled(),
     });
+    if ((method === "session.start" || method === "session.attach") && result?.session_id) {
+      this.boundSessionIds.add(result.session_id);
+      if (method === "session.attach" && this.authScope === "bootstrap") {
+        this.authScope = "session";
+        this.sessionId = result.session_id;
+      }
+    }
+    return result;
   }
 
   _authenticate(params) {
@@ -250,6 +272,10 @@ class AgentClientConnection {
       this.authenticated = true;
       this.authScope = "session";
       this.sessionId = session.id;
+      this.boundSessionIds.add(session.id);
+      BrandAgentManager.bindConnectionToSession?.(session.id, this.connectionId, {
+        sendEvent: event => this.send({ jsonrpc: "2.0", method: "agent.event", params: event }),
+      });
     }
     this._clearAuthTimer();
     this.clientName = String(params?.client_name ?? "");
@@ -331,6 +357,11 @@ class AgentClientConnection {
       this.transport.close(Cr.NS_BINDING_ABORTED);
     } catch (ex) {}
     this.server._clients.delete(this);
+    try {
+      BrandAgentManager.onConnectionClosed?.(this.connectionId);
+    } catch (ex) {
+      console.error("BrandAgentServer: connection close callback failed", ex);
+    }
   }
 }
 

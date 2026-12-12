@@ -16,6 +16,8 @@ const SINGLE_PROFILE_PREF = "stratacat.singleProfileMode";
 const HIDDEN = "brand-hidden";
 const EXTENSION_TAB = "brand-extension-tab";
 const AGENT_STATE = "brand-agent-state";
+const AGENT_EPHEMERAL = "stratacat-agent-ephemeral";
+const AGENT_HOLDER_ATTR = "brand-agent-holder";
 const TAB_AGENT_STATES = new Set(["active", "paused", "handoff", "shared"]);
 const DEFAULT_ACCENT = "#7c5cff";
 const TINTABLE_THEME_IDS = new Set([
@@ -596,8 +598,23 @@ export class BrandWindowController {
       if (tab.getAttribute(AGENT_STATE) !== state) {
         tab.setAttribute(AGENT_STATE, state);
       }
-    } else if (tab.hasAttribute(AGENT_STATE)) {
-      tab.removeAttribute(AGENT_STATE);
+      const holder = this.backend.getTabAgentHolder?.(tab);
+      const label = holder?.client_name || holder?.client_id || holder?.session_id || "";
+      if (label) {
+        const tooltip = holder?.purpose ? `${label} (${holder.purpose})` : label;
+        if (tab.getAttribute(AGENT_HOLDER_ATTR) !== tooltip) {
+          tab.setAttribute(AGENT_HOLDER_ATTR, tooltip);
+        }
+      } else if (tab.hasAttribute(AGENT_HOLDER_ATTR)) {
+        tab.removeAttribute(AGENT_HOLDER_ATTR);
+      }
+    } else {
+      if (tab.hasAttribute(AGENT_STATE)) {
+        tab.removeAttribute(AGENT_STATE);
+      }
+      if (tab.hasAttribute(AGENT_HOLDER_ATTR)) {
+        tab.removeAttribute(AGENT_HOLDER_ATTR);
+      }
     }
   }
 
@@ -793,6 +810,9 @@ export class BrandWindowController {
   }
 
   isVisibleInBrand(tab, uuid = this.active_brand_uuid, uri) {
+    if (tab?.getAttribute?.(AGENT_EPHEMERAL) === "1") {
+      return false;
+    }
     const extension = this.isExtensionTab(tab, uri);
     return this.belongsTo(tab, uuid) || (uuid !== null && extension);
   }
@@ -815,10 +835,13 @@ export class BrandWindowController {
 
   targetTab(uuid) {
     const remembered = this.selectedTabs.get(uuid);
-    if (remembered?.isConnected && !remembered.hidden && this.belongsTo(remembered, uuid)) {
+    if (remembered?.isConnected && !remembered.hidden &&
+        this.belongsTo(remembered, uuid) && this.isVisibleInBrand(remembered, uuid)) {
       return remembered;
     }
-    return Array.from(this.browser.tabs).find(tab => !tab.hidden && this.belongsTo(tab, uuid));
+    return Array.from(this.browser.tabs).find(tab =>
+      !tab.hidden && this.belongsTo(tab, uuid) && this.isVisibleInBrand(tab, uuid)
+    );
   }
 
   createTab(uuid, url) {
@@ -857,7 +880,9 @@ export class BrandWindowController {
     try {
       // Create the tab in the destination container before any navigation.
       tab = (!newTab && !url && (
-        this.belongsTo(selected, uuid) && !selected.hidden ? selected : this.targetTab(uuid)
+        this.belongsTo(selected, uuid) && !selected.hidden && this.isVisibleInBrand(selected, uuid)
+          ? selected
+          : this.targetTab(uuid)
       )) || this.createTab(uuid, url);
       if (!tab) {
         throw new Error("Could not create a brand tab");
@@ -1460,7 +1485,9 @@ export class BrandWindowController {
     let count = 0;
     for (const window of this.browserWindows()) {
       count += Array.from(window.gBrowser.tabs).filter(tab =>
-        !tab.closing && Number(tab.getAttribute("usercontextid")) === Number(brand.userContextId)
+        !tab.closing &&
+        tab.getAttribute?.(AGENT_EPHEMERAL) !== "1" &&
+        Number(tab.getAttribute("usercontextid")) === Number(brand.userContextId)
       ).length;
     }
     return count;
@@ -1673,6 +1700,7 @@ export class BrandWindowController {
       tab.removeAttribute(HIDDEN);
       tab.removeAttribute(EXTENSION_TAB);
       tab.removeAttribute(AGENT_STATE);
+      tab.removeAttribute(AGENT_HOLDER_ATTR);
     }
     const root = this.document.documentElement;
     root.removeAttribute("brandbrowser-ready");

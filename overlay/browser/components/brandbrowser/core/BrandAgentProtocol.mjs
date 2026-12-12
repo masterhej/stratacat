@@ -611,12 +611,25 @@ export function validateRpcParams(method, params = {}) {
         errors.push("allowed_origins must be an array of strings");
       }
       optionalNumber(params, "ttl_ms", errors, { min: 1, integer: true });
+      optionalNumber(params, "ttl_s", errors, { min: 1, integer: true });
+      optionalNumber(params, "orphan_grace_s", errors, { min: 1, integer: true });
+      optionalNumber(params, "wait_timeout_s", errors, { min: 1, integer: true });
       optionalString(params, "client_name", errors);
+      optionalString(params, "client_id", errors);
+      optionalString(params, "purpose", errors);
+      optionalChoice(params, "if_busy", ["error", "wait", "takeover"], errors);
+      optionalBoolean(params, "force", errors);
       break;
     case "session.status":
+      requireString(params, "session_id", errors);
+      break;
     case "session.stop":
+      requireString(params, "session_id", errors);
+      optionalChoice(params, "keep_tabs", ["none", "handed_off", "all"], errors);
+      break;
     case "tab.list":
       requireString(params, "session_id", errors);
+      optionalBoolean(params, "include_pool", errors);
       break;
     case "tab.open":
       requireString(params, "session_id", errors);
@@ -632,8 +645,23 @@ export function validateRpcParams(method, params = {}) {
       }
       break;
     case "tab.release":
+      validateSessionAndTab(params, errors, { tab: true });
+      optionalChoice(params, "to", ["brand", "human"], errors);
+      break;
+    case "tab.claim":
+      validateSessionAndTab(params, errors, { tab: true });
+      optionalChoice(params, "if_busy", ["error", "wait", "takeover"], errors);
+      optionalNumber(params, "wait_timeout_s", errors, { min: 1, integer: true });
+      break;
     case "tab.close":
       validateSessionAndTab(params, errors, { tab: true });
+      break;
+    case "brand.lock":
+      requireString(params, "session_id", errors);
+      requireString(params, "name", errors);
+      optionalChoice(params, "action", ["acquire", "release", "renew"], errors);
+      optionalNumber(params, "ttl_s", errors, { min: 1, integer: true });
+      optionalNumber(params, "wait_timeout_s", errors, { min: 0, integer: true });
       break;
     case "tab.navigate": {
       validateSessionAndTab(params, errors, { tab: true });

@@ -1778,6 +1778,10 @@ export const BrandBackendAdapter = {
     return lazy.BrandAgentManager.getTabAgentState(tab);
   },
 
+  getTabAgentHolder(tab) {
+    return lazy.BrandAgentManager.getTabAgentHolder?.(tab) ?? null;
+  },
+
   listBrands() {
     // Keep the rail attachable while storage is unavailable. Mutations still
     // require a successfully opened catalog.
