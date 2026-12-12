@@ -41,7 +41,7 @@ Agent access is disabled by default on every brand profile.
 export STRATACAT_MANAGEMENT_TOKEN_FILE=/path/to/profile/agent-management.token
 stratacat-agent brand create \
   --name "Acme Local" \
-  --agent '{"enabled":true,"navigate_allow":["https://*.example.com"],"max_sessions":4}'
+  --agent '{"enabled":true,"navigate_allow":["https://*.example.com"],"max_sessions_per_brand":4}'
 ```
 
 ## 3. Start a Session and Take Your First Actions

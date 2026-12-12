@@ -19,7 +19,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - name: Run Node tests
+      - name: Check generated agent contract drift
+        run: node scripts/gen-agent-contract.mjs --check
+      - name: Run Node unit tests
         run: node --test tests/unit/*.test.mjs overlay/browser/components/brandbrowser/content/brand-ui.test.mjs
 
   go-tests:
@@ -30,6 +32,7 @@ jobs:
         module: [tools/vpn-bridge, tools/agent-mcp]
         target:
           - {os: linux, arch: amd64}
+          - {os: linux, arch: arm64}
           - {os: darwin, arch: arm64}
           - {os: darwin, arch: amd64}
           - {os: windows, arch: amd64}
@@ -47,6 +50,9 @@ jobs:
       - name: Run native tests with the race detector
         if: matrix.target.os == 'linux' && matrix.target.arch == 'amd64'
         run: go test -race ./...
+      - name: Run Go fuzz smoke tests
+        if: matrix.module == 'tools/agent-mcp' && matrix.target.os == 'linux' && matrix.target.arch == 'amd64'
+        run: go test -run '^$' -fuzz=FuzzYAMLBrandParser -fuzztime=10s ./internal/cli
       - name: Verify target build
         env:
           GOOS: ${{ matrix.target.os }}

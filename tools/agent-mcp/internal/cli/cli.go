@@ -52,6 +52,10 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
 	}
+	var reported *reportedError
+	if errors.As(err, &reported) {
+		return cliExitCode(reported.code)
+	}
 	structured := describeCLIError(err)
 	structured.Message = browser.ScrubSensitiveText(structured.Message, seenTokens...)
 	structured.Hint = browser.ScrubSensitiveText(structured.Hint, seenTokens...)
@@ -241,10 +245,18 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		if len(args) == 0 {
 			return invalidParamsError(errors.New("usage: stratacat-agent audit query"))
 		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent audit query [flags]")
+			return flag.ErrHelp
+		}
 		return runAuditCommand(ctx, args[0], args[1:], o, out, seenTokens)
 	} else if name == "trace" {
 		if len(args) == 0 {
-			return invalidParamsError(errors.New("usage: stratacat-agent trace view <trace.jsonl|dir>"))
+			return invalidParamsError(errors.New("usage: stratacat-agent trace view|replay <trace.jsonl|trace.zip|dir>"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent trace view|replay <trace.jsonl|trace.zip|dir> [flags]")
+			return flag.ErrHelp
 		}
 		return runTraceCommand(args[0], args[1:], o, out)
 	} else if name == "handoff" && len(args) > 0 &&
@@ -270,9 +282,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			}
 			return usageOrInvalidParams(err)
 		}
+		browserVersion := discoverBrowserVersion(ctx, o.target)
 		payload := map[string]any{
 			"client":           "stratacat-agent",
+			"version":          browser.ServerVersion,
 			"client_version":   browser.ServerVersion,
+			"browser_version":  browserVersion,
 			"protocol_version": browser.ProtocolVersion,
 			"go_version":       runtime.Version(),
 			"os":               runtime.GOOS,
@@ -293,6 +308,24 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return usageOrInvalidParams(err)
 		}
 		return runDoctor(ctx, o, out)
+
+	case "watchdog":
+		interval := fs.Duration("interval", defaultWatchdogInterval(), "Interval between agent.health probes and WATCHDOG notifications")
+		probeTimeout := fs.Duration("probe-timeout", 2*time.Second, "Maximum duration of one agent.health probe")
+		maxFailures := fs.Int("max-failures", 3, "Consecutive probe failures before exiting non-zero")
+		once := fs.Bool("once", false, "Run exactly one probe and exit")
+		if err := parseFlags(fs, args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				printHelp()
+			}
+			return usageOrInvalidParams(err)
+		}
+		if fs.NArg() != 0 {
+			return invalidParamsError(errors.New("watchdog takes no positional arguments"))
+		}
+		return runWatchdog(ctx, o.target, watchdogConfig{
+			interval: *interval, probeTimeout: *probeTimeout, maxFailures: *maxFailures, once: *once,
+		})
 
 	case "session list":
 		if err := parseFlags(fs, args); err != nil {
@@ -366,7 +399,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		}
 		asset, err := fsbroker.StageFileWithLimit(*root, *path, *dest, *limit)
 		if err != nil {
-			return err
+			return writeStageFileError(stderr, *root, *path, err)
 		}
 		return printJSON(out, asset, true)
 	}
@@ -392,6 +425,51 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		}
 	})
 	return runCommand(ctx, o, tool, params, output, out, stderr, seenTokens)
+}
+
+func discoverBrowserVersion(ctx context.Context, target client.Target) string {
+	fallback := browser.ServerVersion
+	probeCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+
+	var discovery client.Discovery
+	var err error
+	hasExplicitTarget := target.Socket != "" || target.Profile != "" || target.Instance != "" || client.AgentSocketEnv() != "" || client.AgentInstanceEnv() != ""
+	if hasExplicitTarget {
+		discovery, err = target.Resolve()
+	} else {
+		instances := client.DiscoverInDirs(target.SocketDir)
+		if len(instances) > 0 {
+			discovery = instances[0]
+		} else {
+			err = errors.New("no discovered agent instance")
+		}
+	}
+	if err != nil {
+		return fallback
+	}
+	if discovery.VersionString != "" {
+		fallback = discovery.VersionString
+	}
+	conn, err := client.Connect(probeCtx, client.Target{Socket: discovery.Address()}, "")
+	if err != nil {
+		return fallback
+	}
+	defer conn.Close()
+	var info struct {
+		BrowserVersion string `json:"browser_version"`
+		Version        string `json:"version"`
+	}
+	if err := conn.Call(probeCtx, "agent.info", map[string]any{}, &info); err != nil {
+		return fallback
+	}
+	if info.BrowserVersion != "" {
+		return info.BrowserVersion
+	}
+	if info.Version != "" {
+		return info.Version
+	}
+	return fallback
 }
 
 func runSessionList(ctx context.Context, o options, out io.Writer) error {
@@ -454,7 +532,15 @@ func runDoctor(ctx context.Context, o options, out io.Writer) error {
 		dirReports = append(dirReports, rep)
 	}
 	instances := client.DiscoverInDirs(o.target.SocketDir)
-	cached, cacheDir, _ := listCachedSessions(o.cacheKey)
+	discoveryFiles := inspectDiscoveryFiles(dirs)
+	cached, cacheDir, cacheErr := listCachedSessions(o.cacheKey)
+	cacheDiagnostics, cacheInspectErr := inspectCacheFiles(cacheDir)
+	if cacheErr != nil {
+		cacheDiagnostics = append(cacheDiagnostics, describeCacheDirError(cacheDir, cacheErr))
+	}
+	if cacheInspectErr != nil {
+		cacheDiagnostics = append(cacheDiagnostics, describeCacheDirError(cacheDir, cacheInspectErr))
+	}
 	type cachedSummary struct {
 		Brand     string `json:"brand"`
 		SessionID string `json:"session_id"`
@@ -473,8 +559,8 @@ func runDoctor(ctx context.Context, o options, out io.Writer) error {
 	for _, key := range []string{
 		"STRATACAT_AGENT_SOCK", "BRANDBROWSER_AGENT_SOCK",
 		"STRATACAT_AGENT_SOCKET_DIR", "STRATACAT_INSTANCE", "STRATACAT_INSTANCE_NAME",
-		"STRATACAT_AGENT_PROFILE", "STRATACAT_SESSION",
-		"STRATACAT_CLIENT_NAME", "STRATACAT_CLIENT_ID",
+		"STRATACAT_AGENT_PROFILE", "STRATACAT_SESSION", "STRATACAT_ENABLE_AGENT",
+		"STRATACAT_CLIENT_NAME", "STRATACAT_CLIENT_ID", "STRATACAT_CLIENT_PURPOSE",
 		"XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DISPLAY",
 	} {
 		if val := os.Getenv(key); val != "" {
@@ -498,7 +584,18 @@ func runDoctor(ctx context.Context, o options, out io.Writer) error {
 	if len(instances) == 0 {
 		warnings = append(warnings, "No live Stratacat agent instances discovered. Launch Stratacat with --agent (or STRATACAT_ENABLE_AGENT=1, or Settings > Tabs and browsing > Enable local AI agent runtime).")
 	}
-
+	staleCount := 0
+	for _, file := range discoveryFiles {
+		if file.State == "stale" {
+			staleCount++
+		}
+	}
+	if staleCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d stale discovery file(s) advertise sockets that do not accept connections. Restart Stratacat, or remove the stale .json and .sock files listed in discovery_files.", staleCount))
+	}
+	for _, diagnostic := range cacheDiagnostics {
+		warnings = append(warnings, fmt.Sprintf("Cache file problem at %s: %s. %s", diagnostic.Path, diagnostic.Error, diagnostic.Remediation))
+	}
 	var agentBrands []any
 	agentReachable := false
 	var probeTarget client.Target
@@ -528,16 +625,32 @@ func runDoctor(ctx context.Context, o options, out io.Writer) error {
 		cancel()
 	}
 
+	agentEnablement := inspectAgentEnablement(instances, discoveryFiles)
+	brandTotal, brandEnabled := summarizeAgentEnabledBrands(agentBrands)
+	agentEnablement["brand_total"] = brandTotal
+	agentEnablement["brand_enabled_count"] = brandEnabled
+	if status, _ := agentEnablement["status"].(string); status == "disabled_by_environment" || status == "disabled_in_prefs" {
+		warnings = append(warnings, "The local agent runtime appears explicitly disabled. Remove the disabling pref or environment override, then restart Stratacat.")
+	}
+	if agentReachable && brandTotal > 0 && brandEnabled == 0 {
+		hint := "No discovered brand has agent.enabled=true. Enable agent access and navigate_allow on a brand in the Brand Editor, or provision one with brand apply before starting sessions."
+		agentEnablement["brand_remediation"] = hint
+		warnings = append(warnings, hint)
+	}
+
 	report := map[string]any{
 		"client_version":   browser.ServerVersion,
 		"protocol_version": browser.ProtocolVersion,
 		"socket_dirs":      dirReports,
 		"instances":        instances,
+		"discovery_files":  discoveryFiles,
 		"agent_reachable":  agentReachable,
+		"agent_enabled":    agentEnablement,
 		"brands":           agentBrands,
 		"cache_key":        resolveCacheKey(o.cacheKey),
 		"cache_dir":        cacheDir,
 		"cached_sessions":  cacheSummaries,
+		"cache_errors":     cacheDiagnostics,
 		"env_overrides":    envVars,
 		"warnings":         warnings,
 	}
@@ -568,6 +681,11 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 		if params["client_id"] == nil {
 			if cid := os.Getenv("STRATACAT_CLIENT_ID"); cid != "" {
 				params["client_id"], _ = json.Marshal(cid)
+			}
+		}
+		if params["purpose"] == nil {
+			if purpose := os.Getenv("STRATACAT_CLIENT_PURPOSE"); purpose != "" {
+				params["purpose"], _ = json.Marshal(purpose)
 			}
 		}
 	}
@@ -652,7 +770,7 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 		}
 		if !o.showToken {
 			redacted := browser.RedactTokenFieldsJSON(result)
-			printedResult = json.RawMessage(browser.ScrubSensitiveText(string(redacted), *seenTokens...))
+			printedResult = browser.ScrubSensitiveJSON(redacted, *seenTokens...)
 		}
 	case "session.stop":
 		if !o.noCache {
@@ -666,7 +784,7 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 		}
 	}
 	if !(tool.Method == "session.start" && o.showToken) && seenTokens != nil && len(*seenTokens) > 0 {
-		printedResult = json.RawMessage(browser.ScrubSensitiveText(string(printedResult), *seenTokens...))
+		printedResult = browser.ScrubSensitiveJSON(printedResult, *seenTokens...)
 	}
 	return printJSON(out, printedResult, o.compact)
 }
@@ -704,13 +822,13 @@ func envOrLegacy(primary, legacy string) string {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage: stratacat-agent [options] command [arguments]
 Commands:
-  mcp, discover, doctor, health, info, version, stage-file
+  mcp, discover, doctor, watchdog, health, info, version, stage-file
   brands, brand create|apply|update|clone|delete|export|import|policy|cookies|storage
-  catalog backup|restore, audit query, trace view
+  catalog backup|restore, audit query, trace view|replay
   session start|attach|status|heartbeat|renew|stop|force-stop|list|forget
   events, lock, tabs, open, claim, close, release, navigate
   snapshot, find, extract, fetch, screenshot, save-pdf, eval, downloads list|read
-  click, hover, drag, scroll, fill, fill-http-auth, insert, press, select, batch, upload
+  click, hover, drag, scroll, fill, fill-secret, fill-http-auth, insert, press, select, batch, upload
   wait, dialog, network log|capture|body, console, handoff
 
 Options: --socket PATH, --socket-dir DIR, --instance NAME, --profile NAME, --brand NAME, --cache-key KEY, --session ID, --token TOKEN, --json, --no-cache, --show-token

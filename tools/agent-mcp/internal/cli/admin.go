@@ -51,7 +51,7 @@ func resolveManagementToken(o options) (string, error) {
 func scrubRawResult(raw json.RawMessage, seenTokens *[]string) json.RawMessage {
 	cleaned := browser.RedactTokenFieldsJSON(raw)
 	if seenTokens != nil && len(*seenTokens) > 0 {
-		cleaned = json.RawMessage(browser.ScrubSensitiveText(string(cleaned), *seenTokens...))
+		cleaned = browser.ScrubSensitiveJSON(cleaned, *seenTokens...)
 	}
 	return cleaned
 }
@@ -172,9 +172,10 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		return callManagementRPC(ctx, o, "brand.create", params, out, seenTokens)
 
 	case "apply":
-		filePath := fs.String("f", "", "Path to declarative brands JSON file")
-		fileLong := fs.String("file", "", "Path to declarative brands JSON file")
+		filePath := fs.String("f", "", "Path to declarative brands YAML or JSON file")
+		fileLong := fs.String("file", "", "Path to declarative brands YAML or JSON file")
 		prune := fs.Bool("prune", false, "Delete existing non-default brands absent from the file")
+		dryRun := fs.Bool("dry-run", false, "Report create/update/delete decisions without changing brands")
 		if err := parseFlags(fs, args); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
@@ -199,7 +200,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		if err != nil {
 			return invalidParamsError(err)
 		}
-		return runBrandApply(ctx, o, specs, *prune, out, seenTokens)
+		return runBrandApply(ctx, o, specs, *prune, *dryRun, out, seenTokens)
 
 	case "update":
 		patchRaw := fs.String("patch", "", "JSON patch object")
@@ -464,26 +465,35 @@ func parseBrandApplySpecs(raw []byte) ([]map[string]any, error) {
 	if trimmed == "" {
 		return nil, errors.New("empty brand apply specification")
 	}
-	var arr []map[string]any
-	if strings.HasPrefix(trimmed, "[") {
-		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
-			return nil, fmt.Errorf("parse brand specs JSON array: %w", err)
-		}
-		return arr, nil
+	root, err := parseYAMLDocument(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse brand specs YAML or JSON: %w", err)
 	}
-	var wrapper struct {
-		Brands []map[string]any `json:"brands"`
+	var items any
+	switch value := root.(type) {
+	case []any:
+		items = value
+	case map[string]any:
+		items = value["brands"]
+	default:
+		return nil, errors.New("brand apply file must be a brands mapping or a JSON array")
 	}
-	if err := json.Unmarshal([]byte(trimmed), &wrapper); err != nil {
-		return nil, fmt.Errorf("parse brand specs JSON: %w", err)
-	}
-	if len(wrapper.Brands) == 0 {
+	list, ok := items.([]any)
+	if !ok || len(list) == 0 {
 		return nil, errors.New("brand apply file contains no brands")
 	}
-	return wrapper.Brands, nil
+	specs := make([]map[string]any, 0, len(list))
+	for i, item := range list {
+		spec, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("brand entry %d must be a mapping", i+1)
+		}
+		specs = append(specs, spec)
+	}
+	return specs, nil
 }
 
-func runBrandApply(ctx context.Context, o options, specs []map[string]any, prune bool, out io.Writer, seenTokens *[]string) error {
+func runBrandApply(ctx context.Context, o options, specs []map[string]any, prune, dryRun bool, out io.Writer, seenTokens *[]string) error {
 	tok, err := resolveManagementToken(o)
 	if err != nil {
 		return err
@@ -498,20 +508,26 @@ func runBrandApply(ctx context.Context, o options, specs []map[string]any, prune
 	defer conn.Close()
 
 	var listed struct {
-		Brands []struct {
-			UUID string `json:"uuid"`
-			Name string `json:"name"`
-		} `json:"brands"`
+		Brands []map[string]any `json:"brands"`
 	}
 	if err := conn.Call(ctx, "brands.list", map[string]any{}, &listed); err != nil {
 		return err
 	}
-	existingByName := make(map[string]string, len(listed.Brands))
+	type existingBrand struct {
+		uuid   string
+		name   string
+		config map[string]any
+	}
+	existingByName := make(map[string]existingBrand, len(listed.Brands))
 	for _, b := range listed.Brands {
-		existingByName[strings.ToLower(b.Name)] = b.UUID
+		name, _ := b["name"].(string)
+		uuid, _ := b["uuid"].(string)
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		existingByName[strings.ToLower(name)] = existingBrand{uuid: uuid, name: name, config: b}
 	}
 
-	var created, updated, deleted []string
 	desiredNames := map[string]bool{}
 	for _, spec := range specs {
 		nameStr, _ := spec["name"].(string)
@@ -519,38 +535,77 @@ func runBrandApply(ctx context.Context, o options, specs []map[string]any, prune
 		if nameStr == "" {
 			return invalidParamsError(errors.New("every entry in brand apply must have a non-empty name"))
 		}
-		desiredNames[strings.ToLower(nameStr)] = true
-		if uuid, exists := existingByName[strings.ToLower(nameStr)]; exists {
-			var res json.RawMessage
-			if err := conn.Call(ctx, "brand.update", map[string]any{"brand": uuid, "patch": spec}, &res); err != nil {
-				return err
+		lowerName := strings.ToLower(nameStr)
+		if desiredNames[lowerName] {
+			return invalidParamsError(fmt.Errorf("duplicate brand name %q in brand apply specification", nameStr))
+		}
+		desiredNames[lowerName] = true
+	}
+
+	created := []string{}
+	updated := []string{}
+	unchanged := []string{}
+	deleted := []string{}
+	for _, spec := range specs {
+		nameStr, _ := spec["name"].(string)
+		nameStr = strings.TrimSpace(nameStr)
+		if existing, exists := existingByName[strings.ToLower(nameStr)]; exists {
+			patch := diffBrandPatch(spec, existing.config)
+			if len(patch) == 0 {
+				unchanged = append(unchanged, nameStr)
+				continue
 			}
 			updated = append(updated, nameStr)
+			if dryRun {
+				continue
+			}
+			brandID := existing.uuid
+			if brandID == "" {
+				brandID = existing.name
+			}
+			var res json.RawMessage
+			if err := conn.Call(ctx, "brand.update", map[string]any{"brand": brandID, "patch": patch}, &res); err != nil {
+				return err
+			}
 		} else {
+			created = append(created, nameStr)
+			if dryRun {
+				continue
+			}
 			var res json.RawMessage
 			if err := conn.Call(ctx, "brand.create", spec, &res); err != nil {
 				return err
 			}
-			created = append(created, nameStr)
 		}
 	}
 	if prune {
 		for _, b := range listed.Brands {
-			if desiredNames[strings.ToLower(b.Name)] || strings.EqualFold(b.Name, "Default Profile") {
+			name, _ := b["name"].(string)
+			uuid, _ := b["uuid"].(string)
+			if desiredNames[strings.ToLower(name)] || strings.EqualFold(name, "Default Profile") {
 				continue
 			}
+			deleted = append(deleted, name)
+			if dryRun {
+				continue
+			}
+			brandID := uuid
+			if brandID == "" {
+				brandID = name
+			}
 			var res json.RawMessage
-			if err := conn.Call(ctx, "brand.delete", map[string]any{"brand": b.UUID, "confirm": b.Name}, &res); err != nil {
+			if err := conn.Call(ctx, "brand.delete", map[string]any{"brand": brandID, "confirm": name}, &res); err != nil {
 				return err
 			}
-			deleted = append(deleted, b.Name)
 		}
 	}
 	return printJSON(out, map[string]any{
-		"ok":      true,
-		"created": created,
-		"updated": updated,
-		"deleted": deleted,
+		"ok":        true,
+		"dry_run":   dryRun,
+		"created":   created,
+		"updated":   updated,
+		"unchanged": unchanged,
+		"deleted":   deleted,
 	}, o.compact)
 }
 
@@ -559,10 +614,19 @@ func runCatalogCommand(ctx context.Context, sub string, args []string, o options
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
 	o.flags(fs)
+	printHelp := func() {
+		fmt.Fprintf(out, "Usage of catalog %s:\n", sub)
+		fs.SetOutput(out)
+		fs.PrintDefaults()
+		fs.SetOutput(io.Discard)
+	}
 	switch sub {
 	case "backup":
 		destPath := fs.String("path", "", "Optional destination backup SQLite path")
 		if err := parseFlags(fs, args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				printHelp()
+			}
 			return usageOrInvalidParams(err)
 		}
 		params := map[string]any{}
@@ -573,6 +637,9 @@ func runCatalogCommand(ctx context.Context, sub string, args []string, o options
 	case "restore":
 		srcPath := fs.String("path", "", "Source SQLite backup file path")
 		if err := parseFlags(fs, args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				printHelp()
+			}
 			return usageOrInvalidParams(err)
 		}
 		p := *srcPath
@@ -595,10 +662,19 @@ func runAuditCommand(ctx context.Context, sub string, args []string, o options, 
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
 	o.flags(fs)
+	printHelp := func() {
+		fmt.Fprintln(out, "Usage of audit query:")
+		fs.SetOutput(out)
+		fs.PrintDefaults()
+		fs.SetOutput(io.Discard)
+	}
 	clientName := fs.String("client", "", "Filter by client name")
 	since := fs.String("since", "", "Filter ISO-8601 start timestamp")
 	limit := fs.Int("limit", 100, "Maximum entries to return")
 	if err := parseFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printHelp()
+		}
 		return usageOrInvalidParams(err)
 	}
 	params := map[string]any{"limit": *limit}

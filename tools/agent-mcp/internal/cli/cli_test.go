@@ -1,16 +1,20 @@
 package cli
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -751,5 +755,806 @@ func TestWave4CLIArguments(t *testing.T) {
 	// Regression (#11): distinct punctuation brands must not collide on cache filename.
 	if brandCacheFilename("Acme.1") == brandCacheFilename("Acme-1") {
 		t.Fatalf("brandCacheFilename collision between Acme.1 and Acme-1: %q", brandCacheFilename("Acme.1"))
+	}
+}
+
+func TestResolveCacheKeyExactPrecedence(t *testing.T) {
+	t.Setenv("STRATACAT_AGENT_PROFILE", "")
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("DISPLAY", "")
+	if got, want := resolveCacheKey(""), "ppid-"+strconv.Itoa(os.Getppid()); got != want {
+		t.Fatalf("fallback cache key = %q, want %q", got, want)
+	}
+
+	t.Setenv("DISPLAY", ":42")
+	if got := resolveCacheKey(""); got != sanitizeCacheSegment(":42") {
+		t.Fatalf("DISPLAY cache key = %q", got)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	if got := resolveCacheKey(""); got != sanitizeCacheSegment("/run/user/1000") {
+		t.Fatalf("XDG_RUNTIME_DIR cache key = %q", got)
+	}
+	t.Setenv("STRATACAT_AGENT_PROFILE", "Bot Profile")
+	if got := resolveCacheKey(""); got != sanitizeCacheSegment("Bot Profile") {
+		t.Fatalf("profile cache key = %q", got)
+	}
+	if got := resolveCacheKey("Explicit Key"); got != sanitizeCacheSegment("Explicit Key") {
+		t.Fatalf("explicit cache key = %q", got)
+	}
+}
+
+func TestYAMLBrandParserSubsetAndJSONFallback(t *testing.T) {
+	raw := []byte(`# fleet comment
+brands:
+  - name: Existing Brand # inline comment
+    color: red
+    agent:
+      enabled: true
+      max_sessions: 2
+      navigate_allow:
+        - "https://*.example.com" # quoted comment
+        - 'https://portal.example.com'
+    locale:
+      timezone: America/New_York
+  - name: "Quoted: Brand"
+    color: '#2266aa'
+    agent: {enabled: false, max_sessions: 3, default_ttl_s: 900}
+`)
+	specs, err := parseBrandApplySpecs(raw)
+	if err != nil {
+		t.Fatalf("parse YAML brands: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("spec count = %d", len(specs))
+	}
+	first := specs[0]
+	if first["name"] != "Existing Brand" || first["color"] != "red" {
+		t.Fatalf("first spec = %#v", first)
+	}
+	agent, ok := first["agent"].(map[string]any)
+	if !ok || agent["enabled"] != true || agent["max_sessions"] != int64(2) {
+		t.Fatalf("agent mapping = %#v", first["agent"])
+	}
+	allow, ok := agent["navigate_allow"].([]any)
+	if !ok || len(allow) != 2 || allow[0] != "https://*.example.com" || allow[1] != "https://portal.example.com" {
+		t.Fatalf("navigate_allow = %#v", agent["navigate_allow"])
+	}
+	second := specs[1]
+	if second["name"] != "Quoted: Brand" || second["color"] != "#2266aa" {
+		t.Fatalf("second spec = %#v", second)
+	}
+	secondAgent := second["agent"].(map[string]any)
+	if secondAgent["enabled"] != false || secondAgent["max_sessions"] != int64(3) || secondAgent["default_ttl_s"] != int64(900) {
+		t.Fatalf("flow mapping = %#v", secondAgent)
+	}
+
+	jsonSpecs, err := parseBrandApplySpecs([]byte(`{"brands":[{"name":"JSON Brand","agent":{"enabled":true,"max_sessions":4}}]}`))
+	if err != nil || len(jsonSpecs) != 1 || jsonSpecs[0]["name"] != "JSON Brand" {
+		t.Fatalf("JSON fallback specs = %#v, %v", jsonSpecs, err)
+	}
+
+	sameIndent, err := parseYAMLDocument([]byte(`brands:
+- name: Compact Indent
+  agent:
+    enabled: true
+`))
+	if err != nil {
+		t.Fatalf("same-indent sequence parse: %v", err)
+	}
+	root := sameIndent.(map[string]any)
+	compact := root["brands"].([]any)[0].(map[string]any)
+	if compact["name"] != "Compact Indent" {
+		t.Fatalf("same-indent sequence result = %#v", sameIndent)
+	}
+}
+
+func TestBrandApplyYAMLDiffingAndDryRun(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+	const mgmtTok = "yaml-mgmt-token-test"
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", mgmtTok)
+
+	var mu sync.Mutex
+	var created []string
+	var updatePatches []map[string]any
+	socket := testserver.Start(t, runtimeDir, "yaml-diff", "yamlpprof", func(r testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case "auth":
+			if r.String("token") != mgmtTok {
+				return nil, &protocol.Error{Code: -32001, Message: "bad token"}
+			}
+			return map[string]bool{"ok": true}, nil
+		case "brands.list":
+			return map[string]any{"brands": []map[string]any{
+				{"uuid": "u-changed", "name": "Changed Brand", "color": "red", "agent": map[string]any{"enabled": true, "max_sessions": float64(2), "navigate_allow": []any{"https://a.example"}}},
+				{"uuid": "u-same", "name": "Same Brand", "color": "blue", "agent": map[string]any{"enabled": true, "max_sessions": float64(4)}},
+			}}, nil
+		case "brand.create":
+			created = append(created, r.String("name"))
+			return map[string]bool{"ok": true}, nil
+		case "brand.update":
+			var patch map[string]any
+			if err := json.Unmarshal(r.Params["patch"], &patch); err != nil {
+				return nil, &protocol.Error{Code: -32602, Message: "bad patch"}
+			}
+			updatePatches = append(updatePatches, patch)
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	yamlSpec := `# desired fleet
+brands:
+  - name: Changed Brand
+    color: green
+    agent:
+      enabled: true
+      max_sessions: 3
+      navigate_allow:
+        - https://a.example
+  - name: Same Brand
+    color: blue
+    agent:
+      enabled: true
+      max_sessions: 4
+  - name: New YAML Brand
+    template: directory-smb
+`
+	specFile := filepath.Join(t.TempDir(), "brands.yaml")
+	if err := os.WriteFile(specFile, []byte(yamlSpec), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"--socket", socket, "--json", "brand", "apply", "-f", specFile}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("brand apply YAML exit %d: %s", code, errOut.String())
+	}
+	var payload struct {
+		Created   []string `json:"created"`
+		Updated   []string `json:"updated"`
+		Unchanged []string `json:"unchanged"`
+		DryRun    bool     `json:"dry_run"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("apply output %s: %v", out.String(), err)
+	}
+	if !reflect.DeepEqual(payload.Created, []string{"New YAML Brand"}) ||
+		!reflect.DeepEqual(payload.Updated, []string{"Changed Brand"}) ||
+		!reflect.DeepEqual(payload.Unchanged, []string{"Same Brand"}) || payload.DryRun {
+		t.Fatalf("apply report = %+v", payload)
+	}
+	mu.Lock()
+	if !reflect.DeepEqual(created, []string{"New YAML Brand"}) || len(updatePatches) != 1 {
+		mu.Unlock()
+		t.Fatalf("created=%v updatePatches=%v", created, updatePatches)
+	}
+	wantPatch := map[string]any{"color": "green", "agent": map[string]any{"max_sessions": float64(3)}}
+	if !reflect.DeepEqual(updatePatches[0], wantPatch) {
+		mu.Unlock()
+		t.Fatalf("update patch = %#v, want %#v", updatePatches[0], wantPatch)
+	}
+	created = nil
+	updatePatches = nil
+	mu.Unlock()
+
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"--socket", socket, "--json", "brand", "apply", "-f", specFile, "--dry-run"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("dry-run exit %d: %s", code, errOut.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil || !payload.DryRun {
+		t.Fatalf("dry-run output %s: %v", out.String(), err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(created) != 0 || len(updatePatches) != 0 {
+		t.Fatalf("dry-run mutated brands: created=%v patches=%v", created, updatePatches)
+	}
+}
+
+func TestStageFileStructuredJSONErrors(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "large.txt"), []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(base, "dest")
+
+	cases := []struct {
+		name string
+		root string
+		path string
+		args []string
+		code string
+	}{
+		{"outside", root, "../escape.txt", nil, "path_outside_root"},
+		{"missing", root, "missing.txt", nil, "not_found"},
+		{"too large", root, "large.txt", []string{"--max-bytes", "2"}, "too_large"},
+		{"root missing", filepath.Join(base, "no-root"), "large.txt", nil, "upload_root_missing"},
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(root, "large.txt"), filepath.Join(root, "link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		cases = append(cases, struct {
+			name string
+			root string
+			path string
+			args []string
+			code string
+		}{"symlink", root, "link.txt", nil, "symlink_rejected"})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"stage-file", "--root", tc.root, "--path", tc.path, "--dest", dest}
+			args = append(args, tc.args...)
+			var out, errOut bytes.Buffer
+			code := Run(context.Background(), args, strings.NewReader(""), &out, &errOut)
+			if code == 0 {
+				t.Fatalf("stage-file unexpectedly succeeded: stdout=%s", out.String())
+			}
+			var envelope struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+				Path    string `json:"path"`
+			}
+			if err := json.Unmarshal(errOut.Bytes(), &envelope); err != nil {
+				t.Fatalf("stderr is not a structured JSON envelope: %q (%v)", errOut.String(), err)
+			}
+			if envelope.Code != tc.code || envelope.Message == "" || envelope.Path != tc.path {
+				t.Fatalf("envelope = %+v, want code %q path %q", envelope, tc.code, tc.path)
+			}
+		})
+	}
+}
+
+func TestTraceViewAndReplayZIPArchive(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "session.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	writeZip := func(name, contents string) {
+		t.Helper()
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(contents)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeZip("trace.jsonl", "{\"ts\":\"2026-12-12T00:00:00Z\",\"method\":\"input.click\",\"tab_id\":\"t1\",\"outcome\":\"failed\",\"error_screenshot\":\"frames/err.jpg\",\"ms\":7}\n")
+	writeZip("frames/index.json", `{"frames":[{"id":"f1","ts":"2026-12-12T00:00:00Z"}]}`)
+	writeZip("frames/err.jpg", "\xff\xd8jpeg-ish\xff\xd9")
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"--json", "trace", "view", zipPath}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("trace view zip exit %d: %s", code, errOut.String())
+	}
+	var viewPayload struct {
+		Events int    `json:"events"`
+		Frames int    `json:"frames"`
+		HTML   string `json:"html"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &viewPayload); err != nil || viewPayload.Events != 1 || viewPayload.Frames != 1 {
+		t.Fatalf("trace view zip output=%s err=%v", out.String(), err)
+	}
+	htmlBytes, err := os.ReadFile(viewPayload.HTML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlText := string(htmlBytes)
+	if !strings.Contains(htmlText, "data:image/jpeg;base64,") {
+		t.Fatalf("zip screenshot was not embedded in HTML: %.500s", htmlText)
+	}
+	if !strings.Contains(htmlText, "Frame metadata") || !strings.Contains(htmlText, "f1") {
+		t.Fatalf("frame metadata missing from HTML: %.800s", htmlText)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"--json", "trace", "replay", zipPath}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("trace replay zip exit %d: %s", code, errOut.String())
+	}
+	var replayPayload struct {
+		EventCount int              `json:"event_count"`
+		Events     []map[string]any `json:"events"`
+		Frames     int              `json:"frames"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &replayPayload); err != nil || replayPayload.EventCount != 1 || replayPayload.Frames != 1 || len(replayPayload.Events) != 1 {
+		t.Fatalf("trace replay output=%s err=%v", out.String(), err)
+	}
+}
+
+func TestVersionJSONIncludesLiveBrowserVersion(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	testserver.Start(t, runtimeDir, "version01", "versionprof", func(r testserver.Request) (any, *protocol.Error) {
+		if r.Method == "auth" {
+			return map[string]bool{"ok": true}, nil
+		}
+		if r.Method == "agent.info" {
+			return map[string]any{"browser_version": "128.4-test", "protocol_version": browser.ProtocolVersion}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected"}
+	})
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"version", "--json"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("version exit %d: %s", code, errOut.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("version output %s: %v", out.String(), err)
+	}
+	if payload["browser_version"] != "128.4-test" || payload["version"] == "" || payload["protocol_version"] == "" {
+		t.Fatalf("version payload = %s", out.String())
+	}
+}
+
+func TestDoctorReportsStaleDiscoveryAndCacheParseErrors(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	cacheDir := setIsolatedCacheDir(t, t.TempDir())
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "broken.json"), []byte(`{"session_id":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "stratacat", "agent")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	missingSocket := filepath.Join(runtimeDir, "bb", "definitely-missing.sock")
+	stale := map[string]any{
+		"version": 1, "pid": os.Getpid(), "profile_hash": "stalehash", "profile_name": "Stale Profile",
+		"socket_path": missingSocket, "auth_token": "stale-token", "started_at": "2026-12-12T00:00:00Z",
+	}
+	raw, _ := json.Marshal(stale)
+	if err := os.WriteFile(filepath.Join(stateDir, "stale.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STRATACAT_ENABLE_AGENT", "0")
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"doctor", "--json"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("doctor exit %d: %s", code, errOut.String())
+	}
+	var payload struct {
+		CacheErrors []struct {
+			Path        string `json:"path"`
+			Error       string `json:"error"`
+			Remediation string `json:"remediation"`
+		} `json:"cache_errors"`
+		DiscoveryFiles []struct {
+			State       string `json:"state"`
+			Remediation string `json:"remediation"`
+		} `json:"discovery_files"`
+		AgentEnabled map[string]any `json:"agent_enabled"`
+		Warnings     []string       `json:"warnings"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("doctor output %s: %v", out.String(), err)
+	}
+	if len(payload.CacheErrors) == 0 || !strings.Contains(payload.CacheErrors[0].Error, "parse cached session JSON") || payload.CacheErrors[0].Remediation == "" {
+		t.Fatalf("cache diagnostics = %+v (raw %s)", payload.CacheErrors, out.String())
+	}
+	staleFound := false
+	for _, file := range payload.DiscoveryFiles {
+		if file.State == "stale" && file.Remediation != "" {
+			staleFound = true
+		}
+	}
+	if !staleFound {
+		t.Fatalf("no stale discovery report in %s", out.String())
+	}
+	if payload.AgentEnabled["status"] != "disabled_by_environment" {
+		t.Fatalf("agent_enabled = %+v", payload.AgentEnabled)
+	}
+	joined := strings.Join(payload.Warnings, "\n")
+	if !strings.Contains(joined, "stale discovery") || !strings.Contains(joined, "Cache file problem") {
+		t.Fatalf("warnings lack actionable diagnostics: %q", joined)
+	}
+}
+
+func TestWatchdogSDNotifyOnce(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	socket := testserver.Start(t, runtimeDir, "watchdog1", "watchprof", func(r testserver.Request) (any, *protocol.Error) {
+		if r.Method == "auth" {
+			return map[string]bool{"ok": true}, nil
+		}
+		if r.Method == "agent.health" {
+			return map[string]any{"ok": true, "browser_version": "128.4-test", "sessions": 2, "tabs": 5}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected"}
+	})
+
+	notifyPath := filepath.Join(t.TempDir(), "notify.sock")
+	notifyConn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: notifyPath, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer notifyConn.Close()
+	t.Setenv("NOTIFY_SOCKET", notifyPath)
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"watchdog", "--socket", socket, "--once", "--probe-timeout", "2s"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("watchdog exit %d: %s", code, errOut.String())
+	}
+	if err := notifyConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	n, _, err := notifyConn.ReadFromUnix(buf)
+	if err != nil {
+		t.Fatalf("read sd_notify datagram: %v", err)
+	}
+	datagram := string(buf[:n])
+	for _, want := range []string{"READY=1", "WATCHDOG=1", "STATUS=agent healthy", "sessions=2"} {
+		if !strings.Contains(datagram, want) {
+			t.Fatalf("sd_notify datagram %q missing %q", datagram, want)
+		}
+	}
+}
+
+func TestSessionStartPropagatesClientEnvironmentDefaults(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	t.Setenv("STRATACAT_CLIENT_NAME", "audit-bot")
+	t.Setenv("STRATACAT_CLIENT_ID", "bot-42")
+	t.Setenv("STRATACAT_CLIENT_PURPOSE", "nightly reconciliation")
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+
+	var saw struct {
+		name, id, purpose string
+	}
+	socket := testserver.Start(t, runtimeDir, "clientenv", "envprof", func(r testserver.Request) (any, *protocol.Error) {
+		if r.Method == "auth" {
+			return map[string]bool{"ok": true}, nil
+		}
+		if r.Method == "session.start" {
+			saw.name = r.String("client_name")
+			saw.id = r.String("client_id")
+			saw.purpose = r.String("purpose")
+			return map[string]string{"session_id": "s-env", "session_token": "tok-env"}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected"}
+	})
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"--socket", socket, "--no-cache", "--json", "session", "start", "Brand"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("session start exit %d: %s", code, errOut.String())
+	}
+	if saw.name != "audit-bot" || saw.id != "bot-42" || saw.purpose != "nightly reconciliation" {
+		t.Fatalf("client defaults = %+v", saw)
+	}
+}
+
+func FuzzYAMLBrandParser(f *testing.F) {
+	for _, seed := range []string{
+		"brands:\n  - name: Acme\n    agent:\n      enabled: true\n",
+		`{"brands":[{"name":"Acme","agent":{"enabled":true}}]}`,
+		"brands:\n  - name: 'Quoted # brand'\n    color: \"#fff\"\n",
+		"- name: Acme\n  agent: {enabled: false, max_sessions: 2}\n",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		if len(input) > 1<<20 {
+			t.Skip("oversized fuzz input")
+		}
+		_, _ = parseYAMLDocument([]byte(input))
+		_, _ = parseBrandApplySpecs([]byte(input))
+	})
+}
+
+func TestTraceZipSecurityLimitsAndRejection(t *testing.T) {
+	t.Run("rejects zip-slip and windows drive letter", func(t *testing.T) {
+		for _, badName := range []string{"../escape.txt", "C:/evil.txt", "frames/../../x.json", "/abs/path"} {
+			if _, ok := safeZipMemberName(badName); ok {
+				t.Fatalf("safeZipMemberName(%q) unexpectedly accepted", badName)
+			}
+		}
+		dir := t.TempDir()
+		zipPath := filepath.Join(dir, "slip.zip")
+		f, err := os.Create(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		w, _ := zw.Create("../escape.txt")
+		_, _ = w.Write([]byte("evil"))
+		w2, _ := zw.Create("trace.jsonl")
+		_, _ = w2.Write([]byte("{}\n"))
+		_ = zw.Close()
+		_ = f.Close()
+		if _, err := openZipTraceInput(zipPath); err == nil {
+			t.Fatalf("expected zip-slip archive to be rejected")
+		}
+	})
+
+	t.Run("rejects symlink zip member", func(t *testing.T) {
+		dir := t.TempDir()
+		zipPath := filepath.Join(dir, "symlink.zip")
+		f, err := os.Create(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		hdr := &zip.FileHeader{Name: "frames/link.png"}
+		hdr.SetMode(os.ModeSymlink | 0777)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("/etc/passwd"))
+		w2, _ := zw.Create("trace.jsonl")
+		_, _ = w2.Write([]byte("{}\n"))
+		_ = zw.Close()
+		_ = f.Close()
+		if _, err := openZipTraceInput(zipPath); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink zip member error, got %v", err)
+		}
+	})
+
+	t.Run("enforces actual total bytes even when header UncompressedSize64 is zero", func(t *testing.T) {
+		dir := t.TempDir()
+		zipPath := filepath.Join(dir, "bomb.zip")
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for _, name := range []string{"trace.jsonl", "a.bin", "b.bin"} {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = w.Write(bytes.Repeat([]byte("A"), 600))
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Zero out central directory uncompressed size fields (bytes 24..28 after PK\x01\x02)
+		// to simulate a crafted archive lying about UncompressedSize64.
+		raw := buf.Bytes()
+		cdSig := []byte{0x50, 0x4b, 0x01, 0x02}
+		for off := 0; off >= 0 && off+28 <= len(raw); {
+			idx := bytes.Index(raw[off:], cdSig)
+			if idx < 0 {
+				break
+			}
+			pos := off + idx
+			if pos+28 <= len(raw) {
+				raw[pos+24], raw[pos+25], raw[pos+26], raw[pos+27] = 0, 0, 0, 0
+			}
+			off = pos + 4
+		}
+		if err := os.WriteFile(zipPath, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openZipTraceInputWithLimits(zipPath, 10, 1024, 1000); err == nil {
+			t.Fatalf("expected total size cap to reject archive with spoofed UncompressedSize64=0")
+		}
+	})
+}
+
+func TestBrandApplyTemplateIdempotencyFlatListAndDuplicateRejection(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+	const mgmtTok = "yaml-idempotent-token"
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", mgmtTok)
+
+	var updates int
+	var creates int
+	socket := testserver.Start(t, runtimeDir, "yaml-idem", "idemprof", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "brands.list":
+			// Real Gecko brands.list flat shape!
+			return map[string]any{"brands": []map[string]any{
+				{
+					"uuid":            "u-1",
+					"name":            "Acme Portal",
+					"accent":          "#2563eb",
+					"agent_allowed":   true,
+					"allowed_origins": []any{"https://*.example.com"},
+					"max_sessions":    float64(2),
+				},
+			}}, nil
+		case "brand.create":
+			creates++
+			return map[string]bool{"ok": true}, nil
+		case "brand.update":
+			updates++
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	specFile := filepath.Join(t.TempDir(), "idem.yaml")
+	yamlSpec := `brands:
+  - name: Acme Portal
+    template: directory-smb
+    color: "#2563eb"
+    agent:
+      enabled: true
+      max_sessions_per_brand: 2
+      navigate_allow:
+        - https://*.example.com
+`
+	if err := os.WriteFile(specFile, []byte(yamlSpec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"--socket", socket, "--json", "brand", "apply", "-f", specFile}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("idempotent apply exit %d: %s", code, errOut.String())
+	}
+	if updates != 0 || creates != 0 {
+		t.Fatalf("expected zero updates/creates for matching templated brand, got updates=%d creates=%d out=%s", updates, creates, out.String())
+	}
+
+	// Duplicate case-insensitive brand names must fail before any RPC mutation.
+	dupFile := filepath.Join(t.TempDir(), "dup.yaml")
+	dupSpec := "brands:\n  - name: Fresh Brand\n  - name: fresh brand\n"
+	if err := os.WriteFile(dupFile, []byte(dupSpec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"--socket", socket, "--json", "brand", "apply", "-f", dupFile}, strings.NewReader(""), &out, &errOut)
+	if code != 2 {
+		t.Fatalf("duplicate brand apply exit = %d, want 2 (stderr=%s)", code, errOut.String())
+	}
+	if creates != 0 || updates != 0 {
+		t.Fatalf("duplicate brand apply mutated server before failing: creates=%d updates=%d", creates, updates)
+	}
+}
+
+func TestStageFileErrorClassificationCrossPlatform(t *testing.T) {
+	root := t.TempDir()
+	if got := classifyStageFileError(root, "link.txt", errors.New("verify staging path: unexpected file type or reparse point")); got != "symlink_rejected" {
+		t.Fatalf("Windows reparse point code = %q, want symlink_rejected", got)
+	}
+	if got := classifyStageFileError(root, "x.txt", errors.New("openat2: invalid cross-device link")); got != "path_outside_root" {
+		t.Fatalf("Linux EXDEV code = %q, want path_outside_root", got)
+	}
+}
+
+func TestWatchdogSanitizesSDNotifyStatusNewlines(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	socket := testserver.Start(t, runtimeDir, "watchdog-nl", "watchnl", func(r testserver.Request) (any, *protocol.Error) {
+		if r.Method == "auth" {
+			return map[string]bool{"ok": true}, nil
+		}
+		if r.Method == "agent.health" {
+			return map[string]any{"ok": false, "last_error": "broken\nREADY=1\r\nWATCHDOG=1"}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected"}
+	})
+	notifyPath := filepath.Join(t.TempDir(), "notify.sock")
+	notifyConn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: notifyPath, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer notifyConn.Close()
+	t.Setenv("NOTIFY_SOCKET", notifyPath)
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"watchdog", "--socket", socket, "--once", "--probe-timeout", "2s"}, strings.NewReader(""), &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for unhealthy agent.health")
+	}
+	_ = notifyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := notifyConn.ReadFromUnix(buf)
+	if err != nil {
+		t.Fatalf("read sd_notify: %v", err)
+	}
+	datagram := string(buf[:n])
+	if strings.ContainsAny(datagram, "\r\n") {
+		t.Fatalf("sd_notify STATUS leaked newline directive injection: %q", datagram)
+	}
+}
+
+func TestYAMLParserEdgeCases(t *testing.T) {
+	// 1. Leading blank lines preserve accurate line numbers and uniform indent.
+	_, err := parseYAMLDocument([]byte("\n\n  brands:\n    \tbad: true\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 4:") {
+		t.Fatalf("expected accurate line 4 error, got %v", err)
+	}
+	uniform, err := parseYAMLDocument([]byte("\n  brands:\n    - name: Indented\n"))
+	if err != nil {
+		t.Fatalf("uniformly indented YAML failed: %v", err)
+	}
+	if uniform.(map[string]any)["brands"].([]any)[0].(map[string]any)["name"] != "Indented" {
+		t.Fatalf("uniform indent parse = %#v", uniform)
+	}
+
+	// 2. Extra spaces after sequence dash.
+	spaced, err := parseYAMLDocument([]byte("brands:\n  -   name: Wide\n      color: \"https:\\/\\/example.com\\/a\"\n"))
+	if err != nil {
+		t.Fatalf("wide-dash sequence + escaped slash failed: %v", err)
+	}
+	entry := spaced.(map[string]any)["brands"].([]any)[0].(map[string]any)
+	if entry["name"] != "Wide" || entry["color"] != "https://example.com/a" {
+		t.Fatalf("wide-dash entry = %#v", entry)
+	}
+}
+
+func TestDoctorHardeningPrefsSymlinkAndFlatBrands(t *testing.T) {
+	// Commented prefs must be ignored; last effective value wins.
+	prefText := `
+// user_pref("stratacat.agent.enabled", false);
+/* user_pref("stratacat.agent.enabled", false); */
+user_pref("stratacat.agent.enabled", false);
+user_pref("stratacat.agent.enabled", true); // trailing false comment
+`
+	if enabled, found := parseAgentPrefValue(prefText); !found || !enabled {
+		t.Fatalf("parseAgentPrefValue = (%v, %v), want (true, true)", enabled, found)
+	}
+
+	// Flat brands.list agent_allowed recognized.
+	total, enabledCount := summarizeAgentEnabledBrands([]any{
+		map[string]any{"name": "A", "agent_allowed": true},
+		map[string]any{"name": "B", "agent_allowed": false},
+	})
+	if total != 2 || enabledCount != 1 {
+		t.Fatalf("summarizeAgentEnabledBrands = (%d, %d), want (2, 1)", total, enabledCount)
+	}
+
+	// Symlink discovery file must be rejected without reading target.
+	if runtime.GOOS != "windows" {
+		dir := t.TempDir()
+		secret := filepath.Join(t.TempDir(), "secret.json")
+		_ = os.WriteFile(secret, []byte(`{"socket_path":"/tmp/x.sock"}`), 0600)
+		if err := os.Symlink(secret, filepath.Join(dir, "link.json")); err != nil {
+			t.Fatal(err)
+		}
+		reports := inspectDiscoveryFiles([]string{dir})
+		if len(reports) != 1 || reports[0].State != "invalid" || !strings.Contains(reports[0].Error, "symlink") {
+			t.Fatalf("symlink discovery reports = %+v", reports)
+		}
+	}
+}
+
+func TestCLIHelpOutputForAuditTraceCatalogAndUsage(t *testing.T) {
+	for _, argv := range [][]string{
+		{"help"},
+		{"audit", "--help"},
+		{"audit", "query", "--help"},
+		{"trace", "--help"},
+		{"catalog", "backup", "--help"},
+		{"catalog", "restore", "--help"},
+	} {
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), argv, strings.NewReader(""), &out, &errOut)
+		if code != 0 || strings.TrimSpace(out.String()) == "" {
+			t.Fatalf("argv=%v exit=%d stdout=%q stderr=%q", argv, code, out.String(), errOut.String())
+		}
+		if argv[0] == "help" && !strings.Contains(out.String(), "fill-secret") {
+			t.Fatalf("top-level help missing fill-secret: %s", out.String())
+		}
 	}
 }

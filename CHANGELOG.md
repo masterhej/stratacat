@@ -27,7 +27,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Crash durability: WAL checkpoints, 7-day rolling `brands-YYYY-MM-DD.sqlite` backups (`catalog.backup` / `catalog.restore`), AES-GCM encrypted session-cookie persistence, and crash session recovery via `session.attach`.
   - Per-session emulation overrides (`geo`, `timezone`, `accept_language`, `viewport`, `device`, `user_agent`).
   - Action tracing (`trace.jsonl`), `on_error_screenshot`, and CSP-hardened standalone HTML viewer (`stratacat-agent trace view`).
-- **Local two-phase secret broker and KeePassXC integration:** `fill_secret` and `fill_http_auth --secret-ref` with atomic single-use 128-bit `target_nonce`, origin verification before secret reads, `env`, confined `file`, `keepassxc-cli`, and RFC 6238 `totp` sources.
+- **Local two-phase secret broker and KeePassXC integration:** `fill_secret` and `fill_http_auth --secret-ref` with atomic single-use 128-bit `target_nonce`, origin verification before secret reads, `env`, confined `file`, `keepassxc-cli`, RFC 6238 `totp` sources, and operator-allowlisted inline secret descriptors.
+- **Declarative YAML fleet reconciliation:** zero-dependency `brands.yaml` parser with nested mappings, lists, comments, typed scalars, JSON fallback, desired-versus-current diffing, accurate created/updated/unchanged reporting, `--dry-run`, and safe `--prune` handling.
+- **Native ZIP action traces:** `stratacat-agent trace view` and `trace replay` read `<session>.zip` archives through Go `archive/zip`, including `trace.jsonl`, frame metadata, and safely embedded local failure screenshots while retaining `.jsonl` and directory support.
+- **systemd watchdog integration:** `stratacat-agent watchdog` probes `agent.health` and emits `READY=1`, `STATUS`, and `WATCHDOG=1` sd_notify datagrams, with `WatchdogSec=30` wired in the bundled service unit.
 - **Packaging and operator tooling:** Version-locked `stratacat-agent` bundling, `packaging/apt/publish-apt-repo.sh`, `packaging/install.sh`, `packaging/systemd/stratacat-agentd.service`, and complete `docs/agent/` documentation suite.
 
 ### Fixed
@@ -35,6 +38,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Fixed `page.extract` and `page.snapshot` on non-HTML `application/json` and `text/plain` documents.
 - Dropped obsolete `libdbus-glib-1-2` / `dbus-glib` dependency from Linux packaging manifests.
 - Added structured CLI exit codes (`0` through `7`) and machine-readable `--json` error envelopes with hints.
+- Hardened `stage-file` failures with top-level structured JSON stderr envelopes mapping `path_outside_root`, `symlink_rejected`, `not_found`, `too_large`, `upload_root_missing`, and `stage_failed` while preserving non-zero exit status.
+- Fixed CLI session cache-key precedence to `--cache-key`, `STRATACAT_AGENT_PROFILE`, `XDG_RUNTIME_DIR`, `DISPLAY`, then the parent shell PID.
+- `version --json` now reports `version` and live `browser_version` with a safe fallback, and `session start` propagates `STRATACAT_CLIENT_NAME`, `STRATACAT_CLIENT_ID`, and `STRATACAT_CLIENT_PURPOSE` defaults.
+- `doctor` now reports cache-file parse errors, live versus stale discovery sockets, agent enablement hints, and actionable remediation instead of silently swallowing diagnostics.
 
 ## [1.1.0] - 2026-12-11
 

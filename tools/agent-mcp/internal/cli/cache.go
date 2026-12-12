@@ -59,9 +59,8 @@ func sanitizeCacheSegment(raw string) string {
 }
 
 // resolveCacheKey isolates concurrent shells/bots sharing HOME (#7).
-// Order: --cache-key, STRATACAT_AGENT_PROFILE, terminal session multiplexer/pane,
-// then parent shell PID (ppid) so separate shells never collide while consecutive
-// CLI invocations in the same shell share their cache.
+// Precedence is intentionally fixed and auditable: explicit --cache-key,
+// STRATACAT_AGENT_PROFILE, XDG_RUNTIME_DIR, DISPLAY, then the parent shell PID.
 func resolveCacheKey(explicit string) string {
 	if explicit = strings.TrimSpace(explicit); explicit != "" {
 		return sanitizeCacheSegment(explicit)
@@ -69,11 +68,11 @@ func resolveCacheKey(explicit string) string {
 	if prof := strings.TrimSpace(os.Getenv("STRATACAT_AGENT_PROFILE")); prof != "" {
 		return sanitizeCacheSegment(prof)
 	}
-	for _, envKey := range []string{"TMUX_PANE", "TERM_SESSION_ID", "STY", "WINDOWID"} {
-		if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
-			sum := sha256.Sum256([]byte(envKey + "=" + val))
-			return "term-" + hex.EncodeToString(sum[:8])
-		}
+	if runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); runtimeDir != "" {
+		return sanitizeCacheSegment(runtimeDir)
+	}
+	if display := strings.TrimSpace(os.Getenv("DISPLAY")); display != "" {
+		return sanitizeCacheSegment(display)
 	}
 	return "ppid-" + strconv.Itoa(os.Getppid())
 }
@@ -216,8 +215,13 @@ func readSessionFile(dir, filename string) (cachedSession, error) {
 	if err != nil {
 		return cached, err
 	}
-	if len(data) > maxSize || json.Unmarshal(data, &cached) != nil ||
-		cached.ID == "" || cached.Token == "" ||
+	if len(data) > maxSize {
+		return cachedSession{}, fmt.Errorf("cached session file exceeds %d bytes", maxSize)
+	}
+	if err := json.Unmarshal(data, &cached); err != nil {
+		return cachedSession{}, fmt.Errorf("parse cached session JSON: %w", err)
+	}
+	if cached.ID == "" || cached.Token == "" ||
 		(!filepath.IsAbs(cached.Socket) && !client.IsLoopbackEndpoint(cached.Socket)) {
 		return cachedSession{}, errors.New("invalid cached session handle")
 	}

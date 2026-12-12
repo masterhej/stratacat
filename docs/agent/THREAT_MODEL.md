@@ -41,3 +41,25 @@ Agents never receive raw passwords, API secrets, or TOTP seeds:
 ## 5. Passive-Only Challenge Detection and Human Handoff
 
 Stratacat does not solve, bypass, or automate CAPTCHAs or anti-bot challenges. Challenge detection is strictly passive (DOM/header classification) and transitions the tab into a bidirectional human handoff (`handoff.request`), releasing `agentJobOwnerId`, revealing the tab to the operator, and waiting until the operator clicks **Return to Bot** (which invalidates all pre-handoff refs via a bumped `leaseEpoch` and `snapshotGen`).
+
+## 6. Public-Suffix Parity for Origin Allowlists
+
+v1.2 uses the same public-suffix decision rules across the management API, CLI validation, and Gecko enforcement path. A wildcard such as `https://*.example.com` can match subdomains of `example.com`, while a wildcard whose host portion is itself a public suffix or effective top-level domain (`https://*.com`, `https://*.co.uk`, or an equivalent PSL entry) is rejected everywhere. This PSL parity prevents a configuration accepted by one layer from being interpreted more broadly by another layer. Scheme, port, exact-host, wildcard-host, and path-prefix comparisons remain fail-closed: malformed or ambiguous patterns are denied rather than widened.
+
+## 7. Scoped Evaluation and Sensitive Reads
+
+`page.evaluate` is disabled unless the brand explicitly enables `agent.allow_eval`. When enabled, expressions execute in a narrow isolated or page world with a bounded runtime and bounded JSON result size. Arguments and results are serialized across the boundary rather than shared as live objects. Stratacat calls `Cu.nukeSandbox` after sandbox evaluation so accidental globals, captured chrome references, or attacker-planted prototype state cannot persist into a later evaluation or another session.
+
+Sensitive input values are redacted from snapshots, extraction, traces, audit entries, and evaluation results by default. `agent.allow_sensitive_reads` is a per-brand operator opt-in for exceptional workflows that require limited read access to sensitive page data. It never disables the two-phase write broker, never reveals brokered secret values to the model, never authorizes third-party payment or identity frames, and never permits credentials to be echoed into logs or traces. Password injection continues to require a sensitive target, a matching origin, and a single-use nonce.
+
+## 8. Zero-Subprocess Agent Server
+
+The in-browser agent server does not use `Subprocess` and does not spawn shell commands to satisfy RPC requests. Browser automation, network inspection, downloads, screenshots, trace capture, and sandbox evaluation are implemented inside the browser runtime with constrained privileged APIs. Secret resolution happens in the local Go client broker. KeePassXC access uses a fixed `keepassxc-cli` argv vector after origin validation, and command-style secret sources are ignored unless an operator explicitly allowlists the executable in advance. Model-supplied command lines are never executed.
+
+## 9. Universal MCP Token and Secret Redaction
+
+MCP tool results, structured errors, notifications, discovery output, audit output, and trace rendering pass through recursive token-field redaction plus exact-value scrubbing for bootstrap, client ACL, session, management, and resolved secret material. This protection applies even if a buggy or malicious peer accidentally echoes a token in an unrelated field. MCP never returns session tokens. The CLI likewise redacts tokens by default, with the sole operator-intended exception of an explicit `--show-token` request on `session start`. Management tokens are accepted only from memory, environment, or a non-symlink mode `0600` file and are never written to discovery sidecars or audit logs.
+
+## 10. Trace Archive Containment
+
+`.zip` action traces are local forensic artifacts, not executable content. The CLI extracts them with the standard library using fixed file count and byte limits, rejects absolute paths, drive or path traversal, backslash ambiguity, symlinks, and zip-slip members, and writes temporary files with private permissions. HTML reports use a restrictive Content Security Policy, escape event text, strip remote screenshot references, and embed archive screenshots only as locally inspected image data.
