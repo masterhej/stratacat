@@ -1,4 +1,9 @@
-import { isOriginAllowed } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+import {
+  isNavigationAllowed,
+  isOriginAllowed,
+  isSubframeAllowed,
+} from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+import { detectChallengeInDocument } from "resource:///modules/brandbrowser/core/BrandAgentChallenges.mjs";
 import { formatBlockAttribution } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 
@@ -9,7 +14,9 @@ const mediaTypes = new Set([cp.TYPE_MEDIA, cp.TYPE_FONT, cp.TYPE_IMAGESET, cp.TY
 
 export function agentContentLoadDecision(uri, info, sharedData = Services.cpmm.sharedData) {
   const type = info?.externalContentPolicyType;
-  const documentLoad = type === cp.TYPE_DOCUMENT || type === cp.TYPE_SUBDOCUMENT;
+  const isTopDoc = type === cp.TYPE_DOCUMENT;
+  const isSubDoc = type === cp.TYPE_SUBDOCUMENT;
+  const documentLoad = isTopDoc || isSubDoc;
   if (!info || (!documentLoad && !mediaTypes.has(type))) {
     return cp.ACCEPT;
   }
@@ -19,10 +26,23 @@ export function agentContentLoadDecision(uri, info, sharedData = Services.cpmm.s
   }
   const lease = sharedData.get("BrandBrowser:AgentPolicies")?.get(top.agentJobOwnerId);
   if (documentLoad) {
-    const sharedOrigin = lease?.sharedOrigins?.get(top.id);
-    return lease && Date.now() < lease.expiresAt &&
-      (isOriginAllowed(uri?.spec, lease.origins) || (sharedOrigin && isOriginAllowed(uri?.spec, [sharedOrigin])))
-      ? cp.ACCEPT : cp.REJECT_REQUEST;
+    const now = Date.now();
+    if (!lease || now >= lease.expiresAt) {
+      return cp.REJECT_REQUEST;
+    }
+    const sharedOrigin = lease.sharedOrigins?.get?.(top.id);
+    const policy = {
+      navigateAllow: lease.origins ?? [],
+      frameAllow: lease.frameAllow ?? [],
+      allowKnownEmbeds: lease.allowKnownEmbeds !== false,
+      extraOrigins: lease.extraOrigins ?? [],
+      extraOriginsExpiresAt: lease.extraOriginsExpiresAt ?? null,
+      sharedOrigins: sharedOrigin ? [sharedOrigin] : [],
+    };
+    const allowed = isSubDoc
+      ? isSubframeAllowed(uri?.spec, policy, now)
+      : isNavigationAllowed(uri?.spec, policy, now);
+    return allowed ? cp.ACCEPT : cp.REJECT_REQUEST;
   }
   return lease?.blockMediaBrowsers?.has(top.browserId ?? top.id) ? cp.REJECT_REQUEST : cp.ACCEPT;
 }
@@ -758,6 +778,8 @@ export class BrandAgentChild extends JSWindowActorChild {
         return this.inspectRef(args);
       case "BrandAgent:PageState":
         return this.pageState(args);
+      case "BrandAgent:DetectChallenge":
+        return { outcome: "ready", challenge: detectChallengeInDocument(this.win?.document) };
       case "BrandAgent:MatchSelector":
         return this.matchSelector(args);
       case "BrandAgent:BindFrameElement":
@@ -1097,6 +1119,7 @@ export class BrandAgentChild extends JSWindowActorChild {
       }
     }
 
+    const challenge = detectChallengeInDocument(document);
     return {
       ...this.snapshotMetadata(),
       ready_state: document.readyState,
@@ -1109,6 +1132,7 @@ export class BrandAgentChild extends JSWindowActorChild {
       nodes_visited: state.nodes,
       frames: state.frames,
       truncated: state.truncated,
+      ...(challenge ? { challenge } : {}),
       browsing_context_id: this.browsingContext.id,
       inner_window_id: this.innerWindowId,
       principal_origin: this.principalOrigin,

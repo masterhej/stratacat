@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src chrome:; object-src 'none';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Stratacat Agents</title>
+    <link rel="stylesheet" href="chrome://browser/content/brandbrowser/about-agents.css" />
+  </head>
+  <body>
+    <main class="agents-page">
+      <header class="agents-header">
+        <div>
+          <h1>Stratacat AI Agents</h1>
+          <p class="agents-subtitle">Live sessions, holder identity, leased tabs, and human handoffs.</p>
+        </div>
+        <button id="refresh-btn" type="button" class="btn">Refresh</button>
+      </header>
+
+      <section class="panel" aria-labelledby="handoffs-heading">
+        <h2 id="handoffs-heading">Pending Handoffs</h2>
+        <div id="handoffs-list" class="card-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="sessions-heading">
+        <h2 id="sessions-heading">Active Sessions</h2>
+        <div id="sessions-list" class="card-list"></div>
+      </section>
+    </main>
+    <script type="module" src="chrome://browser/content/brandbrowser/about-agents.js"></script>
+  </body>
+</html>

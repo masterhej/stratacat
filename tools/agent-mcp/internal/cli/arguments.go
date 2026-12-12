@@ -59,6 +59,10 @@ var commands = map[string]command{
 	"network body":       {"network_body", []string{"tab_id", "id"}},
 	"console":            {"console_log", []string{"tab_id"}},
 	"handoff":            {"request_human_handoff", []string{"tab_id", "reason"}},
+	"handoff request":    {"request_human_handoff", []string{"tab_id", "reason"}},
+	"handoff status":     {"handoff_status", []string{"handoff_id"}},
+	"handoff wait":       {"handoff_wait", []string{"handoff_id"}},
+	"handoff complete":   {"handoff_complete", []string{"handoff_id"}},
 }
 
 type argument struct {

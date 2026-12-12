@@ -7,6 +7,29 @@ import {
   CONTRACT_RPC_METHODS,
   lookupErrorMeta as lookupContractErrorMeta,
 } from "./BrandAgentContract.generated.mjs";
+import {
+  KNOWN_EMBED_PATTERNS,
+  intersectOriginPolicies,
+  isDomAccessAllowed,
+  isNavigationAllowed,
+  isSubframeAllowed,
+  isUrlAllowedByPatterns,
+  normalizeOriginPattern,
+  normalizeOriginPatterns,
+  parseOriginPattern,
+} from "./BrandAgentAllowlist.mjs";
+
+export {
+  KNOWN_EMBED_PATTERNS,
+  intersectOriginPolicies,
+  isDomAccessAllowed,
+  isNavigationAllowed,
+  isSubframeAllowed,
+  isUrlAllowedByPatterns,
+  normalizeOriginPattern,
+  normalizeOriginPatterns,
+  parseOriginPattern,
+};
 
 export const AGENT_PROTOCOL_VERSION = CONTRACT_PROTOCOL_VERSION;
 export const AGENT_SOCKET_MAX_PATH_BYTES = 103;
@@ -194,38 +217,15 @@ export function isNavigableAgentUrl(value) {
 }
 
 export function normalizeAllowedOrigin(pattern) {
-  if (typeof pattern !== "string") {
-    return null;
-  }
-  const trimmed = pattern.trim();
-  if (trimmed === "*") {
-    return "*";
-  }
-  if (!/^https?:\/\/[^/?#@*\\\s]+\/?$/iu.test(trimmed)) {
-    return null;
-  }
-  return parseUrl(trimmed)?.origin ?? null;
+  return normalizeOriginPattern(pattern);
 }
 
 export function normalizeAllowedOrigins(patterns = []) {
-  return Array.isArray(patterns)
-    ? [...new Set(patterns.map(normalizeAllowedOrigin).filter(Boolean))]
-    : [];
+  return normalizeOriginPatterns(patterns);
 }
 
 export function isOriginAllowed(value, allowedOrigins = []) {
-  const url = parseUrl(value);
-  if (!url) {
-    return false;
-  }
-  if (url.href === "about:blank") {
-    return true;
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return false;
-  }
-  const origins = normalizeAllowedOrigins(allowedOrigins);
-  return origins.includes("*") || origins.includes(url.origin);
+  return isUrlAllowedByPatterns(value, allowedOrigins);
 }
 
 export function isRedirectAllowed(fromUrl, toUrl, allowedOrigins = []) {
@@ -641,6 +641,14 @@ export function validateRpcParams(method, params = {}) {
       ) {
         errors.push("allowed_origins must be an array of strings");
       }
+      if (
+        params.extra_origins != null &&
+        (!Array.isArray(params.extra_origins) ||
+          params.extra_origins.some((origin) => typeof origin !== "string"))
+      ) {
+        errors.push("extra_origins must be an array of strings");
+      }
+      optionalNumber(params, "extra_ttl", errors, { min: 1, integer: true });
       optionalNumber(params, "ttl_ms", errors, { min: 1, integer: true });
       optionalNumber(params, "ttl_s", errors, { min: 1, integer: true });
       optionalNumber(params, "orphan_grace_s", errors, { min: 1, integer: true });
@@ -893,7 +901,33 @@ export function validateRpcParams(method, params = {}) {
     case "handoff.request":
       validateSessionAndTab(params, errors, { tab: true });
       requireString(params, "reason", errors);
+      optionalString(params, "message", errors);
+      optionalBoolean(params, "wait", errors);
+      optionalNumber(params, "timeout_s", errors, { min: 1, integer: true });
       optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
+      if (params.notify != null && (!Array.isArray(params.notify) ||
+          params.notify.some(ch => !["desktop", "webhook"].includes(ch)))) {
+        errors.push("notify must be an array of desktop, webhook");
+      }
+      break;
+    case "handoff.status":
+      validateSessionAndTab(params, errors);
+      requireString(params, "handoff_id", errors);
+      break;
+    case "handoff.wait":
+      validateSessionAndTab(params, errors);
+      requireString(params, "handoff_id", errors);
+      optionalNumber(params, "timeout_s", errors, { min: 1, integer: true });
+      break;
+    case "handoff.complete":
+      requireString(params, "handoff_id", errors);
+      optionalChoice(params, "outcome", ["returned", "cancelled"], errors);
+      break;
+    case "brand.policy.add_origin":
+    case "brand.policy.remove_origin":
+      requireString(params, "brand", errors);
+      requireString(params, "pattern", errors);
+      optionalChoice(params, "list", ["navigate_allow", "frame_allow"], errors);
       break;
     default: {
       if (!isRpcMethod(method)) {

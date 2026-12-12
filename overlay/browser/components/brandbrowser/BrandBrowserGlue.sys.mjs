@@ -57,6 +57,9 @@ const MIGRATED_PREF_BRANCHES = [
 const PRESET_PREF = "stratacat.privacy.preset";
 const ONBOARDED_PREF = "stratacat.privacy.onboardingCompleted";
 const ENDPOINT_PREFIX = "stratacat.endpoints.";
+const ABOUT_AGENTS_CONTRACT = "@mozilla.org/network/protocol/about;1?what=stratacat-agents";
+const ABOUT_AGENTS_CID = "{b7e2f824-9c4c-4c3b-a910-5c8b4e3c7211}";
+const ABOUT_AGENTS_URI = "chrome://browser/content/brandbrowser/about-agents.html";
 
 function setPref(branch, key, value) {
   if (typeof value === "boolean") {
@@ -105,6 +108,7 @@ export const BrandBrowserGlue = {
     return this._ready;
   },
   async _init() {
+    this._registerAboutAgentsModule();
     this._migrateLegacyPrefs();
     const branch = Services.prefs.getDefaultBranch("");
     if (!Services.prefs.prefIsLocked("stratacat.agent.enabled")) {
@@ -177,6 +181,47 @@ export const BrandBrowserGlue = {
       await this._ensureDefaultThemeOnce();
     }
   },
+  _registerAboutAgentsModule() {
+    if (this._aboutAgentsFactory) {
+      return;
+    }
+    const aboutModule = {
+      QueryInterface: ChromeUtils.generateQI(["nsIAboutModule"]),
+      newChannel(uri, loadInfo) {
+        const target = Services.io.newURI(ABOUT_AGENTS_URI);
+        const channel = Services.io.newChannelFromURIWithLoadInfo(target, loadInfo);
+        channel.originalURI = uri;
+        return channel;
+      },
+      getURIFlags() {
+        return Ci.nsIAboutModule.ALLOW_SCRIPT;
+      },
+    };
+    const factory = {
+      QueryInterface: ChromeUtils.generateQI(["nsIFactory"]),
+      createInstance(iid) {
+        return aboutModule.QueryInterface(iid);
+      },
+    };
+    const registrar = Components.manager.QueryInterface(Ci.nsIComponentRegistrar);
+    const cid = Components.ID(ABOUT_AGENTS_CID);
+    if (!registrar.isCIDRegistered(cid)) {
+      registrar.registerFactory(cid, "Stratacat Agents Control Page", ABOUT_AGENTS_CONTRACT, factory);
+      this._aboutAgentsFactory = { cid, factory };
+    }
+  },
+
+  _unregisterAboutAgentsModule() {
+    if (!this._aboutAgentsFactory) {
+      return;
+    }
+    try {
+      const registrar = Components.manager.QueryInterface(Ci.nsIComponentRegistrar);
+      registrar.unregisterFactory(this._aboutAgentsFactory.cid, this._aboutAgentsFactory.factory);
+    } catch {}
+    this._aboutAgentsFactory = null;
+  },
+
   getProfileHardeningState() {
     const prefs = Services.prefs;
     const onboardingCompleted = prefs.getBoolPref(ONBOARDED_PREF, false);
@@ -501,6 +546,7 @@ export const BrandBrowserGlue = {
     } catch (ex) {
       console.error("BrandBrowserGlue: BrandAgentManager shutdown failed", ex);
     }
+    this._unregisterAboutAgentsModule();
     BrandFileGuard.shutdown();
     BrandRouter.shutdown();
     BrandTabUnloader.shutdown();

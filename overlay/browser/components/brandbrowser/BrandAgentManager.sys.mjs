@@ -49,10 +49,15 @@ import {
 } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 import {
   DOCUMENT_WAIT_STATES,
+  intersectOriginPolicies,
   isControlLaneMethod,
+  isDomAccessAllowed,
+  isNavigationAllowed,
   isObserverLaneMethod,
   isOriginAllowed,
+  isSubframeAllowed,
   normalizeAllowedOrigins,
+  parseOriginPattern,
   validateRpcParams,
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 
@@ -255,12 +260,29 @@ function tabUserContextId(tab) {
   );
 }
 
-function originsForTab(session, record) {
+function policyForTab(session, record) {
+  const sharedOrigins = [];
   if (record?.sharedByUser && record.sharedOrigin && record.sharedContextId &&
-      record.sharedContextId === record.browser.browsingContext?.id) {
-    return [...session.allowedOrigins, record.sharedOrigin];
+      record.sharedContextId === record.browser?.browsingContext?.id) {
+    sharedOrigins.push(record.sharedOrigin);
   }
-  return session.allowedOrigins;
+  return {
+    navigateAllow: session?.allowedOrigins ?? [],
+    frameAllow: session?.frameOrigins ?? [],
+    allowKnownEmbeds: session?.allowKnownEmbeds !== false,
+    extraOrigins: session?.extraOrigins ?? [],
+    extraOriginsExpiresAt: session?.extraOriginsExpiresAt ?? null,
+    sharedOrigins,
+  };
+}
+
+function originsForTab(session, record) {
+  const policy = policyForTab(session, record);
+  const now = Date.now();
+  const activeExtra = (policy.extraOrigins.length && (policy.extraOriginsExpiresAt == null || now < policy.extraOriginsExpiresAt))
+    ? policy.extraOrigins
+    : [];
+  return [...policy.navigateAllow, ...activeExtra, ...policy.sharedOrigins];
 }
 
 function tabJobOwnerId(tab) {
@@ -292,23 +314,23 @@ function intersectPolicyOrigins(brandOrigins, requestedOrigins) {
     return baseline;
   }
   const requested = normalizeAllowedOrigins(requestedOrigins);
-  if (baseline.includes("*")) {
-    return requested;
-  }
-  const denied = requested.filter((origin) => !baseline.includes(origin));
-  if (denied.length) {
+  const intersected = intersectOriginPolicies(baseline, requested);
+  if (intersected.length !== requested.length) {
+    const allowedSet = new Set(intersected);
+    const denied = requested.filter(origin => !allowedSet.has(origin));
     throw agentError(
       "origin_not_allowed",
       `Requested origins exceed the profile policy: ${denied.join(", ")}`,
     );
   }
-  return requested;
+  return intersected;
 }
 
 export const BrandAgentManager = {
   _initialized: false,
   _actorRegistered: false,
   _sessions: new Map(),
+  _handoffs: new Map(),
   _jobOwnerIds: new Map(),
   _tabsById: new Map(),
   _tabByElement: new WeakMap(),
@@ -350,13 +372,32 @@ export const BrandAgentManager = {
       if (topic !== "brands") {
         return;
       }
+      let policyUpdated = false;
       for (const session of this._sessions.values()) {
         const brand = BrandCatalog.getCachedBrand(session.brandUuid);
         if (!brand?.agentAllowed || brand.archived || BrandCatalog.isDeletionPendingCached(session.brandUuid) ||
-            resolveBrandUploadRoot(session.brandUuid) !== session.uploadRoot ||
-            (!brand.allowedOrigins.includes("*") && session.policyOrigins.some(origin => !brand.allowedOrigins.includes(origin)))) {
+            resolveBrandUploadRoot(session.brandUuid) !== session.uploadRoot) {
           this._stopSession(session, { reason: "policy-changed" }).catch(console.error);
+          continue;
         }
+        const brandNav = normalizeAllowedOrigins(brand.allowedOrigins);
+        const brandFrames = normalizeAllowedOrigins(brand.frameOrigins ?? []);
+        if (session.requestedNarrowOrigins) {
+          // Narrowed session: keep its narrowed subset intersected with current brand policy.
+          const narrowed = intersectOriginPolicies(brandNav, session.policyOrigins);
+          session.allowedOrigins = [...narrowed];
+          session.policyOrigins = [...narrowed];
+        } else {
+          // Non-narrowed session: live-propagate both additions and removals immediately (#10).
+          session.allowedOrigins = [...brandNav];
+          session.policyOrigins = [...brandNav];
+        }
+        session.frameOrigins = [...brandFrames];
+        session.allowKnownEmbeds = brand.allowKnownEmbeds !== false;
+        policyUpdated = true;
+      }
+      if (policyUpdated) {
+        this._publishContentPolicies();
       }
       for (const record of Array.from(this._poolTabs.values())) {
         const brand = BrandCatalog.getCachedBrand(record.brandUuid);
@@ -384,6 +425,11 @@ export const BrandAgentManager = {
       Services.obs.addObserver(this, "brandbrowser-agent-auth");
       Services.obs.addObserver(this, "brandbrowser-agent-blocked-action");
     }
+    for (const h of this._handoffs.values()) {
+      clearTimeout(h.timer);
+      h.timer = null;
+    }
+    this._handoffs.clear();
     for (const window of Services.wm.getEnumerator("navigator:browser")) {
       this.attachWindow(window);
       this._sweepStrayAgentTabs(window);
@@ -580,8 +626,9 @@ export const BrandAgentManager = {
   },
 
   _mayLoadDocument(uri, info) {
-    if (!info || ![Ci.nsIContentPolicy.TYPE_DOCUMENT, Ci.nsIContentPolicy.TYPE_SUBDOCUMENT]
-        .includes(info.externalContentPolicyType)) {
+    const isTopDoc = info?.externalContentPolicyType === Ci.nsIContentPolicy.TYPE_DOCUMENT;
+    const isSubDoc = info?.externalContentPolicyType === Ci.nsIContentPolicy.TYPE_SUBDOCUMENT;
+    if (!info || (!isTopDoc && !isSubDoc)) {
       return true;
     }
     const context = info.targetBrowsingContext ?? info.frameBrowsingContext ?? info.browsingContext;
@@ -594,7 +641,10 @@ export const BrandAgentManager = {
       return false;
     }
     const record = [...session.tabs.values()].find(tab => tab.browser.browsingContext === context.top);
-    return isOriginAllowed(uri?.spec, originsForTab(session, record));
+    const policy = policyForTab(session, record);
+    return isSubDoc
+      ? isSubframeAllowed(uri?.spec, policy)
+      : isNavigationAllowed(uri?.spec, policy);
   },
 
   shouldLoad(uri, info) {
@@ -659,13 +709,27 @@ export const BrandAgentManager = {
     const principal = global.documentPrincipal;
     const url = global.documentURI?.spec;
     const record = [...session.tabs.values()].find(tab => tab.browser.browsingContext === context.top);
-    const origins = originsForTab(session, record);
-    return !!record &&
-      !!principal && !principal.isSystemPrincipal && !principal.originAttributes.privateBrowsingId &&
-      principal.originAttributes.userContextId === session.userContextId &&
-      isOriginAllowed(url, origins) &&
-      ((url === "about:blank" && principal.isNullPrincipal) ||
-       isOriginAllowed(principal.originNoSuffix, origins));
+    // Security invariant (#10): DOM refs and page.evaluate are NEVER allowed inside
+    // KNOWN_EMBEDS or frame_allow-only third-party frames unless explicitly in navigate_allow.
+    const policy = policyForTab(session, record);
+    if (!record || !principal || principal.isSystemPrincipal ||
+        principal.originAttributes.privateBrowsingId ||
+        principal.originAttributes.userContextId !== session.userContextId ||
+        !isDomAccessAllowed(url, policy)) {
+      return false;
+    }
+    if (url === "about:blank") {
+      return Boolean(principal.isNullPrincipal || isDomAccessAllowed(principal.originNoSuffix, policy));
+    }
+    let parsedUrlOrigin = "";
+    try {
+      parsedUrlOrigin = new URL(url).origin;
+    } catch {
+      return false;
+    }
+    // Verify principal origin matches the already-authorized document URL origin so
+    // path-prefixed navigate_allow rules (e.g. https://example.com/app/*) succeed (#10).
+    return principal.originNoSuffix === parsedUrlOrigin;
   },
 
   _allocateJobOwnerId() {
@@ -906,8 +970,8 @@ export const BrandAgentManager = {
     params = Object.fromEntries(Object.entries(params).filter(([, value]) => value != null));
     const controlLane = isControlLaneMethod(method) || meta.controlLane === true;
     const observerLane = isObserverLaneMethod(method);
-    const mutate = (operation, { control = controlLane, captureTabDelta = false } = {}) =>
-      this._withSessionMutation(params.session_id, control, operation, params.tab_id, { captureTabDelta });
+    const mutate = (operation, { control = controlLane, captureTabDelta = false, allowDuringHandoff = false } = {}) =>
+      this._withSessionMutation(params.session_id, control, operation, params.tab_id, { captureTabDelta, allowDuringHandoff });
     switch (method) {
       case "brands.list":
         return this.listAgentBrands(meta);
@@ -966,7 +1030,7 @@ export const BrandAgentManager = {
       case "page.screenshot":
         return mutate(session =>
           this.capturePageScreenshot(session, params),
-        );
+        { allowDuringHandoff: true });
       case "input.click":
       case "input.hover":
       case "input.drag":
@@ -1007,13 +1071,39 @@ export const BrandAgentManager = {
       case "console.log":
         return this.consoleLog(params);
       case "handoff.request": {
-        // Serialize entry into handoff. Waiting for the operator must happen
-        // outside the queue that takeover itself drains.
-        const { response } = await mutate(session => ({
-          response: this.requestHumanHandoff(session, params),
-        }), { control: false });
-        return response;
+        // Await handoff entry INSIDE mutate so record.actionQueue stays locked until
+        // agentJobOwnerId=0 and record.state="handoff" are committed; only the optional
+        // long-poll wait runs outside the queue (#13).
+        const entered = await mutate(session =>
+          this._enterHumanHandoff(session, params),
+        { control: false });
+        if (!params.wait) {
+          const { effective_timeout_s: _ignored, ...rest } = entered;
+          return rest;
+        }
+        const resolved = await this.handoffWait({
+          session_id: params.session_id,
+          handoff_id: entered.handoff_id,
+          timeout_s: entered.effective_timeout_s,
+        });
+        return {
+          ok: resolved.status === "returned" || resolved.status === "taken_over",
+          handoff_id: entered.handoff_id,
+          status: resolved.status,
+          lease_epoch: resolved.lease_epoch,
+          reason: resolved.status,
+        };
       }
+      case "handoff.status":
+        return this.handoffStatus(params);
+      case "handoff.wait":
+        return this.handoffWait(params);
+      case "handoff.complete":
+        return this.completeHandoff(params, meta);
+      case "brand.policy.add_origin":
+        return this.modifyBrandPolicyOrigin("add", params, meta);
+      case "brand.policy.remove_origin":
+        return this.modifyBrandPolicyOrigin("remove", params, meta);
       default:
         throw agentError("method_not_found", `Unknown agent RPC method: ${method}`, { rpcCode: -32601 });
     }
@@ -1302,6 +1392,12 @@ export const BrandAgentManager = {
 
   async _releaseTab(session, record, drain = null, { to = "human" } = {}) {
     const dest = to === "brand" ? "brand" : "human";
+    if (record.handoffId) {
+      const pending = this._handoffs.get(record.handoffId);
+      if (pending && pending.status === "pending") {
+        this._resolveHandoffRecord(pending, "cancelled", { notifyBrand: false });
+      }
+    }
     record.cancelFetch?.();
     this._removeSessionTab(session, record, { keepInRegistry: dest === "brand" });
     if (dest === "human") {
@@ -1396,6 +1492,10 @@ export const BrandAgentManager = {
           accent: brand.accent ?? "",
           agent_allowed: brand.agentAllowed === true,
           allowed_origins: Array.isArray(brand.allowedOrigins) ? [...brand.allowedOrigins] : [],
+          frame_allow: Array.isArray(brand.frameOrigins) ? [...brand.frameOrigins] : [],
+          allow_known_embeds: brand.allowKnownEmbeds !== false,
+          allow_session_origins: brand.allowSessionOrigins === true,
+          allow_eval: brand.allowEval === true,
           upload_root: resolveBrandUploadRoot(brand.uuid) ?? brand.uploadDir ?? "",
           ...(hideSessionIds ? {} : { active_session_id: primary?.id ?? null }),
           active_sessions_count: sessions.length,
@@ -1424,8 +1524,12 @@ export const BrandAgentManager = {
   async startSession({
     brand,
     allowed_origins,
+    extra_origins = null,
+    extra_ttl = null,
     ttl_ms,
     ttl_s,
+    idle_ttl_s,
+    hard_ttl_s,
     orphan_grace_s = DEFAULT_ORPHAN_GRACE_S,
     client_name = "",
     client_id = "",
@@ -1458,6 +1562,31 @@ export const BrandAgentManager = {
       );
     }
     const allowedOrigins = intersectPolicyOrigins(record.allowedOrigins, allowed_origins);
+    let sessionExtraOrigins = [];
+    let extraOriginsExpiresAt = null;
+    if (Array.isArray(extra_origins) && extra_origins.length) {
+      if (record.allowSessionOrigins !== true) {
+        throw agentError(
+          "unauthorized_scope",
+          `Profile ${record.name} does not permit per-session extra_origins (enable allow_session_origins on the profile first)`,
+          { rpcCode: -32001 },
+        );
+      }
+      // Validate every entry before deduplicating so duplicate valid origins do not fail (#10).
+      for (const rawOrigin of extra_origins) {
+        const parsed = parseOriginPattern(rawOrigin);
+        if (!parsed) {
+          throw agentError("invalid_params", `Invalid or unsafe extra_origins pattern: ${rawOrigin}`, { rpcCode: -32602 });
+        }
+        if (parsed.canonical === "*") {
+          throw agentError("origin_not_allowed", "extra_origins cannot include global wildcard '*'");
+        }
+      }
+      sessionExtraOrigins = normalizeAllowedOrigins(extra_origins);
+      if (extra_ttl != null) {
+        extraOriginsExpiresAt = Date.now() + clampInt(extra_ttl, 600, 1, 28800) * 1000;
+      }
+    }
     let uploadRoot = resolveBrandUploadRoot(record.uuid) ?? record.uploadDir ?? "";
     try {
       const roots = await ensureBrandRoots(record.uuid);
@@ -1534,7 +1663,8 @@ export const BrandAgentManager = {
 
     const timings = computeSessionTimings({
       ttlMs: ttl_ms,
-      ttlS: ttl_s,
+      ttlS: idle_ttl_s ?? ttl_s ?? record.defaultTtlS,
+      hardTtlS: hard_ttl_s,
       orphanGraceS: orphan_grace_s,
     });
     const id = "ba-" + randomHexToken(12);
@@ -1547,10 +1677,16 @@ export const BrandAgentManager = {
       leaseEpoch,
       brandUuid: record.uuid,
       brandName: record.name,
+      brandSlug: record.slug ?? record.uuid,
       userContextId: record.userContextId,
       uploadRoot,
       allowedOrigins,
       policyOrigins: [...allowedOrigins],
+      requestedNarrowOrigins: Array.isArray(allowed_origins) && allowed_origins.length > 0,
+      frameOrigins: Array.isArray(record.frameOrigins) ? [...record.frameOrigins] : [],
+      allowKnownEmbeds: record.allowKnownEmbeds !== false,
+      extraOrigins: sessionExtraOrigins,
+      extraOriginsExpiresAt,
       createdAt: timings.createdAt,
       lastActivityAt: timings.lastActivityAt,
       idleTtlMs: timings.idleTtlMs,
@@ -1820,6 +1956,10 @@ export const BrandAgentManager = {
       if (this.isLeaseCurrent(session.jobOwnerId)) {
         policies.set(session.jobOwnerId, {
           origins: session.allowedOrigins,
+          frameAllow: session.frameOrigins ?? [],
+          allowKnownEmbeds: session.allowKnownEmbeds !== false,
+          extraOrigins: session.extraOrigins ?? [],
+          extraOriginsExpiresAt: session.extraOriginsExpiresAt ?? null,
           sharedOrigins: new Map(Array.from(session.tabs.values())
             .filter(record => record.sharedByUser && record.sharedOrigin && record.sharedContextId &&
               record.sharedContextId === record.browser.browsingContext?.id)
@@ -1857,35 +1997,50 @@ export const BrandAgentManager = {
     return session;
   },
 
-  _assertSessionMutable(session) {
+  _assertSessionMutable(session, record = null, { allowDuringHandoff = false } = {}) {
     if (session.paused || session.status == "paused") {
       throw agentError("session_paused", "Agent session is paused");
     }
-    if (session.handoff || session.status == "handoff") {
-      throw agentError("session_handoff", "Agent session is waiting for human handoff");
+    if (!allowDuringHandoff) {
+      if (record?.state === "handoff") {
+        throw agentError("handoff_pending", "Tab is waiting for human handoff", {
+          agentData: {
+            handoff_id: record.handoffId ?? session.handoff?.handoff_id ?? null,
+            tab_id: record.id,
+          },
+        });
+      }
+      if (!record && session.handoff && session.status === "handoff") {
+        throw agentError("handoff_pending", "Agent session is waiting for human handoff", {
+          agentData: {
+            handoff_id: session.handoff?.handoff_id ?? null,
+            tab_id: session.handoff?.tab_id ?? null,
+          },
+        });
+      }
     }
-    if (session.status != "active") {
+    if (session.status !== "active" && !(session.status === "handoff" && (allowDuringHandoff || (record && record.state !== "handoff")))) {
       throw agentError("session_inactive", `Agent session is ${session.status}`);
     }
   },
 
-  _withSessionMutation(sessionId, controlLane, operation, tabId = null, { captureTabDelta = false } = {}) {
+  _withSessionMutation(sessionId, controlLane, operation, tabId = null, { captureTabDelta = false, allowDuringHandoff = false } = {}) {
     const session = this._session(sessionId);
     this._touchSession(session);
+    const record = tabId != null ? this._tab(session, tabId) : null;
     if (!controlLane) {
-      this._assertSessionMutable(session);
+      this._assertSessionMutable(session, record, { allowDuringHandoff });
     }
     if (controlLane) {
       return Promise.resolve().then(() => operation(session));
     }
     const epoch = session.leaseEpoch;
-    const record = tabId != null ? this._tab(session, tabId) : null;
     const queue = record ? record.actionQueue : session.sessionQueue;
     const task = async () => {
       if (!this.isLeaseCurrent(session.jobOwnerId, epoch)) {
         throw agentError("lease_revoked", "The action belongs to a released lease");
       }
-      this._assertSessionMutable(session);
+      this._assertSessionMutable(session, record, { allowDuringHandoff });
       const seqBefore = captureTabDelta ? session.events.seq : 0;
       let outcome;
       if (record) {
@@ -1934,6 +2089,8 @@ export const BrandAgentManager = {
       state: record?.state ?? "active",
       owner_session_id: record?.ownerSessionId ?? null,
       holder: owner ? summarizeHolder(owner) : null,
+      ...(record?.handoffId ? { handoff_id: record.handoffId } : {}),
+      ...(record?.lastChallenge ? { challenge: record.lastChallenge } : {}),
       viewport: { ...record?.viewport ?? DEFAULT_VIEWPORT },
       active: !!record && !record.tab?.closing && record.browser?.isConnected !== false,
     };
@@ -2051,6 +2208,11 @@ export const BrandAgentManager = {
     }));
     session.tabs.clear();
     await BrandAgentFileBroker.cleanupSession(session.id).catch(console.error);
+    for (const handoff of Array.from(this._handoffs.values())) {
+      if (handoff.sessionId === session.id && handoff.status === "pending") {
+        this._resolveHandoffRecord(handoff, "cancelled", { notifyBrand: false });
+      }
+    }
     this._sessions.delete(session.id);
     this._jobOwnerIds.delete(session.jobOwnerId);
     this._wakeBrandSlotWaiters(session.brandUuid);
@@ -2247,7 +2409,29 @@ export const BrandAgentManager = {
         }
         settled = true;
         cleanup();
-        resolve(attachAutoDialog(result));
+        const out = attachAutoDialog(result);
+        // Cheap passive challenge detection (#33) once DOM has loaded.
+        const actor = this._actorForTab(record);
+        if (actor && typeof actor.detectChallenge === "function" &&
+            !out.blocked && !out.net_error && out.outcome !== "dialog_opened") {
+          actor.detectChallenge(this._actorContext(session)).then(res => {
+            if (res?.challenge) {
+              record.lastChallenge = res.challenge;
+              out.challenge = res.challenge;
+            } else if (record.lastChallenge?.indicator !== "webauthn_prompt") {
+              record.lastChallenge = null;
+            }
+            if (!out.challenge && record.lastChallenge) {
+              out.challenge = record.lastChallenge;
+            }
+            resolve(out);
+          }).catch(() => resolve(out));
+          return;
+        }
+        if (record.lastChallenge) {
+          out.challenge = record.lastChallenge;
+        }
+        resolve(out);
       };
       const check = () => {
         if (settled) {
@@ -2523,7 +2707,7 @@ export const BrandAgentManager = {
       throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
     }
     if (record.tab?.closing || record.tab?.linkedBrowser !== record.browser || !record.browser?.isConnected ||
-        record.browser.browsingContext?.agentJobOwnerId !== session.jobOwnerId ||
+        (record.state !== "handoff" && record.browser.browsingContext?.agentJobOwnerId !== session.jobOwnerId) ||
         tabUserContextId(record.tab) !== session.userContextId) {
       throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
     }
@@ -2969,6 +3153,11 @@ export const BrandAgentManager = {
     const currentUrl = record.browser?.currentURI?.spec ?? record.url ?? "";
     const origin = extractUrlOrigin(currentUrl);
     if (topic === "brandbrowser-agent-webauthn") {
+      record.lastChallenge = Object.freeze({
+        type: "passkey",
+        confidence: 0.98,
+        indicator: "webauthn_prompt",
+      });
       this._recordBlockedPrompt(session, record, {
         type: "webauthn",
         origin,
@@ -3091,8 +3280,8 @@ export const BrandAgentManager = {
   async fillHttpAuth({ session_id, tab_id, username = "", password = "", cancel = false } = {}) {
     const session = this._session(session_id);
     this._touchSession(session);
-    this._assertSessionMutable(session);
     const record = this._tab(session, tab_id);
+    this._assertSessionMutable(session, record);
     if (record.pendingAuthPrompt) {
       const pending = record.pendingAuthPrompt;
       record.pendingAuthPrompt = null;
@@ -3175,8 +3364,8 @@ export const BrandAgentManager = {
   networkCapture({ session_id, tab_id, url_glob = null, max_body_bytes = 65536, clear = false } = {}) {
     const session = this._session(session_id);
     this._touchSession(session);
-    this._assertSessionMutable(session);
     const record = this._tab(session, tab_id);
+    this._assertSessionMutable(session, record);
     if (clear) {
       return { ok: true, rules: record.network.clearCaptureRules() };
     }
@@ -3283,8 +3472,8 @@ export const BrandAgentManager = {
         failure ??= "timeout";
         break;
       }
-      this._assertSessionMutable(session);
-      this._tab(session, params.tab_id);
+      const batchRecord = this._tab(session, params.tab_id);
+      this._assertSessionMutable(session, batchRecord);
       const args = Object.fromEntries(Object.entries(fields.params ?? fields).filter(([, value]) => value != null));
       args.tab_id = params.tab_id;
       if (action === "wait_for") {
@@ -3322,7 +3511,8 @@ export const BrandAgentManager = {
         response.outcome = failure ?? "timeout";
         return response;
       }
-      this._assertSessionMutable(session);
+      const snapRecord = this._tab(session, params.tab_id);
+      this._assertSessionMutable(session, snapRecord);
       response.snapshot = await this.capturePageSnapshot(session, {
         tab_id: params.tab_id, interactive_only: params.interactive_only,
       });
@@ -3344,6 +3534,14 @@ export const BrandAgentManager = {
     if (snapshot.snapshot_gen != null) {
       record.snapshotGen = snapshot.snapshot_gen;
     }
+    if (snapshot.challenge) {
+      record.lastChallenge = snapshot.challenge;
+    } else if (record.lastChallenge?.indicator !== "webauthn_prompt") {
+      record.lastChallenge = null;
+    }
+    if (!snapshot.challenge && record.lastChallenge) {
+      snapshot.challenge = record.lastChallenge;
+    }
     return snapshot;
   },
 
@@ -3355,16 +3553,33 @@ export const BrandAgentManager = {
     quality = 0.85,
   }) {
     const record = this._tab(session, tab_id);
+    const inHandoff = record.state === "handoff";
     const global = record.browser?.browsingContext?.currentWindowGlobal;
     if (!global?.drawSnapshot) {
       throw agentError("screenshot_unavailable", "drawSnapshot is unavailable for this tab");
     }
-    const canCapture = () => record.browser.browsingContext?.currentWindowGlobal === global &&
-      global.browsingContext.agentJobOwnerId === session.jobOwnerId && this.isWindowAuthorized(global);
+    const canCapture = () => {
+      if (record.browser.browsingContext?.currentWindowGlobal !== global) {
+        return false;
+      }
+      if (inHandoff) {
+        const principal = global.documentPrincipal;
+        const spec = global.documentURI?.spec ?? "";
+        // Restrict handoff screenshots to http(s) documents within nav/subframe/embed policy
+        // so moz-extension://, about:, or unrelated private banking/password pages are never captured (#13).
+        return !!principal && !principal.isSystemPrincipal &&
+          !principal.originAttributes?.privateBrowsingId &&
+          principal.originAttributes?.userContextId === session.userContextId &&
+          /^https?:\/\//iu.test(spec) &&
+          isSubframeAllowed(spec, policyForTab(session, record));
+      }
+      return global.browsingContext.agentJobOwnerId === session.jobOwnerId &&
+        this.isWindowAuthorized(global);
+    };
     if (!canCapture()) {
       throw agentError("origin_not_allowed", "The tab document is outside this lease");
     }
-    const actor = this._actorForTab(record);
+    const actor = inHandoff ? null : this._actorForTab(record);
     let annotations = [];
     let crop = null;
     if (ref) {
@@ -3565,8 +3780,8 @@ export const BrandAgentManager = {
     let uploadThrew = false;
     try {
       for (const path of paths) {
-        this._assertSessionMutable(session);
-        this._tab(session, params.tab_id);
+        const curRecord = this._tab(session, params.tab_id);
+        this._assertSessionMutable(session, curRecord);
         const { asset_id } = await this.stageFile(session, path);
         const asset = session.stagedAssets.get(asset_id);
         added.push(asset);
@@ -3601,8 +3816,8 @@ export const BrandAgentManager = {
     const files = assets.map(({ asset_id, name, size, sha256 }) => ({ asset_id, name, size, sha256 }));
     if (inspected.is_file_input && assets.reduce((total, asset) => total + asset.size, 0) <= MAX_DIRECT_UPLOAD_BYTES) {
       const payloads = await Promise.all(assets.map(asset => this._assetPayload(asset)));
-      this._assertSessionMutable(session);
-      this._tab(session, params.tab_id);
+      const directRec = this._tab(session, params.tab_id);
+      this._assertSessionMutable(session, directRec);
       const direct = await this._raceWithTabSignals(
         session,
         record,
@@ -3616,7 +3831,7 @@ export const BrandAgentManager = {
         return direct?.outcome === "done" ? { outcome: "done", files } : direct;
       }
     }
-    this._assertSessionMutable(session);
+    this._assertSessionMutable(session, record);
     const grant = BrandAgentFileBroker.armChooserGrant({
       jobOwnerId: session.jobOwnerId,
       leaseEpoch: session.leaseEpoch,
@@ -3947,8 +4162,8 @@ export const BrandAgentManager = {
             elapsed_ms: Date.now() - startTime,
           };
         }
-        this._assertSessionMutable(session);
         const record = this._tab(session, tab_id);
+        this._assertSessionMutable(session, record);
         const actor = this._actorForTab(record);
         let sharedPageState = null;
 
@@ -4163,7 +4378,8 @@ export const BrandAgentManager = {
   async handleDialog({ session_id, tab_id, dialog_id = null, accept, prompt_text = "" }) {
     const session = this._session(session_id);
     this._touchSession(session);
-    this._assertSessionMutable(session);
+    const tabRec = session.tabs.get(String(tab_id ?? "")) ?? null;
+    this._assertSessionMutable(session, tabRec);
     let dialog = null;
     if (dialog_id) {
       dialog = session.pendingDialogs.get(String(dialog_id)) ?? null;
@@ -4187,46 +4403,553 @@ export const BrandAgentManager = {
     return { ok: true, dialog_id: dialog.id };
   },
 
-  async requestHumanHandoff(session, {
+  async modifyBrandPolicyOrigin(action, { brand, pattern, list = "navigate_allow" } = {}, meta = {}) {
+    const hasManagementScope =
+      !meta.authScope ||
+      meta.authScope === "management" ||
+      (meta.authScope === "client_acl" && meta.clientAcl?.scopes?.includes("management"));
+    if (!hasManagementScope) {
+      throw agentError("unauthorized_scope", "brand.policy mutations require management scope", { rpcCode: -32001 });
+    }
+    await BrandCatalog.init();
+    const record = this._findBrand(brand);
+    if (!record) {
+      throw agentError("brand_not_found", `Unknown profile: ${brand}`);
+    }
+    if (meta.clientAcl && !isBrandAllowedByAcl(meta.clientAcl, record)) {
+      throw agentError("unauthorized_scope", `Client ${meta.clientAcl.client} is not authorized for profile ${record.name}`, {
+        rpcCode: -32001,
+      });
+    }
+    const parsed = parseOriginPattern(pattern);
+    if (!parsed) {
+      throw agentError("invalid_params", `Invalid or unsafe origin pattern: ${pattern}`, { rpcCode: -32602 });
+    }
+    const targetList = list === "frame_allow" ? "frame_allow" : "navigate_allow";
+    const currentNav = Array.isArray(record.allowedOrigins) ? [...record.allowedOrigins] : [];
+    const currentFrame = Array.isArray(record.frameOrigins) ? [...record.frameOrigins] : [];
+    let nextNav = currentNav;
+    let nextFrame = currentFrame;
+    if (targetList === "frame_allow") {
+      nextFrame = action === "add"
+        ? normalizeAllowedOrigins([...currentFrame, parsed.canonical])
+        : currentFrame.filter(item => item !== parsed.canonical);
+    } else {
+      nextNav = action === "add"
+        ? normalizeAllowedOrigins([...currentNav, parsed.canonical])
+        : currentNav.filter(item => item !== parsed.canonical);
+    }
+    const saved = await BrandCatalog.setBrandAgentPolicy(record.uuid, {
+      allowedOrigins: nextNav,
+      frameOrigins: nextFrame,
+    });
+    // Immediately propagate to live sessions (#10), respecting narrowed subsets on add
+    // and re-intersecting on remove so narrower exact origins under a removed wildcard are revoked.
+    let updatedSessions = 0;
+    for (const session of this._sessionsForBrand(record.uuid)) {
+      if (targetList === "frame_allow") {
+        session.frameOrigins = [...saved.frameOrigins];
+      } else if (action === "add") {
+        if (!session.requestedNarrowOrigins) {
+          session.allowedOrigins = [...saved.allowedOrigins];
+          session.policyOrigins = [...saved.allowedOrigins];
+        }
+      } else {
+        const intersected = intersectOriginPolicies(saved.allowedOrigins, session.allowedOrigins);
+        session.allowedOrigins = [...intersected];
+        session.policyOrigins = [...intersected];
+      }
+      updatedSessions++;
+    }
+    this._publishContentPolicies();
+    return {
+      ok: true,
+      brand_uuid: record.uuid,
+      brand_name: record.name,
+      list: targetList,
+      pattern: parsed.canonical,
+      navigate_allow: saved.allowedOrigins,
+      frame_allow: saved.frameOrigins,
+      updated_sessions: updatedSessions,
+    };
+  },
+
+  _serializeHandoff(handoff) {
+    if (!handoff) {
+      return null;
+    }
+    const session = this._sessions.get(handoff.sessionId);
+    return {
+      handoff_id: handoff.id,
+      session_id: handoff.sessionId,
+      brand_uuid: handoff.brandUuid,
+      brand_name: handoff.brandName,
+      tab_id: handoff.tabId,
+      status: handoff.status,
+      reason: handoff.reason,
+      message: handoff.message,
+      client_name: handoff.clientName,
+      requested_at: handoff.requestedAt,
+      timeout_at: handoff.timeoutAt,
+      resolved_at: handoff.resolvedAt,
+      lease_epoch: session?.leaseEpoch ?? handoff.leaseEpoch ?? 0,
+    };
+  },
+
+  _syncSessionHandoffSummary(session) {
+    let pendingHandoff = null;
+    for (const record of session.tabs.values()) {
+      if (record.state === "handoff" && record.handoffId) {
+        const h = this._handoffs.get(record.handoffId);
+        if (h && h.status === "pending") {
+          pendingHandoff = h;
+          break;
+        }
+      }
+    }
+    if (pendingHandoff) {
+      session.handoff = {
+        handoff_id: pendingHandoff.id,
+        reason: pendingHandoff.reason,
+        message: pendingHandoff.message,
+        tab_id: pendingHandoff.tabId,
+        requested_at: pendingHandoff.requestedAt,
+        timeout_at: pendingHandoff.timeoutAt,
+        status: pendingHandoff.status,
+      };
+      if (session.status === "active") {
+        session.status = "handoff";
+      }
+    } else {
+      session.handoff = null;
+      if (session.status === "handoff") {
+        session.status = session.paused ? "paused" : "active";
+      }
+    }
+  },
+
+  _resolveHandoffRecord(handoff, outcome, { notifyBrand = true } = {}) {
+    if (!handoff || handoff.status !== "pending") {
+      return handoff;
+    }
+    clearTimeout(handoff.timer);
+    handoff.timer = null;
+    handoff.status = outcome;
+    handoff.resolvedAt = Date.now();
+
+    const session = this._sessions.get(handoff.sessionId);
+    if (session && !["stopped", "taken-over"].includes(session.status)) {
+      const record = session.tabs.get(handoff.tabId);
+      if (record) {
+        if (record.handoffId === handoff.id) {
+          record.handoffId = null;
+        }
+        if (record.state === "handoff") {
+          record.state = "active";
+          // Re-lease the tab to the agent with a bumped epoch & snapshot generation so
+          // all pre-handoff DOM refs are invalidated cleanly (#13).
+          try {
+            if (record.browser?.browsingContext && record.browser.isConnected !== false) {
+              record.browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
+              record.browser._brandAgentJobOwnerId = session.jobOwnerId;
+              if (!record.sharedByUser && record.viewport) {
+                this._applyViewport(record.browser, record.viewport);
+              }
+            }
+          } catch {}
+          record.snapshotGen = (record.snapshotGen ?? 0) + 1;
+          record.lastChallenge = null;
+        }
+      }
+      session.leaseEpoch = this._allocateLeaseEpoch();
+      handoff.leaseEpoch = session.leaseEpoch;
+      this._syncSessionHandoffSummary(session);
+      this._publishContentPolicies();
+      session.events?.emit(outcome === "timed_out" ? "handoff_timed_out" : "handoff_completed", {
+        handoff_id: handoff.id,
+        tab_id: handoff.tabId,
+        status: outcome,
+        lease_epoch: session.leaseEpoch,
+      });
+      for (const waiter of Array.from(session.handoffWaiters)) {
+        waiter.resolve({
+          ok: outcome === "returned",
+          status: outcome,
+          reason: outcome,
+          handoff_id: handoff.id,
+          lease_epoch: session.leaseEpoch,
+        });
+      }
+    }
+
+    const payload = this._serializeHandoff(handoff);
+    for (const waiter of Array.from(handoff.waiters)) {
+      waiter.resolve(payload);
+    }
+    handoff.waiters.clear();
+    this._pruneResolvedHandoffs();
+
+    try {
+      Services.obs.notifyObservers(null, "brandbrowser-agent-handoff-resolved", JSON.stringify(payload));
+    } catch {}
+    if (notifyBrand) {
+      BrandCatalog.notifyListeners("status");
+    }
+    return handoff;
+  },
+
+  _sendHandoffNotifications(handoff, notifyChannels = null) {
+    const channels = Array.isArray(notifyChannels) && notifyChannels.length
+      ? new Set(notifyChannels)
+      : new Set(["desktop", "webhook"]);
+    const title = `Stratacat: ${handoff.clientName || "Agent"} needs help (${handoff.brandName})`;
+    const body = handoff.message
+      ? `[${handoff.reason}] ${handoff.message}`
+      : `Human intervention requested (${handoff.reason})`;
+
+    if (channels.has("desktop")) {
+      try {
+        const alerts = Cc?.["@mozilla.org/alerts-service;1"]?.getService?.(Ci.nsIAlertsService);
+        alerts?.showAlertNotification?.(
+          null,
+          title,
+          body,
+          true,
+          handoff.id,
+          null,
+          `stratacat-handoff-${handoff.id}`,
+        );
+      } catch {}
+    }
+
+    if (channels.has("webhook")) {
+      let webhookUrl = "";
+      let vncUrl = "";
+      try {
+        webhookUrl = Services.prefs.getStringPref("stratacat.agent.handoff.webhook", "").trim();
+        vncUrl = Services.prefs.getStringPref("stratacat.agent.handoff.vncUrl", "").trim();
+      } catch {}
+      if (webhookUrl && /^https?:\/\//iu.test(webhookUrl) && typeof fetch === "function") {
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+        Promise.resolve().then(() => fetch(webhookUrl, {
+          method: "POST",
+          redirect: "error",
+          credentials: "omit",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            event: "handoff_requested",
+            handoff_id: handoff.id,
+            session_id: handoff.sessionId,
+            brand_uuid: handoff.brandUuid,
+            brand_name: handoff.brandName,
+            client_name: handoff.clientName,
+            tab_id: handoff.tabId,
+            reason: handoff.reason,
+            message: handoff.message,
+            timeout_at: handoff.timeoutAt,
+            ...(vncUrl ? { vnc_url: vncUrl } : {}),
+          }),
+          ...(controller ? { signal: controller.signal } : {}),
+        })).catch(ex => {
+          console.error("BrandAgentManager: handoff webhook POST failed", ex);
+        }).finally(() => {
+          if (timer != null) {
+            clearTimeout(timer);
+          }
+        });
+      }
+    }
+  },
+
+  _pruneResolvedHandoffs(maxEntries = 200) {
+    if (this._handoffs.size <= maxEntries) {
+      return;
+    }
+    for (const [id, h] of this._handoffs.entries()) {
+      if (this._handoffs.size <= maxEntries) {
+        break;
+      }
+      if (h.status !== "pending") {
+        this._handoffs.delete(id);
+      }
+    }
+  },
+
+  async _enterHumanHandoff(session, {
     tab_id,
     reason,
-    wait = false,
-    timeout_ms = 30000,
+    message = "",
+    notify = null,
+    timeout_s = null,
+    timeout_ms = null,
   }) {
     const record = this._tab(session, tab_id);
-    record.state = "handoff";
-    session.status = "handoff";
-    session.handoff = {
-      reason: String(reason ?? ""),
-      tab_id: record.id,
-      requested_at: Date.now(),
-    };
-    BrandCatalog.notifyListeners("status");
-    Services.obs.notifyObservers(null, "brandbrowser-agent-handoff-requested", JSON.stringify({
-      session_id: session.id,
-      brand_uuid: session.brandUuid,
-      tab_id: record.id,
-      reason: session.handoff.reason,
-    }));
-    if (!wait) {
-      return { ok: true, status: "handoff" };
+    // Temporarily release agent containment & fixed viewport on this tab while the
+    // human interacts (restored on Return to bot with bumped leaseEpoch + snapshotGen, #13).
+    await this._releaseTabInput(session, record).catch(() => {});
+    try {
+      if (record.browser?.browsingContext) {
+        record.browser.browsingContext.agentJobOwnerId = 0;
+      }
+    } catch {}
+    if (!record.sharedByUser) {
+      this._restoreViewport(record.browser);
     }
-    const timeout = Math.min(session.expiresAt - Date.now(), Math.max(1, Number(timeout_ms) || 30000));
-    const outcome = await new Promise(resolve => {
-      const waiter = {
-        resolve(value) {
-          clearTimeout(timer);
-          session.handoffWaiters.delete(waiter);
-          resolve(value);
-        },
-      };
-      const timer = setTimeout(() => waiter.resolve({ ok: false, reason: "timeout" }), timeout);
-      session.handoffWaiters.add(waiter);
+
+    const effectiveTimeoutMs = timeout_s != null
+      ? clampInt(timeout_s, 300, 1, 3600) * 1000
+      : clampInt(timeout_ms ?? 300000, 300000, 1000, 3600000);
+    const now = Date.now();
+    const handoffId = "ho-" + randomHexToken(8);
+    const handoff = {
+      id: handoffId,
+      sessionId: session.id,
+      brandUuid: session.brandUuid,
+      brandName: session.brandName,
+      clientName: session.clientName || session.clientId || "agent",
+      tabId: record.id,
+      reason: String(reason ?? "other"),
+      message: String(message ?? "").slice(0, 500),
+      status: "pending",
+      requestedAt: now,
+      timeoutAt: now + effectiveTimeoutMs,
+      resolvedAt: null,
+      leaseEpoch: session.leaseEpoch,
+      waiters: new Set(),
+      timer: null,
+    };
+    handoff.timer = setTimeout(() => {
+      this._resolveHandoffRecord(handoff, "timed_out");
+    }, effectiveTimeoutMs);
+
+    this._handoffs.set(handoffId, handoff);
+    record.state = "handoff";
+    record.handoffId = handoffId;
+    this._syncSessionHandoffSummary(session);
+    this._publishContentPolicies();
+
+    session.events?.emit("handoff_requested", {
+      handoff_id: handoffId,
+      tab_id: record.id,
+      reason: handoff.reason,
+      message: handoff.message,
+      timeout_at: handoff.timeoutAt,
+    });
+    BrandCatalog.notifyListeners("status");
+    try {
+      Services.obs.notifyObservers(null, "brandbrowser-agent-handoff-requested", JSON.stringify({
+        handoff_id: handoffId,
+        session_id: session.id,
+        brand_uuid: session.brandUuid,
+        brand_name: session.brandName,
+        client_name: handoff.clientName,
+        tab_id: record.id,
+        reason: handoff.reason,
+        message: handoff.message,
+        timeout_at: handoff.timeoutAt,
+      }));
+    } catch {}
+    this._sendHandoffNotifications(handoff, notify);
+
+    return {
+      ok: true,
+      handoff_id: handoffId,
+      status: "pending",
+      tab_id: record.id,
+      timeout_at: handoff.timeoutAt,
+      effective_timeout_s: Math.ceil(effectiveTimeoutMs / 1000),
+    };
+  },
+
+  async requestHumanHandoff(session, params = {}) {
+    const entered = await this._enterHumanHandoff(session, params);
+    if (!params.wait) {
+      const { effective_timeout_s: _ignored, ...rest } = entered;
+      return rest;
+    }
+    const resolved = await this.handoffWait({
+      session_id: session.id,
+      handoff_id: entered.handoff_id,
+      timeout_s: entered.effective_timeout_s,
     });
     return {
-      ok: !!outcome.ok,
-      status: outcome.ok ? "taken-over" : session.status,
-      reason: outcome.reason ?? "",
+      ok: resolved.status === "returned" || resolved.status === "taken_over",
+      handoff_id: entered.handoff_id,
+      status: resolved.status,
+      lease_epoch: resolved.lease_epoch,
+      reason: resolved.status,
+    };
+  },
+
+  handoffStatus({ session_id, handoff_id } = {}) {
+    const session = this._session(session_id);
+    this._touchSession(session);
+    const handoff = this._handoffs.get(String(handoff_id ?? ""));
+    if (!handoff || handoff.sessionId !== session.id) {
+      throw agentError("handoff_not_found", `Unknown handoff_id: ${handoff_id}`);
+    }
+    return this._serializeHandoff(handoff);
+  },
+
+  async handoffWait({ session_id, handoff_id, timeout_s = 300 } = {}) {
+    const session = this._session(session_id);
+    this._touchSession(session);
+    const handoff = this._handoffs.get(String(handoff_id ?? ""));
+    if (!handoff || handoff.sessionId !== session.id) {
+      throw agentError("handoff_not_found", `Unknown handoff_id: ${handoff_id}`);
+    }
+    if (handoff.status !== "pending") {
+      return this._serializeHandoff(handoff);
+    }
+    const waitMs = Math.min(
+      Math.max(100, (session.expiresAt ?? (Date.now() + 300000)) - Date.now()),
+      clampInt(timeout_s, 300, 1, 3600) * 1000,
+    );
+    return new Promise(resolve => {
+      const waiter = {
+        resolve(payload) {
+          clearTimeout(timer);
+          handoff.waiters.delete(waiter);
+          resolve(payload);
+        },
+      };
+      const timer = setTimeout(() => {
+        handoff.waiters.delete(waiter);
+        resolve(this._serializeHandoff(handoff));
+      }, waitMs);
+      handoff.waiters.add(waiter);
+    });
+  },
+
+  completeHandoff({ handoff_id, outcome = "returned" } = {}, meta = {}) {
+    const hasManagementScope =
+      !meta.authScope ||
+      meta.authScope === "management" ||
+      (meta.authScope === "client_acl" && meta.clientAcl?.scopes?.includes("management"));
+    if (!hasManagementScope) {
+      throw agentError("unauthorized_scope", "handoff.complete requires management scope", { rpcCode: -32001 });
+    }
+    const handoff = this._handoffs.get(String(handoff_id ?? ""));
+    if (!handoff) {
+      throw agentError("handoff_not_found", `Unknown handoff_id: ${handoff_id}`);
+    }
+    if (meta.clientAcl) {
+      const brand = this._findBrand(handoff.brandUuid) ?? { uuid: handoff.brandUuid, name: handoff.brandName };
+      if (!isBrandAllowedByAcl(meta.clientAcl, brand)) {
+        throw agentError("unauthorized_scope", `Client ${meta.clientAcl.client} is not authorized for profile ${handoff.brandName}`, {
+          rpcCode: -32001,
+        });
+      }
+    }
+    const finalOutcome = outcome === "cancelled" ? "cancelled" : "returned";
+    this._resolveHandoffRecord(handoff, finalOutcome);
+    return {
+      ok: true,
+      ...this._serializeHandoff(handoff),
+    };
+  },
+
+  returnBrandAgentHandoff(uuidOrHandoffId, tabId = null, outcome = "returned") {
+    const key = String(uuidOrHandoffId ?? "");
+    const direct = this._handoffs.get(key);
+    if (direct) {
+      this._resolveHandoffRecord(direct, outcome === "cancelled" ? "cancelled" : "returned");
+      return { ok: true, ...this._serializeHandoff(direct) };
+    }
+    for (const handoff of this._handoffs.values()) {
+      if (handoff.brandUuid === key && handoff.status === "pending" && (!tabId || handoff.tabId === tabId)) {
+        this._resolveHandoffRecord(handoff, outcome === "cancelled" ? "cancelled" : "returned");
+        return { ok: true, ...this._serializeHandoff(handoff) };
+      }
+    }
+    return { ok: false, reason: "no_pending_handoff" };
+  },
+
+  getLiveOverview() {
+    const sessions = Array.from(this._sessions.values())
+      .filter(s => !["stopped", "taken-over"].includes(s.status))
+      .map(session => ({
+        session_id: session.id,
+        brand_uuid: session.brandUuid,
+        brand_name: session.brandName,
+        status: session.status,
+        paused: session.paused,
+        holder: summarizeHolder(session),
+        connected: Boolean(session.connectionId),
+        created_at: session.createdAt,
+        last_activity_at: session.lastActivityAt ?? session.createdAt,
+        expires_at: session.expiresAt,
+        handoff: session.handoff ? { ...session.handoff } : null,
+        tabs: Array.from(session.tabs.values(), record => this._summarizeTab(record)),
+      }));
+    const handoffs = Array.from(this._handoffs.values())
+      .filter(h => h.status === "pending")
+      .map(h => this._serializeHandoff(h));
+    return { sessions, handoffs };
+  },
+
+  pauseSessionById(sessionId, reason = "operator-pause") {
+    const session = this._sessions.get(String(sessionId ?? ""));
+    if (!session || ["stopped", "taken-over"].includes(session.status)) {
+      return { ok: false };
+    }
+    session.paused = true;
+    session.pauseReason = String(reason ?? "");
+    if (session.status !== "handoff") {
+      session.status = "paused";
+    }
+    BrandCatalog.notifyListeners("status");
+    return { ok: true, session_id: session.id, status: session.status };
+  },
+
+  resumeSessionById(sessionId) {
+    const session = this._sessions.get(String(sessionId ?? ""));
+    if (!session || ["stopped", "taken-over"].includes(session.status)) {
+      return { ok: false };
+    }
+    session.paused = false;
+    session.pauseReason = "";
+    this._syncSessionHandoffSummary(session);
+    if (session.status === "paused") {
+      session.status = "active";
+    }
+    BrandCatalog.notifyListeners("status");
+    return { ok: true, session_id: session.id, status: session.status };
+  },
+
+  async stopSessionById(sessionId, reason = "operator-stop") {
+    const session = this._sessions.get(String(sessionId ?? ""));
+    if (!session || ["stopped", "taken-over"].includes(session.status)) {
+      return { ok: true };
+    }
+    await this._stopSession(session, { keepTabs: "none", reason });
+    return { ok: true };
+  },
+
+  getTabElement(tabId) {
+    return this._tabsById.get(String(tabId ?? ""))?.tab ?? null;
+  },
+
+  getTabHolderInfo(tab) {
+    const record = this._tabByElement.get(tab);
+    if (!record?.ownerSessionId) {
+      return null;
+    }
+    const session = this._sessions.get(record.ownerSessionId);
+    if (!session) {
+      return null;
+    }
+    const handoff = record.handoffId ? this._handoffs.get(record.handoffId) : null;
+    return {
+      session_id: session.id,
+      tab_id: record.id,
+      brand_uuid: session.brandUuid,
+      brand_name: session.brandName,
+      client_name: session.clientName || session.clientId || "Agent",
+      purpose: session.purpose || "",
+      state: record.state,
+      handoff: handoff && handoff.status === "pending" ? this._serializeHandoff(handoff) : null,
     };
   },
 
@@ -4334,8 +5057,15 @@ export const BrandAgentManager = {
       this._detachTabListeners(record);
       this._cancelTabObservers(record, "tab_closed");
       const session = record.ownerSessionId ? this._sessions.get(record.ownerSessionId) : null;
+      if (record.handoffId) {
+        const pending = this._handoffs.get(record.handoffId);
+        if (pending && pending.status === "pending") {
+          this._resolveHandoffRecord(pending, "cancelled", { notifyBrand: false });
+        }
+      }
       if (session) {
         this._removeSessionTab(session, record);
+        this._syncSessionHandoffSummary(session);
         for (const dialog of Array.from(session.pendingDialogs.values())) {
           if (dialog.tabId == record.id) {
             this._resolveDialog(dialog, { accept: false, promptText: "" });
@@ -4518,17 +5248,29 @@ export const BrandAgentManager = {
     for (const session of sessions) {
       session.paused = false;
       session.pauseReason = "";
-      session.handoff = null;
-      session.status = "active";
       for (const record of session.tabs.values()) {
+        if (record.state === "handoff" && record.handoffId) {
+          const handoff = this._handoffs.get(record.handoffId);
+          if (handoff && handoff.status === "pending") {
+            this._resolveHandoffRecord(handoff, "returned", { notifyBrand: false });
+            continue;
+          }
+        }
         if (record.state === "handoff") {
           record.state = "active";
+          try {
+            if (record.browser?.browsingContext) {
+              record.browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
+            }
+          } catch {}
         }
       }
-      for (const waiter of session.handoffWaiters) {
-        waiter.resolve({ ok: false, reason: "resumed" });
+      this._syncSessionHandoffSummary(session);
+      if (session.status === "paused") {
+        session.status = "active";
       }
     }
+    this._publishContentPolicies();
     BrandCatalog.notifyListeners("status");
     return this.getAgentBrandSnapshot(uuid);
   },
@@ -4544,7 +5286,7 @@ export const BrandAgentManager = {
     return { ok: true, agent: "idle" };
   },
 
-  async takeOverBrandAgent(uuid, tabId = null, targetWindow = null) {
+  async takeOverBrandAgent(uuid, tabId = null, targetWindow = null, { hardStop = false } = {}) {
     const sessions = this._sessionsForBrand(uuid);
     if (!sessions.length) {
       return { ok: false, agent: "idle", reason: "no-active-session" };
@@ -4560,6 +5302,100 @@ export const BrandAgentManager = {
     if (tabId && !selected) {
       throw agentError("tab_not_found", "Unknown handoff tab");
     }
+
+    // Default (#13): non-destructive pause into human handoff so the operator can
+    // interact natively (agentJobOwnerId temporarily 0) and later click "Return to bot".
+    // Hard-ending the session remains available via hardStop: true or stopBrandAgent().
+    if (!hardStop && selected) {
+      session.leaseEpoch = this._allocateLeaseEpoch();
+      BrandAgentFileBroker.cancelChooserGrants(session.jobOwnerId);
+      for (const dialog of Array.from(session.pendingDialogs.values())) {
+        if (dialog.tabId === selected.id) {
+          this._resolveDialog(dialog, { accept: false, promptText: "" });
+        }
+      }
+      selected.cancelFetch?.();
+      this._cancelTabObservers(selected, "human-takeover");
+      await Promise.allSettled([
+        selected.actionQueue?.drain?.() ?? Promise.resolve(),
+      ]);
+      await this._releaseTabInput(session, selected).catch(console.error);
+      try {
+        if (selected.browser?.browsingContext) {
+          selected.browser.browsingContext.agentJobOwnerId = 0;
+        }
+      } catch {}
+      if (!selected.sharedByUser) {
+        this._restoreViewport(selected.browser);
+      }
+      selected.state = "handoff";
+      let handoff = selected.handoffId ? this._handoffs.get(selected.handoffId) : null;
+      if (!handoff || handoff.status !== "pending") {
+        const now = Date.now();
+        const handoffId = "ho-" + randomHexToken(8);
+        handoff = {
+          id: handoffId,
+          sessionId: session.id,
+          brandUuid: session.brandUuid,
+          brandName: session.brandName,
+          clientName: session.clientName || session.clientId || "agent",
+          tabId: selected.id,
+          reason: "human_takeover",
+          message: "Paused by human operator",
+          status: "pending",
+          requestedAt: now,
+          timeoutAt: null,
+          resolvedAt: null,
+          leaseEpoch: session.leaseEpoch,
+          waiters: new Set(),
+          timer: null,
+        };
+        this._handoffs.set(handoffId, handoff);
+        selected.handoffId = handoffId;
+      }
+      this._syncSessionHandoffSummary(session);
+      this._publishContentPolicies();
+
+      let revealed = false;
+      if (selected.tab?.isConnected) {
+        const window = selected.tab.ownerGlobal ?? targetWindow;
+        const controller = lazy.BrandWindowController.forWindow(window);
+        if (controller?.switchBrand(uuid)) {
+          window.gBrowser.showTab(selected.tab);
+          window.gBrowser.selectedTab = selected.tab;
+          revealed = window.gBrowser.selectedTab === selected.tab;
+          if (revealed) {
+            window.focus();
+          }
+        }
+      }
+      // Emit handoff-requested so the window controller displays the "Return to Bot" infobar (#13).
+      try {
+        Services.obs.notifyObservers(null, "brandbrowser-agent-handoff-requested", JSON.stringify({
+          handoff_id: handoff.id,
+          session_id: session.id,
+          brand_uuid: session.brandUuid,
+          brand_name: session.brandName,
+          client_name: handoff.clientName,
+          tab_id: selected.id,
+          reason: handoff.reason,
+          message: handoff.message,
+          timeout_at: handoff.timeoutAt,
+        }));
+      } catch {}
+      BrandCatalog.notifyListeners("status");
+      if (!revealed) {
+        throw agentError("handoff_failed", "Could not reveal the selected agent tab");
+      }
+      return {
+        ok: true,
+        agent: "handoff",
+        handoff_id: handoff.id,
+        tab_id: selected.id,
+        browsing_context_id: numberOrZero(selected.browser?.browsingContext?.id),
+      };
+    }
+
     session.leaseEpoch = this._allocateLeaseEpoch();
     session.status = "taken-over";
     this._publishContentPolicies();
@@ -4595,6 +5431,11 @@ export const BrandAgentManager = {
     }
     session._unbindEventListener?.();
     this._brandLocks.releaseAllForSession(session.id);
+    for (const h of Array.from(this._handoffs.values())) {
+      if (h.sessionId === session.id && h.status === "pending") {
+        this._resolveHandoffRecord(h, "taken_over", { notifyBrand: false });
+      }
+    }
     this._sessions.delete(session.id);
     this._jobOwnerIds.delete(session.jobOwnerId);
     this._wakeBrandSlotWaiters(session.brandUuid);
@@ -4658,6 +5499,11 @@ export const BrandAgentManager = {
         } catch (ex) {}
       }
     }
+    for (const h of this._handoffs.values()) {
+      clearTimeout(h.timer);
+      h.timer = null;
+    }
+    this._handoffs.clear();
     for (const window of Services.wm.getEnumerator("navigator:browser")) {
       this.detachWindow(window);
     }

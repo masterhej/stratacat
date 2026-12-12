@@ -273,6 +273,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       refs_count: countRefs(tree),
       pending_dialogs: Array.isArray(pending_dialogs) ? pending_dialogs : [],
       truncated: !!collected?.truncated,
+      ...(collected?.challenge ? { challenge: collected.challenge } : {}),
       diff_from_gen: diff_from_gen || undefined,
       unchanged,
       viewport: collected?.viewport ?? null,
@@ -392,6 +393,7 @@ export class BrandAgentParent extends JSWindowActorParent {
     const tree = transformNode(local.tree, info.rootOffset.x, info.rootOffset.y, info.clip);
     let refsCount = numberOrZero(local.refs_count);
     let truncated = !!local.truncated;
+    let childChallenge = null;
     const childContexts = Array.from(browsingContext?.children ?? []);
     const frameDescriptors = Array.isArray(local.frames) ? [...local.frames] : [];
     const usedDescriptors = new Set();
@@ -435,6 +437,9 @@ export class BrandAgentParent extends JSWindowActorParent {
         });
         refsCount += numberOrZero(childCollected?.refs_count);
         truncated ||= !!childCollected?.truncated;
+        if (!childChallenge && childCollected?.challenge) {
+          childChallenge = childCollected.challenge;
+        }
         this._attachFrameTree(tree, descriptor, childCollected?.tree);
       } catch (ex) {
         truncated = true;
@@ -445,6 +450,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       tree,
       refs_count: refsCount,
       truncated,
+      challenge: local.challenge ?? childChallenge ?? null,
       url: local.url ?? "",
       title: local.title ?? "",
       viewport: local.viewport ?? null,
@@ -857,6 +863,15 @@ export class BrandAgentParent extends JSWindowActorParent {
       }
     }
     return negState ? { ...lastMeta, matched: true } : lastMeta;
+  }
+
+  async detectChallenge(context = {}) {
+    try {
+      this._assertAgentContext(context);
+      return await this._query("DetectChallenge", {});
+    } catch {
+      return { outcome: "ready", challenge: null };
+    }
   }
 
   async directUpload(params = {}, context = {}) {

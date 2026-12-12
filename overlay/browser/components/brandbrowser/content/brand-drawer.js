@@ -642,6 +642,13 @@ var BrandDrawer = class {
     }), "brandbrowser-agent-action brandbrowser-primary");
     takeOver.disabled = targetTabId == null || typeof backend.takeOverBrandAgent !== "function";
 
+    const returnToBot = state === "handoff" && typeof backend.returnBrandAgentHandoff === "function"
+      ? controller.button("agent-watch-return-bot", () => controller.run(async () => {
+        await backend.returnBrandAgentHandoff(brand.uuid, targetTabId, "returned");
+        await this.refreshAgentWatch();
+      }), "brandbrowser-agent-action brandbrowser-primary")
+      : null;
+
     const pauseMethod = state === "paused" ? "resumeBrandAgent" : "pauseBrandAgent";
     const pauseResume = controller.button(state === "paused" ? "agent-watch-resume" : "agent-watch-pause",
       () => controller.run(async () => {
@@ -659,7 +666,11 @@ var BrandDrawer = class {
       }
     }), "brandbrowser-agent-action brandbrowser-danger");
     stop.disabled = typeof backend.stopBrandAgent !== "function";
-    actions.append(takeOver, pauseResume, stop);
+    if (returnToBot) {
+      actions.append(returnToBot, takeOver, pauseResume, stop);
+    } else {
+      actions.append(takeOver, pauseResume, stop);
+    }
     container.append(actions);
     this.results.append(container);
     this.agentRenderedSignature = this.agentWatchSignature(brand, frameURL);

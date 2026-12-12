@@ -306,6 +306,7 @@ brandbrowser-agent-watch-error = Couldn’t load the live agent preview.
 brandbrowser-agent-watch-image =
     .alt = Live preview of the { $brand } AI agent tab
 brandbrowser-agent-watch-take-over = Take Over
+brandbrowser-agent-watch-return-bot = Return to Bot
 brandbrowser-agent-watch-pause = Pause
 brandbrowser-agent-watch-resume = Resume
 brandbrowser-agent-watch-stop = Stop (Kill Switch)

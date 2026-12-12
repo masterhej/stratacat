@@ -341,18 +341,74 @@ function parseAgentAllowedOrigins(value) {
   }
 }
 
-async function writeAgentPolicy(db, uuid, agentAllowed, allowedOrigins, updatedAt) {
+function normalizeExtraAgentPolicy(raw = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const frameOrigins = normalizeAllowedOrigins(
+    Array.isArray(src.frameOrigins) ? src.frameOrigins
+      : Array.isArray(src.frame_allow) ? src.frame_allow : [],
+  );
+  const allowKnownEmbeds = src.allowKnownEmbeds === undefined
+    ? (src.allow_known_embeds === undefined ? true : src.allow_known_embeds === true)
+    : src.allowKnownEmbeds === true;
+  const allowSessionOrigins = src.allowSessionOrigins === true || src.allow_session_origins === true;
+  const allowEval = src.allowEval === true || src.allow_eval === true;
+  const maxSessionsRaw = Number(src.maxSessions ?? src.max_sessions ?? 4);
+  const maxSessions = Number.isInteger(maxSessionsRaw) ? Math.min(8, Math.max(1, maxSessionsRaw)) : 4;
+  const defaultTtlRaw = Number(src.defaultTtlS ?? src.default_ttl_s ?? 600);
+  const defaultTtlS = Number.isInteger(defaultTtlRaw) ? Math.min(28800, Math.max(30, defaultTtlRaw)) : 600;
+  const persistSessionCookies = src.persistSessionCookies === true || src.persist_session_cookies === true;
+  return Object.freeze({
+    frameOrigins: Object.freeze(frameOrigins),
+    allowKnownEmbeds,
+    allowSessionOrigins,
+    allowEval,
+    maxSessions,
+    defaultTtlS,
+    persistSessionCookies,
+  });
+}
+
+function parseExtraAgentPolicy(value) {
+  try {
+    return normalizeExtraAgentPolicy(JSON.parse(value ?? "{}"));
+  } catch {
+    return normalizeExtraAgentPolicy({});
+  }
+}
+
+async function writeAgentPolicy(db, uuid, agentAllowed, allowedOrigins, updatedAt, extraPolicy = null) {
+  const policyObj = normalizeExtraAgentPolicy(extraPolicy ?? {});
   await db.execute(
-    `INSERT INTO brand_agent_policy(brand_id,agent_allowed,allowed_origins_json,updated_at)
-     VALUES(:uuid,:allowed,:origins,:time)
+    `INSERT INTO brand_agent_policy(brand_id,agent_allowed,allowed_origins_json,policy_json,updated_at)
+     VALUES(:uuid,:allowed,:origins,:policyJson,:time)
      ON CONFLICT(brand_id) DO UPDATE SET agent_allowed=excluded.agent_allowed,
-     allowed_origins_json=excluded.allowed_origins_json,updated_at=excluded.updated_at`,
-    { uuid, allowed: Number(agentAllowed), origins: JSON.stringify(allowedOrigins), time: updatedAt },
+     allowed_origins_json=excluded.allowed_origins_json,
+     policy_json=excluded.policy_json,updated_at=excluded.updated_at`,
+    {
+      uuid,
+      allowed: Number(agentAllowed),
+      origins: JSON.stringify(allowedOrigins),
+      policyJson: JSON.stringify({
+        frameOrigins: [...policyObj.frameOrigins],
+        allowKnownEmbeds: policyObj.allowKnownEmbeds,
+        allowSessionOrigins: policyObj.allowSessionOrigins,
+        allowEval: policyObj.allowEval,
+        maxSessions: policyObj.maxSessions,
+        defaultTtlS: policyObj.defaultTtlS,
+        persistSessionCookies: policyObj.persistSessionCookies,
+      }),
+      time: updatedAt,
+    },
   );
 }
 
 function rowBrand(row) {
   const field = (key) => row.getResultByName(key);
+  let policyJsonRaw = "{}";
+  try {
+    policyJsonRaw = field("policy_json") ?? "{}";
+  } catch {}
+  const extraPolicy = parseExtraAgentPolicy(policyJsonRaw);
   return {
     ...JSON.parse(field("presentation") ?? "{}"),
     uuid: field("id"),
@@ -377,6 +433,13 @@ function rowBrand(row) {
     }),
     agentAllowed: !!Number(field("agent_allowed") ?? 0),
     allowedOrigins: parseAgentAllowedOrigins(field("allowed_origins_json")),
+    frameOrigins: extraPolicy.frameOrigins,
+    allowKnownEmbeds: extraPolicy.allowKnownEmbeds,
+    allowSessionOrigins: extraPolicy.allowSessionOrigins,
+    allowEval: extraPolicy.allowEval,
+    maxSessions: extraPolicy.maxSessions,
+    defaultTtlS: extraPolicy.defaultTtlS,
+    persistSessionCookies: extraPolicy.persistSessionCookies,
   };
 }
 
@@ -589,6 +652,12 @@ export const BrandCatalog = {
         .filter(Boolean)) {
         await this._db.execute(sql);
       }
+      const policyCols = await this._db.execute("PRAGMA table_info(brand_agent_policy)");
+      if (!policyCols.some(col => col.getResultByName("name") === "policy_json")) {
+        await this._db.execute(
+          "ALTER TABLE brand_agent_policy ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'",
+        );
+      }
       await this._db.execute(
         `INSERT OR IGNORE INTO brand_privacy(brand_uuid,settings_json,updated_at)
          SELECT id,:json,updated_at FROM brands`,
@@ -753,9 +822,9 @@ export const BrandCatalog = {
   async _refresh() {
     const rows = await this._db
       .execute(`SELECT b.*, r.position, r.presentation, routes.config_json,
-        policy.agent_allowed, policy.allowed_origins_json, vpn.vpn_bound_since,
-        vpn.first_route_type, vpn.last_vpn_route_type, vpn.policy_revision,
-        vpn.unprotected_mode, vpn.unprotected_ack_at
+        policy.agent_allowed, policy.allowed_origins_json, policy.policy_json,
+        vpn.vpn_bound_since, vpn.first_route_type, vpn.last_vpn_route_type,
+        vpn.policy_revision, vpn.unprotected_mode, vpn.unprotected_ack_at
       FROM brands b LEFT JOIN brand_rail r ON r.brand_id=b.id
       LEFT JOIN routes ON routes.id=b.route_id
       LEFT JOIN brand_vpn_provenance vpn ON vpn.brand_id=b.id
@@ -1263,7 +1332,15 @@ export const BrandCatalog = {
           "INSERT OR REPLACE INTO brand_rail VALUES(:id,:position,:presentation)",
           { id, position, presentation },
         );
-        await writeAgentPolicy(db, id, brand.agentAllowed, brand.allowedOrigins, time);
+        await writeAgentPolicy(db, id, brand.agentAllowed, brand.allowedOrigins, time, {
+          frameOrigins: brand.frameOrigins ?? old?.frameOrigins,
+          allowKnownEmbeds: brand.allowKnownEmbeds ?? old?.allowKnownEmbeds,
+          allowSessionOrigins: brand.allowSessionOrigins ?? old?.allowSessionOrigins,
+          allowEval: brand.allowEval ?? old?.allowEval,
+          maxSessions: brand.maxSessions ?? old?.maxSessions,
+          defaultTtlS: brand.defaultTtlS ?? old?.defaultTtlS,
+          persistSessionCookies: brand.persistSessionCookies ?? old?.persistSessionCookies,
+        });
         if (old && draft.socialTemplates !== undefined) {
           const retained = new Set((brand.socialTemplates ?? []).map(template => template.id));
           for (const template of old.socialTemplates ?? []) {
@@ -1386,6 +1463,15 @@ export const BrandCatalog = {
         allowedOrigins: Array.isArray(brand.allowedOrigins)
           ? [...brand.allowedOrigins]
           : [],
+        frameOrigins: Array.isArray(brand.frameOrigins)
+          ? [...brand.frameOrigins]
+          : [],
+        allowKnownEmbeds: brand.allowKnownEmbeds !== false,
+        allowSessionOrigins: brand.allowSessionOrigins === true,
+        allowEval: brand.allowEval === true,
+        maxSessions: brand.maxSessions ?? 4,
+        defaultTtlS: brand.defaultTtlS ?? 600,
+        persistSessionCookies: brand.persistSessionCookies === true,
       };
     });
   },
@@ -1399,13 +1485,32 @@ export const BrandCatalog = {
           : policy.agentAllowed === true;
       const allowedOrigins = normalizeAllowedOrigins(
         policy.allowedOrigins === undefined
-          ? brand.allowedOrigins
+          ? (policy.navigate_allow === undefined ? brand.allowedOrigins : policy.navigate_allow)
           : policy.allowedOrigins,
       );
-      await writeAgentPolicy(this._db, brand.uuid, agentAllowed, allowedOrigins, Date.now());
+      const extraPolicy = normalizeExtraAgentPolicy({
+        frameOrigins: policy.frameOrigins ?? policy.frame_allow ?? brand.frameOrigins,
+        allowKnownEmbeds: policy.allowKnownEmbeds ?? policy.allow_known_embeds ?? brand.allowKnownEmbeds,
+        allowSessionOrigins: policy.allowSessionOrigins ?? policy.allow_session_origins ?? brand.allowSessionOrigins,
+        allowEval: policy.allowEval ?? policy.allow_eval ?? brand.allowEval,
+        maxSessions: policy.maxSessions ?? policy.max_sessions ?? brand.maxSessions,
+        defaultTtlS: policy.defaultTtlS ?? policy.default_ttl_s ?? brand.defaultTtlS,
+        persistSessionCookies: policy.persistSessionCookies ?? policy.persist_session_cookies ?? brand.persistSessionCookies,
+      });
+      await writeAgentPolicy(this._db, brand.uuid, agentAllowed, allowedOrigins, Date.now(), extraPolicy);
       await this._refresh();
       this.notifyListeners("brands");
-      return { agentAllowed, allowedOrigins };
+      return {
+        agentAllowed,
+        allowedOrigins,
+        frameOrigins: [...extraPolicy.frameOrigins],
+        allowKnownEmbeds: extraPolicy.allowKnownEmbeds,
+        allowSessionOrigins: extraPolicy.allowSessionOrigins,
+        allowEval: extraPolicy.allowEval,
+        maxSessions: extraPolicy.maxSessions,
+        defaultTtlS: extraPolicy.defaultTtlS,
+        persistSessionCookies: extraPolicy.persistSessionCookies,
+      };
     });
   },
 
@@ -1872,8 +1977,24 @@ export const BrandBackendAdapter = {
     return lazy.BrandAgentManager.resumeBrandAgent(uuid);
   },
 
-  takeOverBrandAgent(uuid, tabId = null, window = null) {
-    return lazy.BrandAgentManager.takeOverBrandAgent(uuid, tabId, window);
+  getAgentTabElement(tabId) {
+    return lazy.BrandAgentManager.getTabElement?.(tabId) ?? null;
+  },
+
+  takeOverBrandAgent(uuid, tabId = null, window = null, options = undefined) {
+    return lazy.BrandAgentManager.takeOverBrandAgent(uuid, tabId, window, options);
+  },
+
+  returnBrandAgentHandoff(uuidOrHandoffId, tabId = null, outcome = "returned") {
+    return lazy.BrandAgentManager.returnBrandAgentHandoff(uuidOrHandoffId, tabId, outcome);
+  },
+
+  stopSessionById(sessionId, reason = "operator-stop") {
+    return lazy.BrandAgentManager.stopSessionById(sessionId, reason);
+  },
+
+  getLiveOverview() {
+    return lazy.BrandAgentManager.getLiveOverview();
   },
 
   stopBrandAgent(uuid) {

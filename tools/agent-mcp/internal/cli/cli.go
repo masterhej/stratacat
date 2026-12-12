@@ -203,6 +203,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return flag.ErrHelp
 		}
 		name, args = name+" "+args[0], args[1:]
+	} else if name == "handoff" && len(args) > 0 &&
+		(args[0] == "request" || args[0] == "status" || args[0] == "wait" || args[0] == "complete") {
+		name, args = name+" "+args[0], args[1:]
 	}
 
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)

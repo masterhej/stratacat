@@ -362,6 +362,7 @@ CREATE TABLE IF NOT EXISTS brand_agent_policy (
   brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
   agent_allowed INTEGER NOT NULL DEFAULT 0,
   allowed_origins_json TEXT NOT NULL DEFAULT '[]',
+  policy_json TEXT NOT NULL DEFAULT '{}',
   updated_at INTEGER NOT NULL
 );
 

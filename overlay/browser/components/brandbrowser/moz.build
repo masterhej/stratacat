@@ -24,7 +24,9 @@ EXTRA_JS_MODULES.brandbrowser += [
 ]
 
 EXTRA_JS_MODULES.brandbrowser.core += [
+    "core/BrandAgentAllowlist.mjs",
     "core/BrandAgentAuthLogic.mjs",
+    "core/BrandAgentChallenges.mjs",
     "core/BrandAgentContract.generated.mjs",
     "core/BrandAgentLifecycle.mjs",
     "core/BrandAgentObservers.mjs",

@@ -6,6 +6,9 @@ browser.jar:
     content/browser/brandbrowser/brand-dialogs.js (content/brand-dialogs.js)
     content/browser/brandbrowser/brand-drawer.js (content/brand-drawer.js)
     content/browser/brandbrowser/brand-darkmode-control.js (content/brand-darkmode-control.js)
+    content/browser/brandbrowser/about-agents.html (content/about-agents.html)
+    content/browser/brandbrowser/about-agents.css (content/about-agents.css)
+    content/browser/brandbrowser/about-agents.js (content/about-agents.js)
 
 [localization] @AB_CD@.jar:
     browser/brandbrowser.ftl (locales/en-US/brandbrowser.ftl)

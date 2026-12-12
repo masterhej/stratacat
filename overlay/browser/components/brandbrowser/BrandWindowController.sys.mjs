@@ -188,12 +188,118 @@ export class BrandWindowController {
         }
       },
     };
+    this.handoffObserver = {
+      observe: (_subject, topic, data) => {
+        if (this.destroyed) {
+          return;
+        }
+        try {
+          const payload = JSON.parse(String(data ?? "{}"));
+          if (topic === "brandbrowser-agent-handoff-requested") {
+            this.onHandoffRequested(payload);
+          } else if (topic === "brandbrowser-agent-handoff-resolved") {
+            this.onHandoffResolved(payload);
+          }
+        } catch {}
+      },
+    };
+  }
+
+  initHandoffObservers() {
+    if (this._handoffObserved || this.destroyed) {
+      return;
+    }
+    try {
+      Services.obs?.addObserver?.(this.handoffObserver, "brandbrowser-agent-handoff-requested");
+      Services.obs?.addObserver?.(this.handoffObserver, "brandbrowser-agent-handoff-resolved");
+      this._handoffObserved = true;
+    } catch {}
+  }
+
+  onHandoffRequested(payload) {
+    if (!payload?.tab_id || this.destroyed) {
+      return;
+    }
+    const tab = this.backend.getAgentTabElement?.(payload.tab_id);
+    if (!tab || tab.ownerGlobal !== this.window || !tab.isConnected) {
+      return;
+    }
+    if (payload.brand_uuid) {
+      this.switchBrand(payload.brand_uuid);
+    }
+    try {
+      this.browser.showTab?.(tab);
+      this.browser.selectedTab = tab;
+      this.window.focus?.();
+    } catch {}
+    this.updateTabAgentState(tab);
+    this.showHandoffBanner(tab, payload);
+    this.queueStatus();
+  }
+
+  onHandoffResolved(payload) {
+    if (!payload?.handoff_id || this.destroyed) {
+      return;
+    }
+    const value = `stratacat-handoff-${payload.handoff_id}`;
+    try {
+      const tab = payload.tab_id ? this.backend.getAgentTabElement?.(payload.tab_id) : null;
+      const box = tab?.linkedBrowser ? this.browser.getNotificationBox?.(tab.linkedBrowser) : null;
+      const existing = box?.getNotificationWithValue?.(value);
+      if (existing) {
+        box.removeNotification(existing);
+      }
+    } catch {}
+    this.queueStatus();
+  }
+
+  showHandoffBanner(tab, payload) {
+    const box = tab?.linkedBrowser ? this.browser.getNotificationBox?.(tab.linkedBrowser) : null;
+    if (!box || typeof box.appendNotification !== "function") {
+      return;
+    }
+    const value = `stratacat-handoff-${payload.handoff_id}`;
+    if (box.getNotificationWithValue?.(value)) {
+      return;
+    }
+    const who = payload.client_name || "AI Agent";
+    const detail = payload.message ? `: ${payload.message}` : "";
+    const label = `${who} needs your help [${payload.reason || "other"}]${detail}`;
+    const buttons = [
+      {
+        label: "Return to Bot",
+        accessKey: "R",
+        callback: () => {
+          this.backend.returnBrandAgentHandoff?.(payload.handoff_id, payload.tab_id, "returned");
+          return false;
+        },
+      },
+      {
+        label: "End Session",
+        accessKey: "E",
+        callback: () => {
+          this.backend.stopSessionById?.(payload.session_id, "operator-stop");
+          return false;
+        },
+      },
+    ];
+    try {
+      box.appendNotification(
+        value,
+        {
+          label,
+          priority: box.PRIORITY_WARNING_HIGH ?? 8,
+        },
+        buttons,
+      );
+    } catch {}
   }
 
   async init(initialBrandUuid) {
     const { window, document, browser } = this;
     this.observeActiveThemePref();
     this.observeSingleProfilePref();
+    this.initHandoffObservers();
     this.listen(window, "unload", () => this.destroy(), { once: true });
     this.listen(window, "SSWindowStateReady", () => this.restoreSessionBrand());
     await Promise.all([this.refreshBrands(), SessionStore.promiseInitialized]);
@@ -1673,6 +1779,15 @@ export class BrandWindowController {
     try {
       Services.prefs?.removeObserver?.(SINGLE_PROFILE_PREF, this.singleProfileObserver);
     } catch {}
+    if (this._handoffObserved) {
+      this._handoffObserved = false;
+      try {
+        Services.obs?.removeObserver?.(this.handoffObserver, "brandbrowser-agent-handoff-requested");
+      } catch {}
+      try {
+        Services.obs?.removeObserver?.(this.handoffObserver, "brandbrowser-agent-handoff-resolved");
+      } catch {}
+    }
     this.profileSidebarMenuItems = [];
     this.unsubscribe?.();
     this.titleObserver?.disconnect();
