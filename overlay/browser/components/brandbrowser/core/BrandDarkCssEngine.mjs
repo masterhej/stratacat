@@ -13,6 +13,7 @@ const COMMA_TRIPLET = 1;
 const SPACE_TRIPLET = 2;
 const FORMAT_COUNT = 3;
 const TEMPLATE_PALETTES = new WeakMap();
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
 const INLINE_MEDIA = ":where(img, video, canvas, svg image, input[type=image])";
 const GROUP_RULE = /^@(?:media|supports|layer|container|scope|starting-style)(?=\s|\(|$)/i;
@@ -601,19 +602,21 @@ export function compileRulesetToIR(rulesInput) {
   return { overflow: false, template: compactTemplate(writer.template), colors: writer.colors };
 }
 
-function renderTemplate({ template, colors }, config, palette) {
+function renderTemplate({ template, colors }, config, slotCache) {
   if (!colors.length) {
     return template[0];
   }
-  const mapper = createColorMapper(config, palette);
+  const mapper = createColorMapper(config);
   const rendered = new Array(colors.length * FORMAT_COUNT);
+  const out = { r: 0, g: 0, b: 0, a: 1 };
   for (let i = 0; i < colors.length; i++) {
     const { role, rgba, formats } = colors[i];
-    const { r, g, b, a } = mapper.mapColor(role, rgba);
+    mapper.mapSlotInto(role, rgba, slotCache, i, out);
+    const { r, g, b, a } = out;
     const index = i * FORMAT_COUNT;
     if (formats & (1 << CSS_COLOR)) {
       rendered[index + CSS_COLOR] = a === 1
-        ? "#" + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)
+        ? "#" + HEX_BYTE[r] + HEX_BYTE[g] + HEX_BYTE[b]
         : "rgba(" + r + ", " + g + ", " + b + ", " + a + ")";
     }
     if (formats & (1 << COMMA_TRIPLET)) {
@@ -634,12 +637,12 @@ export function renderIRToCss(ir, config) {
   if (ir.overflow) {
     return "";
   }
-  let palette = TEMPLATE_PALETTES.get(ir);
-  if (!palette) {
-    palette = new WeakMap();
-    TEMPLATE_PALETTES.set(ir, palette);
+  let slotCache = TEMPLATE_PALETTES.get(ir);
+  if (!slotCache) {
+    slotCache = new Array(ir.colors.length);
+    TEMPLATE_PALETTES.set(ir, slotCache);
   }
-  return renderTemplate(ir, config, palette);
+  return renderTemplate(ir, config, slotCache);
 }
 
 // Return a declaration block body suitable for inserting into a user sheet.

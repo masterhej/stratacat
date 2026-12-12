@@ -70,6 +70,24 @@ export const BrandDarkModeService = {
   _ownedOverrides: new Set(),
   _windows: new Set(),
   _listeners: new Set(),
+  _prefCache: null,
+
+  _refreshPrefCache() {
+    let profileDefault = DEFAULT_DARK_CONFIG;
+    try {
+      profileDefault = normalizeDarkConfig(
+        JSON.parse(Services.prefs.getStringPref(PROFILE_PREF, "null")),
+      );
+    } catch {}
+    this._prefCache = {
+      profileDefault,
+      appearanceOverride: Services.prefs.getIntPref?.(APPEARANCE_PREF, -1) ?? -1,
+      stealthUnderRfp: Services.prefs.getBoolPref?.(STEALTH_UNDER_RFP_PREF, true) ?? true,
+      rfpGlobal: Services.prefs.getBoolPref?.("privacy.resistFingerprinting", false) ?? false,
+      rfpPbMode: Services.prefs.getBoolPref?.("privacy.resistFingerprinting.pbmode", false) ?? false,
+    };
+    return this._prefCache;
+  },
 
   init() {
     if (!this._session) {
@@ -80,6 +98,7 @@ export const BrandDarkModeService = {
       for (const pref of OBSERVED_PREFS) {
         Services.prefs.addObserver(pref, this);
       }
+      this._refreshPrefCache();
       for (const topic of OBSERVER_TOPICS) {
         Services.obs.addObserver(this, topic);
       }
@@ -124,6 +143,7 @@ export const BrandDarkModeService = {
     this._activeTabs.clear();
     this._navigations.clear();
     this._listeners.clear();
+    this._prefCache = null;
     this._session = this._ready = this._refreshPromise = null;
     this._refreshNeeded = false;
     Services.ppmm.sharedData.delete(SHARED_DATA_KEY);
@@ -159,6 +179,9 @@ export const BrandDarkModeService = {
   },
 
   getProfileDefault() {
+    if (this._session && this._prefCache) {
+      return this._prefCache.profileDefault;
+    }
     try {
       return normalizeDarkConfig(JSON.parse(Services.prefs.getStringPref(PROFILE_PREF, "null")));
     } catch {
@@ -169,6 +192,9 @@ export const BrandDarkModeService = {
   setProfileDefault(config) {
     config = normalizeDarkConfig(config);
     Services.prefs.setStringPref(PROFILE_PREF, JSON.stringify(config));
+    if (this._session) {
+      this._refreshPrefCache();
+    }
     return config;
   },
 
@@ -192,25 +218,29 @@ export const BrandDarkModeService = {
   },
 
   getEffectiveConfig(userContextId, siteKey, { isPrivate = false } = {}) {
-    userContextId = Number(userContextId);
-    siteKey = canonicalizeSiteKey(siteKey);
+    return this._getEffectiveConfigCanonical(Number(userContextId), canonicalizeSiteKey(siteKey), isPrivate);
+  },
+
+  _getEffectiveConfigCanonical(userContextId, siteKey, isPrivate) {
     if (BrandCatalog.isContextIdRetiredCached(userContextId)) {
       return resolveEffectiveDarkConfig({ profileDefault: DEFAULT_DARK_CONFIG });
     }
+    const prefs = this._session && this._prefCache ? this._prefCache : null;
     const privacy = BrandCatalog.getCachedBrandByContextId(userContextId)?.privacy;
     const rfpActive = privacy
       ? privacy.resistFingerprinting && !privacy.allowDynamicTheme
-      : Services.prefs.getBoolPref("privacy.resistFingerprinting", false) ||
-        (isPrivate && Services.prefs.getBoolPref("privacy.resistFingerprinting.pbmode", false));
+      : (prefs ? prefs.rfpGlobal : (Services.prefs.getBoolPref?.("privacy.resistFingerprinting", false) ?? false)) ||
+        (isPrivate && (prefs ? prefs.rfpPbMode : (Services.prefs.getBoolPref?.("privacy.resistFingerprinting.pbmode", false) ?? false)));
     const resolved = resolveEffectiveDarkConfig({
-      profileDefault: this.getProfileDefault(),
+      profileDefault: prefs ? prefs.profileDefault : this.getProfileDefault(),
       brandDefault: this._catalogDefaults.get(userContextId),
-      siteRule: (isPrivate ? this._privateSites : this._catalogSites)
-        .get(userContextId)?.get(siteKey),
+      siteRule: siteKey ? (isPrivate ? this._privateSites : this._catalogSites)
+        .get(userContextId)?.get(siteKey) : undefined,
     });
+    const appearanceOverride = prefs ? prefs.appearanceOverride : (Services.prefs.getIntPref?.(APPEARANCE_PREF, -1) ?? -1);
+    const stealthUnderRfp = prefs ? prefs.stealthUnderRfp : (Services.prefs.getBoolPref?.(STEALTH_UNDER_RFP_PREF, true) ?? true);
     const stealthAutoActive = Boolean(rfpActive && resolved.config.mode === "off" &&
-      !resolved.hasSiteRule && Services.prefs.getIntPref(APPEARANCE_PREF, -1) === 0 &&
-      Services.prefs.getBoolPref(STEALTH_UNDER_RFP_PREF, true));
+      !resolved.hasSiteRule && appearanceOverride === 0 && stealthUnderRfp);
     if (stealthAutoActive) {
       resolved.config = { ...resolved.config, mode: "dynamic", autoSkipDark: true };
       resolved.source = "rfp-stealth";
@@ -403,7 +433,10 @@ export const BrandDarkModeService = {
   observe(subject, topic, data) {
     switch (topic) {
       case "brandbrowser-privacy-changed":
+        this._applyToOpenTabs();
+        break;
       case "nsPref:changed":
+        this._refreshPrefCache();
         this._applyToOpenTabs();
         break;
       case DARK_RULES_CHANGED:
@@ -449,7 +482,7 @@ export const BrandDarkModeService = {
       brandUuid: brand?.uuid ?? null,
       eligible: Boolean(!retired && siteKey && (brand || isPrivate)),
       ...(applies
-        ? this.getEffectiveConfig(userContextId, siteKey, { isPrivate })
+        ? this._getEffectiveConfigCanonical(userContextId, siteKey, isPrivate)
         : resolveEffectiveDarkConfig({ profileDefault: DEFAULT_DARK_CONFIG })),
     };
   },
@@ -548,10 +581,17 @@ export const BrandDarkModeService = {
       Object.values(brandDefaults).some(isDarkModeActive) ||
       Object.values(siteRules).some(isDarkModeActive) ||
       Object.values(activeTabs).some(({ config }) => isDarkModeActive(config));
+    const prefs = this._session && this._prefCache ? this._prefCache : null;
+    const appearanceOverride = prefs ? prefs.appearanceOverride : (Services.prefs.getIntPref?.(APPEARANCE_PREF, -1) ?? -1);
+    const stealthUnderRfp = prefs ? prefs.stealthUnderRfp : (Services.prefs.getBoolPref?.(STEALTH_UNDER_RFP_PREF, true) ?? true);
+    const stealthAutoPossible = Boolean(appearanceOverride === 0 && stealthUnderRfp);
+    const hasPrivateRules = this._privateSites.size > 0;
     Services.ppmm.sharedData.set(SHARED_DATA_KEY, {
       revision: ++this._revision,
       salt: this._session.salt,
       hasAnyActiveRule,
+      stealthAutoPossible,
+      hasPrivateRules,
       profileDefault,
       brandDefaults,
       siteRules,

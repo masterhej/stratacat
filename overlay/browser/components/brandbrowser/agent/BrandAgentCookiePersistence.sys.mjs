@@ -314,6 +314,10 @@ export class BrandAgentCookiePersistence {
   }
 
   onCookieChanged(subject) {
+    if (typeof this.catalog?.hasPersistingSessionCookies === "function" &&
+        !this.catalog.hasPersistingSessionCookies()) {
+      return null;
+    }
     try {
       const iface = typeof Ci !== "undefined" ? Ci?.nsICookieNotification : undefined;
       const notification = iface && typeof subject?.QueryInterface === "function"

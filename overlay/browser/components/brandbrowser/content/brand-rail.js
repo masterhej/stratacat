@@ -9,6 +9,9 @@ var BrandRail = class {
     this.controller = controller;
     this.root = root;
     this.collapsed = new Set();
+    this.buttonsByUuid = new Map();
+    this.activeUuid = null;
+    this.renderedBrands = null;
     this.statusNodes = new Map();
     this.statusSignatures = new Map();
     this.orderedBrands = [];
@@ -48,14 +51,62 @@ var BrandRail = class {
     });
   }
 
+  _sameRailStructure(brands) {
+    const prev = this.renderedBrands;
+    if (!prev || prev.length !== brands.length) {
+      return false;
+    }
+    const { controller } = this;
+    for (let i = 0; i < brands.length; i++) {
+      const a = prev[i];
+      const b = brands[i];
+      if (
+        a.uuid !== b.uuid ||
+        a.name !== b.name ||
+        a.accent !== controller.accent(b) ||
+        a.badge !== controller.profileBadgeText(b) ||
+        a.avatar !== (b.avatar ?? null) ||
+        a.pinned !== Boolean(b.pinned) ||
+        a.group !== (b.group ?? "")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  updateActiveSelection() {
+    const { controller } = this;
+    const nextUuid = controller.active_brand_uuid ?? null;
+    if (this.activeUuid !== nextUuid) {
+      if (this.activeUuid != null) {
+        this.buttonsByUuid.get(this.activeUuid)?.removeAttribute("aria-current");
+      }
+      if (nextUuid != null) {
+        this.buttonsByUuid.get(nextUuid)?.setAttribute("aria-current", "true");
+      }
+      this.activeUuid = nextUuid;
+    }
+    const disabled = !controller.activeBrand;
+    if (this.libraryButton.disabled !== disabled) {
+      this.libraryButton.disabled = disabled;
+    }
+  }
+
   render() {
     const { controller } = this;
+    const available = controller.availableBrands;
+    if (this._sameRailStructure(available)) {
+      this.updateActiveSelection();
+      return;
+    }
+
     const focused = controller.document.activeElement;
     const focusedUuid = this.list.contains(focused) ? focused.dataset.uuid : null;
     const pinned = [];
     const ungrouped = [];
     const groups = new Map();
-    for (const brand of controller.availableBrands) {
+    for (const brand of available) {
       if (brand.pinned) {
         pinned.push(brand);
       } else if (!brand.group) {
@@ -68,10 +119,21 @@ var BrandRail = class {
       }
     }
 
+    this.buttonsByUuid.clear();
     this.statusNodes.clear();
     this.statusSignatures.clear();
     this.list.replaceChildren();
     this.orderedBrands = [...pinned, ...ungrouped, ...Array.from(groups.values()).flat()];
+    this.renderedBrands = available.map(brand => ({
+      uuid: brand.uuid,
+      name: brand.name,
+      accent: controller.accent(brand),
+      badge: controller.profileBadgeText(brand),
+      avatar: brand.avatar ?? null,
+      pinned: Boolean(brand.pinned),
+      group: brand.group ?? "",
+    }));
+    this.activeUuid = controller.active_brand_uuid ?? null;
 
     const pinnedSection = controller.label(controller.element("section",
       "brandbrowser-rail-section brandbrowser-rail-pinned"), "rail-pinned");
@@ -100,11 +162,13 @@ var BrandRail = class {
       this.list.append(details);
     }
     if (focusedUuid) {
-      this.statusNodes.get(focusedUuid)?.parentElement.focus({ preventScroll: true });
+      this.buttonsByUuid.get(focusedUuid)?.focus({ preventScroll: true });
     }
     this.libraryButton.disabled = !controller.activeBrand;
     this.updateStatus();
-    controller.queueStatus();
+    if (!controller.tabStatus) {
+      controller.queueStatus();
+    }
   }
 
   brandButton(brand) {
@@ -121,6 +185,7 @@ var BrandRail = class {
     }
     button.style.setProperty("--brandbrowser-avatar-accent", controller.accent(brand));
     const status = controller.element("span", "brandbrowser-rail-status");
+    this.buttonsByUuid.set(brand.uuid, button);
     this.statusNodes.set(brand.uuid, status);
     button.append(controller.avatar(brand), status);
     button.addEventListener("click", () => controller.run(() => {
@@ -133,7 +198,7 @@ var BrandRail = class {
     }));
     button.addEventListener("contextmenu", event => {
       event.preventDefault();
-      this.openMenu(brand, button, event);
+      this.openMenu(controller.brandsByUuid.get(brand.uuid) ?? brand, button, event);
     });
     button.draggable = true;
     button.addEventListener("dragstart", event => {
@@ -172,12 +237,13 @@ var BrandRail = class {
       this.clearDropMarker();
       this.dragged = null;
       if (source !== beforeUuid) {
+        const currentTarget = controller.brandsByUuid.get(brand.uuid) ?? brand;
         controller.run(async () => {
           await controller.backend.moveBrand(source, {
             beforeUuid,
-            group: brand.pinned ?
-              controller.brandsByUuid.get(source)?.group ?? "" : brand.group ?? "",
-            pinned: Boolean(brand.pinned),
+            group: currentTarget.pinned ?
+              controller.brandsByUuid.get(source)?.group ?? "" : currentTarget.group ?? "",
+            pinned: Boolean(currentTarget.pinned),
           });
           await controller.refreshBrands();
         });

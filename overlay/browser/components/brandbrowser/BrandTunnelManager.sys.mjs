@@ -27,6 +27,7 @@ const MISSING_TUNNEL = Symbol("missing tunnel");
 const LINK_CHANGE = "network:link-status-changed";
 const tunnels = new Map();
 const routedRoutes = new Map();
+const proxyInfoCache = new Map();
 const transitioning = new Set();
 const activeRequests = new Map();
 
@@ -200,6 +201,7 @@ async function launchBridge() {
       }
       entry.status = "blocked";
       entry.proxy = null;
+      entry.proxyInfo = null;
       entry.bridgeRequested = false;
       entry.needsReverify = false;
       cancelContext(entry.userContextId);
@@ -327,6 +329,7 @@ function fenceMandatoryRoutes() {
     }
   }
   routedRoutes.clear();
+  proxyInfoCache.clear();
   for (const [id, key] of next) {
     routedRoutes.set(id, key);
   }
@@ -351,6 +354,7 @@ function publish(entry, state) {
     username: state.username,
     password: state.password,
   };
+  entry.proxyInfo = proxyInfo(entry.proxy, entry.bridgeId);
   entry.status = "connected";
 }
 
@@ -419,11 +423,22 @@ export const BrandTunnelManager = {
     this._unregisterStatus = BrandCatalog.registerStatusProvider((uuid) => ({
       vpn: this.getTunnelStatus(uuid),
     }));
-    this._timer = setInterval(
-      () => this._sync(true).catch(console.error),
-      10000,
-    );
     await this._sync();
+  },
+
+  _syncPollTimer() {
+    const hasTunnels = tunnels.size > 0;
+    if (this._ready && hasTunnels) {
+      if (this._timer == null) {
+        this._timer = setInterval(
+          () => this._sync(true).catch(console.error),
+          10000,
+        );
+      }
+    } else if (this._timer != null) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
   },
 
   _run(operation) {
@@ -476,6 +491,7 @@ export const BrandTunnelManager = {
     if (!this._ready || signal?.aborted) {
       return;
     }
+    let statusChanged = false;
     for (const [uuid, entry] of tunnels) {
       const brand = BrandCatalog.getCachedBrand(uuid);
       if (!this._ready || signal?.aborted) {
@@ -489,6 +505,7 @@ export const BrandTunnelManager = {
       )) {
         try {
           await this._stop(uuid);
+          statusChanged = true;
         } catch (error) {
           console.error("BrandTunnelManager: cleanup pending", error);
         }
@@ -511,6 +528,8 @@ export const BrandTunnelManager = {
           (entry?.started && !poll && entry.status !== "pending" && !transitioning.has(brand.userContextId))) {
         continue;
       }
+      const prevStatus = entry?.status ?? null;
+      const prevReason = entry?.reasonCode ?? null;
       if (!entry) {
         entry = {
           uuid,
@@ -522,8 +541,10 @@ export const BrandTunnelManager = {
           reasonCode: "handshaking",
           started: false,
           proxy: null,
+          proxyInfo: null,
         };
         tunnels.set(uuid, entry);
+        statusChanged = true;
       }
       const generation = entry.generation;
       const wasConnected = entry.status === "connected";
@@ -580,6 +601,7 @@ export const BrandTunnelManager = {
           if (wasConnected) {
             entry.status = "blocked";
             entry.proxy = null;
+            entry.proxyInfo = null;
             cancelContext(brand.userContextId);
           }
           entry.readinessDeadline = null;
@@ -603,6 +625,7 @@ export const BrandTunnelManager = {
           entry.readinessDeadline ??= now + 20000;
           entry.status = now >= entry.readinessDeadline ? "blocked" : "pending";
           entry.proxy = null;
+          entry.proxyInfo = null;
           entry.reasonCode = state.reason_code || "handshaking";
           entry.lastError = state.error || null;
         } else {
@@ -626,6 +649,7 @@ export const BrandTunnelManager = {
         }
         entry.status = "blocked";
         entry.proxy = null;
+        entry.proxyInfo = null;
       }
       if ((wasConnected && entry.status !== "connected") ||
           entry.permanentError instanceof ConfigIntegrityError) {
@@ -634,8 +658,12 @@ export const BrandTunnelManager = {
       if (routedRoutes.get(brand.userContextId) === entry.key) {
         transitioning.delete(brand.userContextId);
       }
+      if (entry.status !== prevStatus || entry.reasonCode !== prevReason) {
+        statusChanged = true;
+      }
     }
-    if (this._ready) {
+    this._syncPollTimer();
+    if (this._ready && statusChanged) {
       BrandCatalog.notifyListeners("status");
     }
   },
@@ -647,11 +675,13 @@ export const BrandTunnelManager = {
     }
     entry.status = "blocked";
     entry.proxy = null;
+    entry.proxyInfo = null;
     entry.cleanupPending = true;
     if (entry.bridgeRequested) {
       await request("/tunnels/" + entry.bridgeId, "DELETE", undefined, { allowMissing: true });
     }
     tunnels.delete(uuid);
+    this._syncPollTimer();
   },
 
   stopTunnel(uuid) {
@@ -734,6 +764,7 @@ export const BrandTunnelManager = {
     entry.reasonCode = "handshaking";
     entry.lastError = null;
     entry.proxy = null;
+    entry.proxyInfo = null;
   },
 
   async reconnect(uuid) {
@@ -784,16 +815,25 @@ export const BrandTunnelManager = {
       throw new Error("Profile unavailable");
     }
     const brand = BrandCatalog.getCachedBrandByContextId(id);
+    if (brand && (!brand.route || (brand.route.type === "direct" && Object.keys(brand.route).length === 1))) {
+      return previous;
+    }
     const entry = tunnels.get(brand?.uuid);
     const policy = this._policy(brand);
     switch (policy.action) {
       case "direct":
         return previous;
-      case "proxy":
-        return proxyInfo(policy.proxy, brand.uuid);
+      case "proxy": {
+        let cached = proxyInfoCache.get(brand.uuid);
+        if (!cached) {
+          cached = proxyInfo(policy.proxy, brand.uuid);
+          proxyInfoCache.set(brand.uuid, cached);
+        }
+        return cached;
+      }
       case "tunnel":
         // A replacement tunnel gets its own HTTP connection pool.
-        return proxyInfo(entry?.proxy, entry.bridgeId);
+        return entry?.proxyInfo ?? proxyInfo(entry?.proxy, entry.bridgeId);
       default:
         throw new Error("Blocked route");
     }
@@ -868,6 +908,7 @@ export const BrandTunnelManager = {
     this._pollPending = false;
     this._pollAbort?.abort();
     clearInterval(this._timer);
+    this._timer = null;
     clearTimeout(this._failureTimer);
     this._failureTimer = null;
     clearTimeout(this._readinessTimer);
@@ -881,6 +922,7 @@ export const BrandTunnelManager = {
       await stopBridge(proc);
     }
     tunnels.clear();
+    proxyInfoCache.clear();
     activeRequests.clear();
     transitioning.clear();
     routedRoutes.clear();

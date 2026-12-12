@@ -18,14 +18,17 @@ const SHARED_KEY = "Stratacat:DarkMode";
 const FRAME_BUDGET_MS = 4;
 const SHEET_POLL_MS = 500;
 const SHADOW_POLL_MS = 2_000;
+const SHADOW_POLL_MAX_MS = 15_000;
 const SLOT_LIMIT = 25_000;
 const STYLE_NODE = "style, link[rel~='stylesheet' i]";
 const GROUP_RULE = /^@(media|supports|layer|container|scope)\b/;
 const RESOURCE_VALUE = /\b(?:url|image|(?:-webkit-)?image-set|src)\(/i;
+const COLOR_STYLE_HINT = /--|\\|color|background|border|outline|fill|stroke|shadow|filter|column-rule|scrollbar|text-decoration|text-emphasis/i;
+let textEncoder = null;
 
 function siteHash(salt, userContextId, siteKey) {
   const hash = Cc["@mozilla.org/security/hash;1"].createInstance(Ci.nsICryptoHash);
-  const bytes = new TextEncoder().encode(`${salt}\0${userContextId}\0${siteKey}`);
+  const bytes = (textEncoder ??= new TextEncoder()).encode(`${salt}\0${userContextId}\0${siteKey}`);
   hash.init(Ci.nsICryptoHash.SHA256);
   hash.update(bytes, bytes.length);
   return Array.from(hash.finish(false).slice(0, 16), byte =>
@@ -304,6 +307,8 @@ export class BrandDarkModeChild extends JSWindowActorChild {
   #activated = false;
   #skipDark = false;
   #nextShadowPoll = 0;
+  #shadowPollDelay = SHADOW_POLL_MS;
+  #onVisibilityChange = null;
 
   get #isSubframe() {
     return Boolean(this.browsingContext?.parent);
@@ -328,11 +333,23 @@ export class BrandDarkModeChild extends JSWindowActorChild {
         }
         break;
       }
-      case "DOMContentLoaded":
+      case "DOMContentLoaded": {
         this.#ready = true;
         this.#activate();
-        this.#queryState();
+        const shared = Services.cpmm.sharedData.get(SHARED_KEY);
+        const definitivelyOff = Boolean(
+          shared &&
+          !shared.hasAnyActiveRule &&
+          !shared.stealthAutoPossible &&
+          !shared.hasPrivateRules &&
+          this.#revision >= 0 &&
+          (!this.#config || this.#config.mode === "off"),
+        );
+        if (!definitivelyOff) {
+          this.#queryState();
+        }
         break;
+      }
       case "pageshow":
         if (event.persisted) {
           this.#ready = true;
@@ -340,8 +357,21 @@ export class BrandDarkModeChild extends JSWindowActorChild {
           if (state?.revision > this.#revision) {
             this.#setState(state);
           }
-          this.#queryState();
-          this.#pollSheets();
+          const shared = Services.cpmm.sharedData.get(SHARED_KEY);
+          const definitivelyOff = Boolean(
+            shared &&
+            !shared.hasAnyActiveRule &&
+            !shared.stealthAutoPossible &&
+            !shared.hasPrivateRules &&
+            this.#revision >= 0 &&
+            (!this.#config || this.#config.mode === "off"),
+          );
+          if (!definitivelyOff) {
+            this.#queryState();
+          }
+          if (this.#activated) {
+            this.#pollSheets();
+          }
         }
         break;
     }
@@ -499,7 +529,15 @@ export class BrandDarkModeChild extends JSWindowActorChild {
     this.#render();
     if (config.mode === "dynamic") {
       this.#observe(this.#doc);
+      this.#shadowPollDelay = SHADOW_POLL_MS;
+      this.#nextShadowPoll = this.#win.performance.now() + SHADOW_POLL_MS;
       this.#timer = this.#win.setInterval(() => this.#pollSheets(), SHEET_POLL_MS);
+      this.#onVisibilityChange = () => {
+        if (!this.#doc?.hidden && this.#activated) {
+          this.#pollSheets();
+        }
+      };
+      this.#doc.addEventListener("visibilitychange", this.#onVisibilityChange);
     }
   }
 
@@ -513,6 +551,7 @@ export class BrandDarkModeChild extends JSWindowActorChild {
       sheets: [],
       ir: null,
       inline: new Map(),
+      styledInline: new WeakSet(),
       stylesDirty: true,
       inlineDirty: true,
       observer: new this.#win.MutationObserver(records => this.#mutated(scope, records)),
@@ -544,12 +583,23 @@ export class BrandDarkModeChild extends JSWindowActorChild {
   }
 
   #mutated(scope, records) {
+    let domChanged = false;
     for (const record of records) {
       const { target, type, attributeName, addedNodes, removedNodes } = record;
       if (type === "attributes" && attributeName === "style") {
-        scope.inlineDirty = true;
+        const raw = target.getAttribute?.("style") ?? "";
+        if (raw && COLOR_STYLE_HINT.test(raw)) {
+          scope.styledInline.add(target);
+          if (!scope.inline.has(raw)) {
+            scope.inlineDirty = true;
+          }
+        } else if (scope.styledInline.has(target)) {
+          scope.styledInline.delete(target);
+          scope.inlineDirty = true;
+        }
         continue;
       }
+      domChanged = true;
       const element = target.nodeType === target.ELEMENT_NODE ? target : target.parentElement;
       if (element?.matches(STYLE_NODE) ||
           (attributeName === "rel" && element?.matches("link") &&
@@ -568,10 +618,19 @@ export class BrandDarkModeChild extends JSWindowActorChild {
               continue;
             }
             scope.stylesDirty ||= node.matches(STYLE_NODE) || Boolean(node.querySelector(STYLE_NODE));
-            scope.inlineDirty ||= node.hasAttribute("style") || Boolean(node.querySelector("[style]"));
+            if (!scope.inlineDirty) {
+              const raw = node.getAttribute?.("style");
+              scope.inlineDirty = Boolean(
+                (raw && COLOR_STYLE_HINT.test(raw)) ||
+                node.querySelector("[style]"),
+              );
+            }
           }
         }
       }
+    }
+    if (domChanged) {
+      this.#shadowPollDelay = SHADOW_POLL_MS;
     }
     if (scope.nodes.size || scope.stylesDirty || scope.inlineDirty) {
       this.#schedule(scope);
@@ -584,10 +643,14 @@ export class BrandDarkModeChild extends JSWindowActorChild {
   }
 
   #pollSheets() {
+    if (!this.#doc || this.#doc.hidden) {
+      return;
+    }
     const now = this.#win?.performance.now();
     const discoverShadows = now >= this.#nextShadowPoll;
     if (discoverShadows) {
-      this.#nextShadowPoll = now + SHADOW_POLL_MS;
+      this.#nextShadowPoll = now + this.#shadowPollDelay;
+      this.#shadowPollDelay = Math.min(SHADOW_POLL_MAX_MS, this.#shadowPollDelay * 2);
     }
     for (const scope of this.#scopes.values()) {
       if (scope.root !== this.#doc && !scope.root.host.isConnected) {
@@ -680,6 +743,9 @@ export class BrandDarkModeChild extends JSWindowActorChild {
         el = walker.nextNode()) {
         const shadow = el.openOrClosedShadowRoot;
         if (shadow && !shadow.isUAWidget() && el.isConnected && el.ownerDocument === this.#doc) {
+          if (!this.#scopes.has(shadow)) {
+            this.#shadowPollDelay = SHADOW_POLL_MS;
+          }
           this.#observe(shadow);
         }
         yield;
@@ -693,10 +759,13 @@ export class BrandDarkModeChild extends JSWindowActorChild {
       let hasNewStyles = false;
       for (const el of root.querySelectorAll("[style]")) {
         const raw = el.getAttribute("style");
-        if (raw && el.style && !inline.has(raw)) {
-          const previous = scope.inline.get(raw);
-          inline.set(raw, previous ?? declarations(el.style));
-          hasNewStyles ||= !previous;
+        if (raw && COLOR_STYLE_HINT.test(raw)) {
+          scope.styledInline.add(el);
+          if (el.style && !inline.has(raw)) {
+            const previous = scope.inline.get(raw);
+            inline.set(raw, previous ?? declarations(el.style));
+            hasNewStyles ||= !previous;
+          }
         }
         yield;
       }
@@ -874,6 +943,14 @@ export class BrandDarkModeChild extends JSWindowActorChild {
         // Keep cleaning up if the window wrapper is dead.
       }
     }
+    if (this.#onVisibilityChange) {
+      try {
+        this.#doc?.removeEventListener("visibilitychange", this.#onVisibilityChange);
+      } catch {
+        // Keep cleaning up if the document wrapper is dead.
+      }
+      this.#onVisibilityChange = null;
+    }
     this.#frame = 0;
     this.#timer = 0;
     this.#work = null;
@@ -886,5 +963,6 @@ export class BrandDarkModeChild extends JSWindowActorChild {
     this.#cache = new WeakMap();
     this.#skipDark = false;
     this.#nextShadowPoll = 0;
+    this.#shadowPollDelay = SHADOW_POLL_MS;
   }
 }

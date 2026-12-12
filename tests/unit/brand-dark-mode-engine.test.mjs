@@ -575,3 +575,35 @@ test("a 3,000-rule template re-emits live slider changes in under 5 ms with comp
   t.diagnostic(`Median live-slider re-emit took ${median.toFixed(2)} ms`);
   assert.ok(median < 5, `median slider re-emit took ${median.toFixed(2)} ms`);
 });
+
+test("canonicalizeSiteKey fast path matches URL parsing and normalizeDarkConfig is idempotent", () => {
+  const cases = [
+    ["example.com", "example.com"],
+    ["EXAMPLE.COM", "example.com"],
+    ["Sub.Example.COM.", "sub.example.com"],
+    ["example.com:8443", "example.com"],
+    ["https://WWW.Example.ORG:443/path?x=1", "www.example.org"],
+    ["192.168.1.5", "192.168.1.5"],
+    ["192.168.1.5:8080", "192.168.1.5"],
+    ["[::1]", "[::1]"],
+    ["[::1]:8000", "[::1]"],
+    ["http://[::1]:8000/test", "[::1]"],
+    ["münchen.de", "xn--mnchen-3ya.de"],
+    ["127.1", "127.0.0.1"],
+    ["not a host", null],
+    ["about:blank", null],
+    ["file:///etc/hosts", null],
+    ["", null],
+    [null, null],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(canonicalizeSiteKey(input), expected, `canonicalizeSiteKey(${JSON.stringify(input)})`);
+  }
+
+  const normalized = normalizeDarkConfig({ mode: "dynamic", brightness: 94, contrast: 108, sepia: 5 });
+  assert.deepEqual(normalizeDarkConfig(normalized), normalized);
+  assert.deepEqual(normalizeDarkConfig(DEFAULT_DARK_CONFIG), DEFAULT_DARK_CONFIG);
+  const edited = normalizeDarkConfig({ ...normalized, brightness: 90 });
+  assert.notDeepEqual(edited, normalized);
+  assert.equal(edited.brightness, 90);
+});

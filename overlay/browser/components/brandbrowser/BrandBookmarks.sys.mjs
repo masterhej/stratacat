@@ -337,12 +337,28 @@ export const BrandBookmarks = {
         return;
       }
       await BrandCatalog.init();
-      containerGuid = await BrandCatalog.getMeta(containerKey);
-      for (const { uuid } of BrandCatalog.getCachedBrands()) {
-        const guid = await BrandCatalog.getBrandBookmarkRoot(uuid);
-        if (guid) {
-          roots.set(uuid, guid);
-          rootGuids.add(guid);
+      const [savedContainerGuid, savedRoots] = await Promise.all([
+        BrandCatalog.getMeta(containerKey),
+        typeof BrandCatalog.getAllBrandBookmarkRoots === "function"
+          ? BrandCatalog.getAllBrandBookmarkRoots()
+          : Promise.resolve(null),
+      ]);
+      containerGuid = savedContainerGuid;
+      if (savedRoots) {
+        for (const { uuid } of BrandCatalog.getCachedBrands()) {
+          const guid = savedRoots.get(uuid);
+          if (guid) {
+            roots.set(uuid, guid);
+            rootGuids.add(guid);
+          }
+        }
+      } else {
+        for (const { uuid } of BrandCatalog.getCachedBrands()) {
+          const guid = await BrandCatalog.getBrandBookmarkRoot(uuid);
+          if (guid) {
+            roots.set(uuid, guid);
+            rootGuids.add(guid);
+          }
         }
       }
       if (shuttingDown) {
@@ -375,9 +391,26 @@ export const BrandBookmarks = {
       }
       PlacesUtils.observers.addListener(events, placesChanged);
       indexed = true;
-      await restoreMappedFolder(containerGuid, bookmarks.unfiledGuid).catch(console.error);
+      const containerValid = Boolean(
+        containerGuid &&
+        folderGuids.has(containerGuid) &&
+        !PlacesUtils.isRootItem(containerGuid) &&
+        parents.get(containerGuid) === bookmarks.unfiledGuid,
+      );
+      if (!containerValid) {
+        await restoreMappedFolder(containerGuid, bookmarks.unfiledGuid).catch(console.error);
+      }
       for (const { uuid } of BrandCatalog.getCachedBrands()) {
-        await repairBrand(uuid).catch(console.error);
+        const guid = roots.get(uuid);
+        const healthy = containerValid &&
+          guid &&
+          folderGuids.has(guid) &&
+          !PlacesUtils.isRootItem(guid) &&
+          parents.get(guid) === containerGuid &&
+          !containsOwnedFolder(guid);
+        if (!healthy) {
+          await repairBrand(uuid).catch(console.error);
+        }
       }
       refreshViews(true);
     }).catch(error => {

@@ -21,8 +21,12 @@ import {
   isBrandAllowedByAcl,
 } from "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs";
 
-const TYPE_DOCUMENT = 6;
-const TYPE_SUBDOCUMENT = 7;
+const TYPE_DOCUMENT = typeof Ci !== "undefined" && Ci?.nsIContentPolicy ? Ci.nsIContentPolicy.TYPE_DOCUMENT : 6;
+const TYPE_SUBDOCUMENT = typeof Ci !== "undefined" && Ci?.nsIContentPolicy ? Ci.nsIContentPolicy.TYPE_SUBDOCUMENT : 7;
+const CP_ACCEPT = typeof Ci !== "undefined" && Ci?.nsIContentPolicy ? Ci.nsIContentPolicy.ACCEPT : 1;
+const CP_REJECT = typeof Ci !== "undefined" && Ci?.nsIContentPolicy ? Ci.nsIContentPolicy.REJECT_REQUEST : -1;
+const STATUS_OK = typeof Cr !== "undefined" && Cr?.NS_OK != null ? Cr.NS_OK : 0;
+const STATUS_ABORT = typeof Cr !== "undefined" && Cr?.NS_ERROR_ABORT != null ? Cr.NS_ERROR_ABORT : 0x80004004;
 const CONTRACT_ID = "@brandbrowser/agent-navigation-policy;1";
 const CID_TEXT = "{bde51554-4b37-43d4-b8e5-320014317ac3}";
 
@@ -31,21 +35,19 @@ function contentPolicyType(info) {
 }
 
 function isDocumentType(type) {
-  const documentType = typeof Ci !== "undefined" && Ci?.nsIContentPolicy ? Ci.nsIContentPolicy.TYPE_DOCUMENT : TYPE_DOCUMENT;
-  return type === documentType || type === TYPE_DOCUMENT;
+  return type === TYPE_DOCUMENT || type === 6;
 }
 
 function isSubdocumentType(type) {
-  const subdocumentType = typeof Ci !== "undefined" && Ci?.nsIContentPolicy ? Ci.nsIContentPolicy.TYPE_SUBDOCUMENT : TYPE_SUBDOCUMENT;
-  return type === subdocumentType || type === TYPE_SUBDOCUMENT;
+  return type === TYPE_SUBDOCUMENT || type === 7;
 }
 
 function statusOk() {
-  return typeof Cr !== "undefined" && Cr?.NS_OK != null ? Cr.NS_OK : 0;
+  return STATUS_OK;
 }
 
 function statusAbort() {
-  return typeof Cr !== "undefined" && Cr?.NS_ERROR_ABORT != null ? Cr.NS_ERROR_ABORT : 0x80004004;
+  return STATUS_ABORT;
 }
 
 export function immutableRequestedOriginPatterns(patterns = null) {
@@ -440,9 +442,7 @@ export class BrandAgentPolicyEnforcer {
   }
 
   shouldLoad(uri, info) {
-    const accept = typeof Ci !== "undefined" && Ci?.nsIContentPolicy ? Ci.nsIContentPolicy.ACCEPT : 1;
-    const reject = typeof Ci !== "undefined" && Ci?.nsIContentPolicy ? Ci.nsIContentPolicy.REJECT_REQUEST : -1;
-    return this.mayLoadDocument(uri, info) ? accept : reject;
+    return this.mayLoadDocument(uri, info) ? CP_ACCEPT : CP_REJECT;
   }
 
   shouldProcess(uri, info) {
@@ -452,6 +452,13 @@ export class BrandAgentPolicyEnforcer {
   asyncOnChannelRedirect(oldChannel, newChannel, flags, callback) {
     let result = statusAbort();
     try {
+      const hasTracked = this.registry.sessions.size > 0 || this.registry.poolTabs.size > 0;
+      const allowed = this.mayLoadDocument(newChannel?.URI, oldChannel?.loadInfo) &&
+        this.mayLoadDocument(newChannel?.URI, newChannel?.loadInfo);
+      if (allowed && !hasTracked) {
+        callback?.onRedirectVerifyCallback?.(statusOk());
+        return;
+      }
       const bc =
         oldChannel?.loadInfo?.targetBrowsingContext ??
         oldChannel?.loadInfo?.frameBrowsingContext ??
@@ -459,9 +466,7 @@ export class BrandAgentPolicyEnforcer {
         newChannel?.loadInfo?.targetBrowsingContext ??
         newChannel?.loadInfo?.frameBrowsingContext ??
         newChannel?.loadInfo?.browsingContext;
-      const found = this.registry.findTabByBrowsingContext(bc);
-      const allowed = this.mayLoadDocument(newChannel?.URI, oldChannel?.loadInfo) &&
-        this.mayLoadDocument(newChannel?.URI, newChannel?.loadInfo);
+      const found = hasTracked ? this.registry.findTabByBrowsingContext(bc) : null;
       if (allowed) {
         result = statusOk();
         if (found?.record) {

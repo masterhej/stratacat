@@ -34,7 +34,7 @@ add_task(function test_locked_network_preferences() {
 });
 
 add_task(function test_services_follow_the_active_preset() {
-  for (const id of ["airgap", "open"]) {
+  for (const id of ["open", "airgap"]) {
     presetGlue.applyPrivacyPreset(id);
     for (const key of ["dom.push.enabled", "dom.push.connection.enabled",
       "network.captive-portal-service.enabled", "network.connectivity-service.enabled",
@@ -93,6 +93,8 @@ function checkDnsStatus(userContextId) {
 
 add_task(async function test_per_profile_leakage_and_error_page() {
   presetGlue.applyPrivacyPreset("open");
+  // Keep the mochitest harness's offline GMP guard active while async tasks run under "open".
+  Services.prefs.setBoolPref("media.gmp-manager.updateEnabled", false);
   is(Services.prefs.getBoolPref("network.proxy.allow_hijacking_localhost"), false,
     "The browser disables proxy hijacking of localhost");
   const server = new HttpServer();

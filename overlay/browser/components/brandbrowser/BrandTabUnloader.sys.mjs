@@ -32,6 +32,25 @@ function isUploadChannel(channel) {
   if (channel._brandbrowserActiveUpload || channel["brandbrowser-upload"]) {
     return true;
   }
+  let http = null;
+  try {
+    if (typeof Ci !== "undefined" && (typeof Ci.nsIHttpChannel === "object" || typeof Ci.nsIHttpChannel === "function") &&
+        channel instanceof Ci.nsIHttpChannel) {
+      http = channel;
+    } else if (typeof channel.QueryInterface === "function" && Ci?.nsIHttpChannel) {
+      http = channel.QueryInterface(Ci.nsIHttpChannel);
+    }
+  } catch (ex) {}
+  if (http && (http.requestMethod === "GET" || http.requestMethod === "HEAD")) {
+    try {
+      const properties = channel.QueryInterface(Ci.nsIPropertyBag2);
+      if (properties.hasKey("brandbrowser-upload") &&
+          properties.getPropertyAsBool("brandbrowser-upload")) {
+        return true;
+      }
+    } catch (ex) {}
+    return false;
+  }
   try {
     const properties = channel.QueryInterface(Ci.nsIPropertyBag2);
     if (properties.hasKey("brandbrowser-upload") &&
@@ -45,13 +64,6 @@ function isUploadChannel(channel) {
     stream = channel.QueryInterface(Ci.nsIUploadChannel).uploadStream;
     if (stream && Ci?.nsIFileInputStream && stream instanceof Ci.nsIFileInputStream) {
       return true;
-    }
-  } catch (ex) {}
-  let http;
-  try {
-    http = channel.QueryInterface(Ci.nsIHttpChannel);
-    if (!stream && (http.requestMethod === "GET" || http.requestMethod === "HEAD")) {
-      return false;
     }
   } catch (ex) {}
   try {
@@ -197,7 +209,7 @@ export const BrandTabUnloader = {
     if (event.type === "TabClose") {
       const id = tab?.linkedBrowser?.browsingContext?.id;
       if (id != null) {
-        this._networkActivity.delete(`bc:${id}`);
+        this._networkActivity.delete(id);
       }
       this._brandStatus = null;
       BrandCatalog.notifyListeners("status");
@@ -257,8 +269,7 @@ export const BrandTabUnloader = {
         channel.loadInfo?.browsingContext ??
         channel.loadInfo?.frameBrowsingContext;
     } catch (ex) {}
-    const top = browsingContext?.top;
-    return top ? `bc:${top.id}` : null;
+    return browsingContext?.top?.id ?? null;
   },
 
   _noteChannelStart(channel) {
@@ -305,7 +316,7 @@ export const BrandTabUnloader = {
     if (id == null) {
       return { upload: 0, fetch: 0 };
     }
-    return this._networkActivity.get(`bc:${id}`) ?? { upload: 0, fetch: 0 };
+    return this._networkActivity.get(id) ?? { upload: 0, fetch: 0 };
   },
 
   _tabHasPendingPrompt(tab, window) {

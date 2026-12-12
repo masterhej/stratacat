@@ -174,8 +174,16 @@ export class BrandAgentSessionService {
 
     this._brandSlotWaiters = new KeyedWaiterQueue({ now, setTimer, clearTimer });
     this._dailyBackupTimer = null;
+    this._downloadsObserverReady = null;
     this._shuttingDown = false;
     this._initialized = false;
+  }
+
+  async _ensureDownloadsObserver() {
+    if (!this._downloadsObserverReady) {
+      this._downloadsObserverReady = this.artifactsService.initDownloadsObserver().catch(console.error);
+    }
+    await this._downloadsObserverReady;
   }
 
   setInitialized(flag) {
@@ -541,6 +549,7 @@ export class BrandAgentSessionService {
     }
 
     let record = this._validateBrandForSession(brand, meta);
+    await this._ensureDownloadsObserver();
     const requestedOriginsInput = Array.isArray(allowed_origins) && allowed_origins.length ? allowed_origins : null;
     validateRequestedOriginPatterns(record.allowedOrigins ?? [], requestedOriginsInput);
 
@@ -775,6 +784,7 @@ export class BrandAgentSessionService {
         assertCapacity();
 
         const { uploadRoot, downloadRoot } = await this._ensureRootsHard(brandRecord);
+        await this._ensureDownloadsObserver();
         if (!this.registry.recoveredSessions.has(sid) || this.registry.getSession(sid)) {
           const live = this.registry.getSession(sid);
           if (live && !this.registry.isTerminalSession(live)) {
@@ -1633,6 +1643,7 @@ export class BrandAgentSessionService {
     // Rewrite persisted session registry after shutdown teardown so lost_tabs matches live pre-shutdown tabs.
     await this.persistSessionRegistry(shutdownSnapshot).catch(() => {});
     await this.writer?.flush?.().catch(() => {});
+    this._downloadsObserverReady = null;
     this._initialized = false;
   }
 }

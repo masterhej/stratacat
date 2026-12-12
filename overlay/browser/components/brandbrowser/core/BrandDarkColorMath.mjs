@@ -44,6 +44,13 @@ const RGB_TRIPLET = new RegExp(
 const clamp = (value, min = 0, max = 1) => Math.min(max, Math.max(min, value));
 const wrapHue = hue => ((hue % 360) + 360) % 360;
 const mix = (start, end, amount) => start + (end - start) * amount;
+const LINEAR_LUT = Float64Array.from({ length: 256 }, (_, i) => {
+  const c = i / 255;
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+});
+const WHITE_RGB = Object.freeze({ r: 255, g: 255, b: 255 });
+const BLACK_RGB = Object.freeze({ r: 0, g: 0, b: 0 });
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
 function parseHex(hex) {
   if (hex.length <= 4) {
@@ -172,6 +179,9 @@ export function parseCssColor(str) {
 }
 
 function linearChannel(channel) {
+  if ((channel | 0) === channel && channel >= 0 && channel <= 255) {
+    return LINEAR_LUT[channel];
+  }
   const c = channel / 255;
   return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
 }
@@ -251,72 +261,89 @@ export function contrastRatio(a, b) {
   return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
 }
 
+function adjustChannel(channel, gain, slope) {
+  let v = channel * gain;
+  if (v < 0) v = 0;
+  else if (v > 255) v = 255;
+  v = (v - 127.5) * slope + 127.5;
+  if (v < 0) return 0;
+  if (v > 255) return 255;
+  return v;
+}
+
 export function applyColorAdjustments(r, g, b, {
   brightness = 100, contrast = 100, sepia = 0, grayscale = 0,
 } = {}) {
   const gain = brightness / 100;
   const slope = contrast / 100;
-  const adjust = channel => clamp((clamp(channel * gain, 0, 255) - 127.5) * slope + 127.5, 0, 255);
-  r = adjust(r);
-  g = adjust(g);
-  b = adjust(b);
+  r = adjustChannel(r, gain, slope);
+  g = adjustChannel(g, gain, slope);
+  b = adjustChannel(b, gain, slope);
   if (sepia) {
     const amount = sepia / 100;
-    [r, g, b] = [
-      clamp(mix(r, 0.393 * r + 0.769 * g + 0.189 * b, amount), 0, 255),
-      clamp(mix(g, 0.349 * r + 0.686 * g + 0.168 * b, amount), 0, 255),
-      clamp(mix(b, 0.272 * r + 0.534 * g + 0.131 * b, amount), 0, 255),
-    ];
+    const sr = mix(r, 0.393 * r + 0.769 * g + 0.189 * b, amount);
+    const sg = mix(g, 0.349 * r + 0.686 * g + 0.168 * b, amount);
+    const sb = mix(b, 0.272 * r + 0.534 * g + 0.131 * b, amount);
+    r = sr < 0 ? 0 : sr > 255 ? 255 : sr;
+    g = sg < 0 ? 0 : sg > 255 ? 255 : sg;
+    b = sb < 0 ? 0 : sb > 255 ? 255 : sb;
   }
   if (grayscale) {
     const amount = grayscale / 100;
     const gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    [r, g, b] = [mix(r, gray, amount), mix(g, gray, amount), mix(b, gray, amount)];
+    r = mix(r, gray, amount);
+    g = mix(g, gray, amount);
+    b = mix(b, gray, amount);
   }
   return { r: Math.round(r), g: Math.round(g), b: Math.round(b) };
 }
 
 function hexColor({ r, g, b }) {
-  return "#" + [r, g, b].map(channel => Math.round(channel).toString(16).padStart(2, "0")).join("");
+  return "#" + HEX_BYTE[Math.round(r)] + HEX_BYTE[Math.round(g)] + HEX_BYTE[Math.round(b)];
+}
+
+function contrastToBackdrop(r, g, b, bg, backdrop, alpha) {
+  const lum = alpha === 1
+    ? relativeLuminance(r, g, b)
+    : relativeLuminance(mix(bg.r, r, alpha), mix(bg.g, g, alpha), mix(bg.b, b, alpha));
+  const ink = lum + 0.05;
+  return ink >= backdrop ? ink / backdrop : backdrop / ink;
 }
 
 function ensureTextContrast(color, bg, bgLuminance, alpha = 1) {
   const backdrop = bgLuminance + 0.05;
-  function ratio({ r, g, b }) {
-    const ink = (alpha === 1 ? relativeLuminance(r, g, b) : relativeLuminance(
-      mix(bg.r, r, alpha), mix(bg.g, g, alpha), mix(bg.b, b, alpha),
-    )) + 0.05;
-    return ink >= backdrop ? ink / backdrop : backdrop / ink;
-  }
-  if (ratio(color) >= 4.5) {
+  if (contrastToBackdrop(color.r, color.g, color.b, bg, backdrop, alpha) >= 4.5) {
     return color;
   }
-  const white = { r: 255, g: 255, b: 255 };
-  const black = { r: 0, g: 0, b: 0 };
-  const whiteRatio = ratio(white);
-  const blackRatio = ratio(black);
+  const whiteRatio = contrastToBackdrop(255, 255, 255, bg, backdrop, alpha);
+  const blackRatio = contrastToBackdrop(0, 0, 0, bg, backdrop, alpha);
   const endpoint = whiteRatio >= blackRatio ? 255 : 0;
-  let best = endpoint === 255 ? white : black;
-  if (Math.max(whiteRatio, blackRatio) < 4.5) {
-    return best;
+  let bestR = endpoint;
+  let bestG = endpoint;
+  let bestB = endpoint;
+  if ((whiteRatio >= blackRatio ? whiteRatio : blackRatio) < 4.5) {
+    return endpoint === 255 ? WHITE_RGB : BLACK_RGB;
   }
   let low = 0;
   let high = 1;
+  const cr = color.r;
+  const cg = color.g;
+  const cb = color.b;
   for (let i = 0; i < 9; i++) {
     const amount = (low + high) / 2;
-    const candidate = {
-      r: Math.round(mix(color.r, endpoint, amount)),
-      g: Math.round(mix(color.g, endpoint, amount)),
-      b: Math.round(mix(color.b, endpoint, amount)),
-    };
-    if (ratio(candidate) >= 4.5) {
+    const r = Math.round(cr + (endpoint - cr) * amount);
+    const g = Math.round(cg + (endpoint - cg) * amount);
+    const b = Math.round(cb + (endpoint - cb) * amount);
+    if (contrastToBackdrop(r, g, b, bg, backdrop, alpha) >= 4.5) {
       high = amount;
-      best = candidate;
+      bestR = r;
+      bestG = g;
+      bestB = b;
     } else {
       low = amount;
     }
   }
-  return best;
+  return { r: bestR, g: bestG, b: bestB };
 }
 
 export function createColorMapper(rawConfig, palette) {
@@ -325,9 +352,79 @@ export function createColorMapper(rawConfig, palette) {
   const ink = parseCssColor(config.fgHex);
   const base = srgbToOklch(surface.r, surface.g, surface.b);
   const foreground = srgbToOklch(ink.r, ink.g, ink.b);
+  const gain = config.brightness / 100;
+  const slope = config.contrast / 100;
+  const sepiaAmt = config.sepia / 100;
+  const grayAmt = config.grayscale / 100;
   const adjust = ({ r, g, b }) => applyColorAdjustments(r, g, b, config);
   const background = adjust(surface);
   const bgLuminance = relativeLuminance(background.r, background.g, background.b);
+  const backdrop = bgLuminance + 0.05;
+  const opaqueWhiteRatio = contrastToBackdrop(255, 255, 255, background, backdrop, 1);
+  const opaqueBlackRatio = contrastToBackdrop(0, 0, 0, background, backdrop, 1);
+  const bgR = background.r;
+  const bgG = background.g;
+  const bgB = background.b;
+
+  function adjustAndContrastInto(sr, sg, sb, alpha, enforceContrast, out) {
+    let r = adjustChannel(sr, gain, slope);
+    let g = adjustChannel(sg, gain, slope);
+    let b = adjustChannel(sb, gain, slope);
+    if (sepiaAmt) {
+      const nsr = mix(r, 0.393 * r + 0.769 * g + 0.189 * b, sepiaAmt);
+      const nsg = mix(g, 0.349 * r + 0.686 * g + 0.168 * b, sepiaAmt);
+      const nsb = mix(b, 0.272 * r + 0.534 * g + 0.131 * b, sepiaAmt);
+      r = nsr < 0 ? 0 : nsr > 255 ? 255 : nsr;
+      g = nsg < 0 ? 0 : nsg > 255 ? 255 : nsg;
+      b = nsb < 0 ? 0 : nsb > 255 ? 255 : nsb;
+    }
+    if (grayAmt) {
+      const gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      r = mix(r, gray, grayAmt);
+      g = mix(g, gray, grayAmt);
+      b = mix(b, gray, grayAmt);
+    }
+    r = Math.round(r);
+    g = Math.round(g);
+    b = Math.round(b);
+    if (enforceContrast && contrastToBackdrop(r, g, b, background, backdrop, alpha) < 4.5) {
+      const whiteRatio = alpha === 1 ? opaqueWhiteRatio : contrastToBackdrop(255, 255, 255, background, backdrop, alpha);
+      const blackRatio = alpha === 1 ? opaqueBlackRatio : contrastToBackdrop(0, 0, 0, background, backdrop, alpha);
+      const endpoint = whiteRatio >= blackRatio ? 255 : 0;
+      if ((whiteRatio >= blackRatio ? whiteRatio : blackRatio) < 4.5) {
+        out.r = endpoint;
+        out.g = endpoint;
+        out.b = endpoint;
+        return;
+      }
+      let bestR = endpoint;
+      let bestG = endpoint;
+      let bestB = endpoint;
+      let low = 0;
+      let high = 1;
+      for (let i = 0; i < 9; i++) {
+        const amount = (low + high) / 2;
+        const cr = Math.round(r + (endpoint - r) * amount);
+        const cg = Math.round(g + (endpoint - g) * amount);
+        const cb = Math.round(b + (endpoint - b) * amount);
+        if (contrastToBackdrop(cr, cg, cb, background, backdrop, alpha) >= 4.5) {
+          high = amount;
+          bestR = cr;
+          bestG = cg;
+          bestB = cb;
+        } else {
+          low = amount;
+        }
+      }
+      out.r = bestR;
+      out.g = bestG;
+      out.b = bestB;
+      return;
+    }
+    out.r = r;
+    out.g = g;
+    out.b = b;
+  }
 
   function mapPerceptualColor(role, rgba, { L, C, h }) {
     let color = rgba;
@@ -373,23 +470,64 @@ export function createColorMapper(rawConfig, palette) {
       return { r, g, b, a };
     }
     if (role === "bg" && r === 255 && g === 255 && b === 255) {
-      return { ...background, a };
+      return { r: bgR, g: bgG, b: bgB, a };
     }
     // Template slots can retain the OKLCH projection while sliders change.
     let entry = palette?.get(rgba);
     if (!entry || entry.role !== role || entry.bgHex !== config.bgHex || entry.fgHex !== config.fgHex) {
       const oklch = entry?.oklch ?? srgbToOklch(r, g, b);
       entry = { role, oklch, bgHex: config.bgHex, fgHex: config.fgHex,
-        color: mapPerceptualColor(role, rgba, oklch) };
+        color: mapPerceptualColor(role, rgba, oklch),
+        enforceContrast: role === "text" || (role === "svg" && oklch.C < 0.10) };
       palette?.set(rgba, entry);
     }
-    const enforceContrast = role === "text" || (role === "svg" && entry.oklch.C < 0.10);
-    const adjusted = adjust(entry.color);
-    return { ...(enforceContrast ? ensureTextContrast(adjusted, background, bgLuminance, a) : adjusted), a };
+    const out = { r: 0, g: 0, b: 0, a };
+    adjustAndContrastInto(entry.color.r, entry.color.g, entry.color.b, a, entry.enforceContrast, out);
+    return out;
   }
 
+  function mapSlotInto(role, rgba, slotCache, slotIndex, out) {
+    const a = rgba.a === undefined ? 1 : rgba.a;
+    out.a = a;
+    if (a === 0) {
+      out.r = rgba.r;
+      out.g = rgba.g;
+      out.b = rgba.b;
+      return;
+    }
+    if (role === "bg" && rgba.r === 255 && rgba.g === 255 && rgba.b === 255) {
+      out.r = bgR;
+      out.g = bgG;
+      out.b = bgB;
+      return;
+    }
+    let entry = slotCache ? slotCache[slotIndex] : undefined;
+    if (!entry || entry.bgHex !== config.bgHex || entry.fgHex !== config.fgHex) {
+      const oklch = entry?.oklch ?? srgbToOklch(rgba.r, rgba.g, rgba.b);
+      const mapped = mapPerceptualColor(role, rgba, oklch);
+      entry = {
+        oklch,
+        bgHex: config.bgHex,
+        fgHex: config.fgHex,
+        r: mapped.r,
+        g: mapped.g,
+        b: mapped.b,
+        enforceContrast: role === "text" || (role === "svg" && oklch.C < 0.10),
+      };
+      if (slotCache) {
+        slotCache[slotIndex] = entry;
+      }
+    }
+    adjustAndContrastInto(entry.r, entry.g, entry.b, a, entry.enforceContrast, out);
+  }
+
+  let baseBgHexCache;
+  let baseFgHexCache;
+  let borderHexCache;
+  let linkHexCache;
   return {
     mapColor,
+    mapSlotInto,
     mapCssColorString(role, str) {
       const parsed = parseCssColor(str);
       if (!parsed) {
@@ -406,9 +544,17 @@ export function createColorMapper(rawConfig, palette) {
       const { r, g, b } = mapColor(role, parsed);
       return [r, g, b].join(str.includes(",") ? ", " : " ");
     },
-    baseBgHex: hexColor(background),
-    baseFgHex: hexColor(ensureTextContrast(adjust(ink), background, bgLuminance)),
-    borderHex: hexColor(mapColor("border", parseCssColor("#c0c0c0"))),
-    linkHex: hexColor(mapColor("text", parseCssColor("#2563eb"))),
+    get baseBgHex() {
+      return (baseBgHexCache ??= hexColor(background));
+    },
+    get baseFgHex() {
+      return (baseFgHexCache ??= hexColor(ensureTextContrast(adjust(ink), background, bgLuminance)));
+    },
+    get borderHex() {
+      return (borderHexCache ??= hexColor(mapColor("border", parseCssColor("#c0c0c0"))));
+    },
+    get linkHex() {
+      return (linkHexCache ??= hexColor(mapColor("text", parseCssColor("#2563eb"))));
+    },
   };
 }

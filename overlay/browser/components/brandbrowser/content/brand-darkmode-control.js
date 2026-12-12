@@ -269,16 +269,25 @@ var BrandDarkModeControl = class {
       this.browser = browser;
     }
     const state = browser && this.service.getEffectiveConfigForBrowser(browser);
-    const active = Boolean(state?.eligible && state.config.mode !== "off");
-    browser?.toggleAttribute("stratacat-forcedark", active);
-    this.box.setAttribute("active", String(active));
-    this.toggle.setAttribute("active", String(active));
-    this.toggle.setAttribute("aria-pressed", String(active));
-    this.controller.document.l10n.setAttributes(
-      this.toggle,
-      active ? "brandbrowser-darkmode-toggle-on" : "brandbrowser-darkmode-toggle-off",
-    );
-    this.toggle.disabled = this.menu.disabled = !state?.eligible;
+    const eligible = Boolean(state?.eligible);
+    const active = Boolean(eligible && state.config.mode !== "off");
+    if (browser && browser.hasAttribute("stratacat-forcedark") !== active) {
+      browser.toggleAttribute("stratacat-forcedark", active);
+    }
+    if (this._lastActive !== active) {
+      this._lastActive = active;
+      this.box.setAttribute("active", String(active));
+      this.toggle.setAttribute("active", String(active));
+      this.toggle.setAttribute("aria-pressed", String(active));
+      this.controller.document.l10n.setAttributes(
+        this.toggle,
+        active ? "brandbrowser-darkmode-toggle-on" : "brandbrowser-darkmode-toggle-off",
+      );
+    }
+    if (this._lastEligible !== eligible) {
+      this._lastEligible = eligible;
+      this.toggle.disabled = this.menu.disabled = !eligible;
+    }
 
     if (this.target && !this.matchesTarget(this.target, browser, state)) {
       this.closePanel();

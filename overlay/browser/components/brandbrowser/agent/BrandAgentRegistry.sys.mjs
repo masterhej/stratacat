@@ -362,21 +362,27 @@ export class BrandAgentRegistry {
   }
 
   getTabAgentState(tab) {
-    const record = this.tabByElement.get(tab);
-    const session = record?.ownerSessionId
-      ? this.getSession(record.ownerSessionId)
-      : this.getSessionByJobOwnerId(tabJobOwnerId(tab));
-    if (session && this.isLeaseCurrent(session.jobOwnerId) &&
-        Array.from(session.tabs.values()).some(item => item.tab === tab)) {
-      if (record?.state === "handoff") {
-        return "handoff";
+    if (this.sessions.size > 0) {
+      const record = this.tabByElement.get(tab);
+      const session = record?.ownerSessionId
+        ? this.getSession(record.ownerSessionId)
+        : this.getSessionByJobOwnerId(tabJobOwnerId(tab));
+      if (session && this.isLeaseCurrent(session.jobOwnerId) &&
+          Array.from(session.tabs.values()).some(item => item.tab === tab)) {
+        if (record?.state === "handoff") {
+          return "handoff";
+        }
+        return session.status;
       }
-      return session.status;
     }
-    return this.isShareableTab(tab) && this.sharedTabs.get(tab) === tabUserContextId(tab) ? "shared" : null;
+    const sharedContext = this.sharedTabs.get(tab);
+    return sharedContext && this.isShareableTab(tab) && sharedContext === tabUserContextId(tab) ? "shared" : null;
   }
 
   getTabAgentHolder(tab) {
+    if (!this.sessions.size) {
+      return null;
+    }
     const record = this.tabByElement.get(tab);
     const session = record?.ownerSessionId
       ? this.getSession(record.ownerSessionId)

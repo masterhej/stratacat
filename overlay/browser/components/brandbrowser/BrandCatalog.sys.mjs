@@ -33,6 +33,12 @@ import { isRoutedBrand, ROUTE_TYPES } from "resource:///modules/brandbrowser/cor
 const WIPED_CONTAINER = Symbol("wiped container");
 export const DARK_RULES_CHANGED = "stratacat-dark-mode-rules-changed";
 
+function execCached(db, sql, params) {
+  return typeof db.executeCached === "function"
+    ? db.executeCached(sql, params)
+    : db.execute(sql, params);
+}
+
 function darkConfigFromRow(row) {
   return normalizeDarkConfig(JSON.parse(row.getResultByName("config_json")));
 }
@@ -98,6 +104,16 @@ function syncExposurePref(pref, setting, needed) {
 }
 
 const DATABASE_FILE = "brands.sqlite";
+const CATALOG_SCHEMA_VERSION = 2;
+const BRANDS_REFRESH_SQL = `SELECT b.*, r.position, r.presentation, routes.type AS route_type, routes.config_json,
+  policy.agent_allowed, policy.allowed_origins_json, policy.policy_json,
+  vpn.vpn_bound_since, vpn.first_route_type, vpn.last_vpn_route_type,
+  vpn.policy_revision, vpn.unprotected_mode, vpn.unprotected_ack_at
+FROM brands b LEFT JOIN brand_rail r ON r.brand_id=b.id
+LEFT JOIN routes ON routes.id=b.route_id
+LEFT JOIN brand_vpn_provenance vpn ON vpn.brand_id=b.id
+LEFT JOIN brand_agent_policy policy ON policy.brand_id=b.id
+ORDER BY r.position, b.created_at, b.id`;
 // An unavailable catalog cannot distinguish a native container from one whose
 // route is mandatory. Publish a small recovery index independent of SQLite.
 const RECOVERY_PREF = "stratacat.catalog.recoveryContexts";
@@ -568,6 +584,8 @@ export const BrandCatalog = {
   _initPromise: null,
   _queue: Promise.resolve(),
   _brandCache: new Map(),
+  _brandByContextId: new Map(),
+  _hasPersistingSessionCookies: false,
   _privacyByBrand: new Map(),
   _darkSiteWipe: null,
   _darkSiteWipeEpochs: new Map(),
@@ -677,55 +695,140 @@ export const BrandCatalog = {
     // side effect while the service loads; valid files still parse normally.
     this._prepareIdentityService();
     this._db = await Sqlite.openConnection({ path: this.databasePath });
-    await this._db.execute("PRAGMA journal_mode=WAL");
-    await this._db.execute("PRAGMA foreign_keys=ON");
-    await this._db.execute("PRAGMA synchronous=FULL");
-    await this._db.execute("PRAGMA wal_autocheckpoint=64");
-    await this._db.execute("PRAGMA journal_size_limit=2097152");
-    await this._db.executeTransaction(async () => {
-      for (const sql of CATALOG_DDL.split(";")
-        .map((s) => s.trim())
-        .filter(Boolean)) {
-        await this._db.execute(sql);
-      }
-      const policyCols = await this._db.execute("PRAGMA table_info(brand_agent_policy)");
-      if (!policyCols.some(col => col.getResultByName("name") === "policy_json")) {
+    // Queue PRAGMAs and schema version check in one SQLite worker-thread batch.
+    const [, , , , , [verRow]] = await Promise.all([
+      this._db.execute("PRAGMA journal_mode=WAL"),
+      this._db.execute("PRAGMA foreign_keys=ON"),
+      this._db.execute("PRAGMA synchronous=FULL"),
+      this._db.execute("PRAGMA wal_autocheckpoint=64"),
+      this._db.execute("PRAGMA journal_size_limit=2097152"),
+      this._db.execute("PRAGMA user_version"),
+    ]);
+    const schemaVersion = verRow?.getResultByName("user_version") ?? 0;
+    const currentProfileDir = PathUtils.profileDir;
+    let retired;
+    let privacyRows;
+    let prefetchedBrandRows = null;
+    if (schemaVersion < CATALOG_SCHEMA_VERSION) {
+      await this._db.executeTransaction(async () => {
+        for (const sql of CATALOG_DDL.split(";")
+          .map((s) => s.trim())
+          .filter(Boolean)) {
+          await this._db.execute(sql);
+        }
+        const policyCols = await this._db.execute("PRAGMA table_info(brand_agent_policy)");
+        if (!policyCols.some(col => col.getResultByName("name") === "policy_json")) {
+          await this._db.execute(
+            "ALTER TABLE brand_agent_policy ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'",
+          );
+        }
         await this._db.execute(
-          "ALTER TABLE brand_agent_policy ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'",
+          `INSERT OR IGNORE INTO brand_privacy(brand_uuid,settings_json,updated_at)
+           SELECT id,:json,updated_at FROM brands`,
+          { json: JSON.stringify(DEFAULT_BRAND_PRIVACY) },
         );
+        await this._db.execute(
+          `INSERT INTO brand_vpn_provenance
+            (brand_id,vpn_bound_since,first_route_type,last_vpn_route_type,unprotected_mode,updated_at)
+           SELECT b.id,:now,r.type,r.type,
+             CASE WHEN json_type(r.config_json,'$.failClosed')='false'
+               THEN 'kill_switch_disabled' ELSE 'none' END,:now
+           FROM brands b JOIN routes r ON r.id=b.route_id WHERE r.type!='direct'
+           ON CONFLICT(brand_id) DO NOTHING`,
+          { now: Date.now() },
+        );
+        await this._db.execute(`CREATE TABLE IF NOT EXISTS brand_rail (
+          brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL, presentation TEXT NOT NULL)`);
+        await this._db.execute(`CREATE TABLE IF NOT EXISTS retirement_jobs (
+          uuid TEXT PRIMARY KEY, state TEXT NOT NULL, snapshot TEXT NOT NULL,
+          failed_flags INTEGER NOT NULL DEFAULT 0, last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0)`);
+        // Claims from the previous browser process are eligible for retry.
+        await this._db.execute("UPDATE retirement_jobs SET state='pending' WHERE state='deleting'");
+        await this._rebaseBrandFileRoots();
+        await this._db.execute(
+          "INSERT OR REPLACE INTO meta (key,value) VALUES ('last_profile_dir',:dir)",
+          { dir: currentProfileDir },
+        );
+        await this._db.execute(`PRAGMA user_version = ${CATALOG_SCHEMA_VERSION}`);
+      });
+      [retired, privacyRows, prefetchedBrandRows] = await Promise.all([
+        this._db.execute(
+          "SELECT user_context_id FROM tombstones WHERE user_context_id IS NOT NULL",
+        ),
+        this._db.execute("SELECT brand_uuid, settings_json FROM brand_privacy"),
+        this._db.execute(BRANDS_REFRESH_SQL),
+      ]);
+    } else {
+      const [[staleJob], [profileRow], retiredRows, privacy, brandRows] =
+        await Promise.all([
+          this._db.execute(
+            "SELECT 1 FROM retirement_jobs WHERE state='deleting' LIMIT 1",
+          ),
+          this._db.execute(
+            "SELECT value FROM meta WHERE key='last_profile_dir'",
+          ),
+          this._db.execute(
+            "SELECT user_context_id FROM tombstones WHERE user_context_id IS NOT NULL",
+          ),
+          this._db.execute("SELECT brand_uuid, settings_json FROM brand_privacy"),
+          this._db.execute(BRANDS_REFRESH_SQL),
+        ]);
+      retired = retiredRows;
+      privacyRows = privacy;
+      const needsRebase = profileRow?.getResultByName("value") !== currentProfileDir;
+      const privacyIds = new Set(privacy.map(row => row.getResultByName("brand_uuid")));
+      const missingPrivacy = brandRows.some(row => !privacyIds.has(row.getResultByName("id")));
+      const missingProvenance = brandRows.some(
+        row =>
+          row.getResultByName("vpn_bound_since") == null &&
+          row.getResultByName("route_type") &&
+          row.getResultByName("route_type") !== "direct",
+      );
+      if (staleJob || needsRebase || missingPrivacy || missingProvenance) {
+        await this._db.executeTransaction(async () => {
+          if (missingPrivacy) {
+            await this._db.execute(
+              `INSERT OR IGNORE INTO brand_privacy(brand_uuid,settings_json,updated_at)
+               SELECT id,:json,updated_at FROM brands`,
+              { json: JSON.stringify(DEFAULT_BRAND_PRIVACY) },
+            );
+          }
+          if (missingProvenance) {
+            await this._db.execute(
+              `INSERT INTO brand_vpn_provenance
+                (brand_id,vpn_bound_since,first_route_type,last_vpn_route_type,unprotected_mode,updated_at)
+               SELECT b.id,:now,r.type,r.type,
+                 CASE WHEN json_type(r.config_json,'$.failClosed')='false'
+                   THEN 'kill_switch_disabled' ELSE 'none' END,:now
+               FROM brands b JOIN routes r ON r.id=b.route_id WHERE r.type!='direct'
+               ON CONFLICT(brand_id) DO NOTHING`,
+              { now: Date.now() },
+            );
+          }
+          if (staleJob) {
+            await this._db.execute("UPDATE retirement_jobs SET state='pending' WHERE state='deleting'");
+          }
+          if (needsRebase) {
+            await this._rebaseBrandFileRoots();
+            await this._db.execute(
+              "INSERT OR REPLACE INTO meta (key,value) VALUES ('last_profile_dir',:dir)",
+              { dir: currentProfileDir },
+            );
+          }
+        });
+        if (missingPrivacy) {
+          privacyRows = await this._db.execute("SELECT brand_uuid, settings_json FROM brand_privacy");
+        }
+        prefetchedBrandRows = needsRebase || missingProvenance ? null : brandRows;
+      } else {
+        prefetchedBrandRows = brandRows;
       }
-      await this._db.execute(
-        `INSERT OR IGNORE INTO brand_privacy(brand_uuid,settings_json,updated_at)
-         SELECT id,:json,updated_at FROM brands`,
-        { json: JSON.stringify(DEFAULT_BRAND_PRIVACY) },
-      );
-      await this._db.execute(
-        `INSERT INTO brand_vpn_provenance
-          (brand_id,vpn_bound_since,first_route_type,last_vpn_route_type,unprotected_mode,updated_at)
-         SELECT b.id,:now,r.type,r.type,
-           CASE WHEN json_type(r.config_json,'$.failClosed')='false'
-             THEN 'kill_switch_disabled' ELSE 'none' END,:now
-         FROM brands b JOIN routes r ON r.id=b.route_id WHERE r.type!='direct'
-         ON CONFLICT(brand_id) DO NOTHING`,
-        { now: Date.now() },
-      );
-      await this._db.execute(`CREATE TABLE IF NOT EXISTS brand_rail (
-        brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
-        position INTEGER NOT NULL, presentation TEXT NOT NULL)`);
-      await this._db.execute(`CREATE TABLE IF NOT EXISTS retirement_jobs (
-        uuid TEXT PRIMARY KEY, state TEXT NOT NULL, snapshot TEXT NOT NULL,
-        failed_flags INTEGER NOT NULL DEFAULT 0, last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0)`);
-      // Claims from the previous browser process are eligible for retry.
-      await this._db.execute("UPDATE retirement_jobs SET state='pending' WHERE state='deleting'");
-      await this._rebaseBrandFileRoots();
-    });
-    const retired = await this._db.execute(
-      "SELECT user_context_id FROM tombstones WHERE user_context_id IS NOT NULL",
-    );
+    }
     this._retiredContextIds = new Set(numericUserContextIds(
       retired.map(row => row.getResultByName("user_context_id")),
     ));
-    for (const row of await this._db.execute("SELECT brand_uuid, settings_json FROM brand_privacy")) {
+    for (const row of privacyRows) {
       const uuid = row.getResultByName("brand_uuid");
       let settings = DEFAULT_BRAND_PRIVACY;
       try {
@@ -744,7 +847,11 @@ export const BrandCatalog = {
       }
       this._privacyByBrand.set(uuid, Object.freeze(settings));
     }
-    await this._refresh();
+    if (prefetchedBrandRows) {
+      this._applyRefreshRows(prefetchedBrandRows);
+    } else {
+      await this._refresh();
+    }
     // Rebuild only catalog-owned identities using their original numeric IDs.
     for (const brand of this._brandCache.values()) {
       if (!this.isContextIdRetiredCached(brand.userContextId)) {
@@ -856,23 +963,30 @@ export const BrandCatalog = {
   },
 
   async _refresh() {
-    const rows = await this._db
-      .execute(`SELECT b.*, r.position, r.presentation, routes.config_json,
-        policy.agent_allowed, policy.allowed_origins_json, policy.policy_json,
-        vpn.vpn_bound_since, vpn.first_route_type, vpn.last_vpn_route_type,
-        vpn.policy_revision, vpn.unprotected_mode, vpn.unprotected_ack_at
-      FROM brands b LEFT JOIN brand_rail r ON r.brand_id=b.id
-      LEFT JOIN routes ON routes.id=b.route_id
-      LEFT JOIN brand_vpn_provenance vpn ON vpn.brand_id=b.id
-      LEFT JOIN brand_agent_policy policy ON policy.brand_id=b.id
-      ORDER BY r.position, b.created_at, b.id`);
-    this._brandCache = new Map(
-      rows.map((row) => {
-        const brand = rowBrand(row);
-        brand.privacy = this._privacyByBrand.get(brand.uuid) ?? DEFAULT_BRAND_PRIVACY;
-        return [brand.uuid, Object.freeze(brand)];
-      }),
-    );
+    const rows = await this._db.execute(BRANDS_REFRESH_SQL);
+    this._applyRefreshRows(rows);
+  },
+
+  _applyRefreshRows(rows) {
+    const brandCache = new Map();
+    const brandByContextId = new Map();
+    let hasPersisting = false;
+    for (const row of rows) {
+      const brand = rowBrand(row);
+      brand.privacy = this._privacyByBrand.get(brand.uuid) ?? DEFAULT_BRAND_PRIVACY;
+      const frozen = Object.freeze(brand);
+      brandCache.set(frozen.uuid, frozen);
+      const uci = Number(frozen.userContextId);
+      if (Number.isSafeInteger(uci) && uci > 0) {
+        brandByContextId.set(uci, frozen);
+      }
+      if (frozen.persistSessionCookies) {
+        hasPersisting = true;
+      }
+    }
+    this._brandCache = brandCache;
+    this._brandByContextId = brandByContextId;
+    this._hasPersistingSessionCookies = hasPersisting;
     this.syncPrivacyOverrides();
     this._publishRecovery(
       new Set(this._retiredContextIds),
@@ -891,7 +1005,8 @@ export const BrandCatalog = {
 
   getBrandDarkDefault(uuid) {
     return this._run(async () => {
-      const [row] = await this._db.execute(
+      const [row] = await execCached(
+        this._db,
         "SELECT config_json FROM brand_dark_defaults WHERE brand_id=:uuid",
         { uuid },
       );
@@ -921,7 +1036,8 @@ export const BrandCatalog = {
 
   listBrandDarkSites(uuid) {
     return this._run(async () => {
-      const rows = await this._db.execute(
+      const rows = await execCached(
+        this._db,
         `SELECT site_key,config_json,updated_at FROM brand_dark_sites
          WHERE brand_id=:uuid ORDER BY updated_at DESC,site_key`,
         { uuid },
@@ -932,7 +1048,8 @@ export const BrandCatalog = {
 
   getBrandDarkSite(uuid, siteKey) {
     return this._run(async () => {
-      const [row] = await this._db.execute(
+      const [row] = await execCached(
+        this._db,
         "SELECT config_json FROM brand_dark_sites WHERE brand_id=:uuid AND site_key=:siteKey",
         { uuid, siteKey: canonicalizeSiteKey(siteKey) },
       );
@@ -1052,7 +1169,12 @@ export const BrandCatalog = {
         { uuid: brand.uuid, json: JSON.stringify(settings), time: Date.now() },
       );
       this._privacyByBrand.set(brand.uuid, settings);
-      this._brandCache.set(brand.uuid, Object.freeze({ ...brand, privacy: settings }));
+      const updated = Object.freeze({ ...brand, privacy: settings });
+      this._brandCache.set(brand.uuid, updated);
+      const uci = Number(updated.userContextId);
+      if (Number.isSafeInteger(uci) && uci > 0) {
+        this._brandByContextId.set(uci, updated);
+      }
       this.syncPrivacyOverrides(entries, json);
       Services.obs.notifyObservers(null, "brandbrowser-privacy-changed", brand.uuid);
       return settings;
@@ -1144,9 +1266,10 @@ export const BrandCatalog = {
     return this._brandCache.get(uuid) ?? null;
   },
   getCachedBrandByContextId(id) {
-    return (
-      this.getCachedBrands().find((b) => b.userContextId === Number(id)) ?? null
-    );
+    return this._brandByContextId.get(Number(id)) ?? null;
+  },
+  hasPersistingSessionCookies() {
+    return this._hasPersistingSessionCookies;
   },
   isContextIdRetiredCached(id) {
     return this._retiredContextIds.has(Number(id));
@@ -1750,7 +1873,8 @@ export const BrandCatalog = {
   },
   listItems(uuid, type = null) {
     return this._run(async () => {
-      const rows = await this._db.execute(
+      const rows = await execCached(
+        this._db,
         `SELECT item_id,payload_json FROM brand_items
         WHERE brand_id=:uuid AND (:type IS NULL OR item_type=:type) ORDER BY created_at,id`,
         { uuid, type },
@@ -1898,7 +2022,7 @@ export const BrandCatalog = {
 
   getMeta(key) {
     return this._run(async () => {
-      const [row] = await this._db.execute("SELECT value FROM meta WHERE key=:key", { key });
+      const [row] = await execCached(this._db, "SELECT value FROM meta WHERE key=:key", { key });
       return row?.getResultByName("value") ?? null;
     });
   },
@@ -1909,10 +2033,27 @@ export const BrandCatalog = {
   },
   getBrandBookmarkRoot(uuid) {
     return this._run(async () => {
-      const [row] = await this._db.execute(
+      const [row] = await execCached(
+        this._db,
         "SELECT folder_guid FROM brand_bookmark_roots WHERE brand_id=:uuid", { uuid },
       );
       return row?.getResultByName("folder_guid") ?? null;
+    });
+  },
+  getAllBrandBookmarkRoots() {
+    return this._run(async () => {
+      const rows = await execCached(
+        this._db,
+        "SELECT brand_id, folder_guid FROM brand_bookmark_roots",
+      );
+      const map = new Map();
+      for (const row of rows) {
+        const guid = row.getResultByName("folder_guid");
+        if (guid) {
+          map.set(row.getResultByName("brand_id"), guid);
+        }
+      }
+      return map;
     });
   },
   setBrandBookmarkRoot(uuid, guid) {
@@ -2028,6 +2169,8 @@ export const BrandCatalog = {
     this._db = null;
     this._initPromise = null;
     this._brandCache.clear();
+    this._brandByContextId.clear();
+    this._hasPersistingSessionCookies = false;
     this._privacyByBrand.clear();
     this._darkSiteWipeEpochs.clear();
     this._retiredContextIds.clear();

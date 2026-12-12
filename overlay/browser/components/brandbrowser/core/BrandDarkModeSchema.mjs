@@ -22,21 +22,27 @@ export const DEFAULT_DARK_CONFIG = Object.freeze({
   autoSkipDark: true,
 });
 
-const SLIDER_RANGES = {
-  brightness: [50, 150],
-  contrast: [50, 150],
-  sepia: [0, 100],
-  grayscale: [0, 100],
-  imageBrightness: [50, 100],
-};
+const NORMALIZED_TAG = Symbol("normalizedDarkConfig");
+const FAST_DOMAIN_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z][a-z0-9-]*$/;
+const HEX6 = /^#[0-9a-f]{6}$/;
+const HEX3 = /^#[0-9a-f]{3}$/;
+const NUM_STR = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+function markNormalized(config) {
+  Object.defineProperty(config, NORMALIZED_TAG, { value: true });
+  return config;
+}
 
 export function normalizeHexColor(raw, fallback) {
-  const hex = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (/^#[0-9a-f]{6}$/.test(hex)) {
+  if (typeof raw !== "string") {
+    return fallback;
+  }
+  const hex = raw.trim().toLowerCase();
+  if (HEX6.test(hex)) {
     return hex;
   }
-  if (/^#[0-9a-f]{3}$/.test(hex)) {
-    return "#" + [...hex.slice(1)].map(digit => digit + digit).join("");
+  if (HEX3.test(hex)) {
+    return "#" + hex[1] + hex[1] + hex[2] + hex[2] + hex[3] + hex[3];
   }
   return fallback;
 }
@@ -47,40 +53,69 @@ function isSurface(value) {
 }
 
 function normalizeSlider(raw, min, max, fallback) {
-  const number = typeof raw === "string" && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw.trim())
-    ? Number(raw)
-    : raw;
-  return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) {
+      return fallback;
+    }
+    const rounded = Math.round(raw);
+    return rounded < min ? min : rounded > max ? max : rounded;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (NUM_STR.test(trimmed)) {
+      const number = Number(trimmed);
+      if (Number.isFinite(number)) {
+        const rounded = Math.round(number);
+        return rounded < min ? min : rounded > max ? max : rounded;
+      }
+    }
+  }
+  return fallback;
 }
 
 export function normalizeDarkConfig(raw, fallback = DEFAULT_DARK_CONFIG) {
+  if (raw && fallback === DEFAULT_DARK_CONFIG && (raw === DEFAULT_DARK_CONFIG || raw[NORMALIZED_TAG] === true)) {
+    return markNormalized({
+      mode: raw.mode,
+      surface: raw.surface,
+      bgHex: raw.bgHex,
+      fgHex: raw.fgHex,
+      brightness: raw.brightness,
+      contrast: raw.contrast,
+      sepia: raw.sepia,
+      grayscale: raw.grayscale,
+      imageBrightness: raw.imageBrightness,
+      autoSkipDark: raw.autoSkipDark,
+    });
+  }
   const fallbackSurface = isSurface(fallback?.surface) ? fallback.surface : DEFAULT_DARK_CONFIG.surface;
   const surface = isSurface(raw?.surface) ? raw.surface : fallbackSurface;
   const preset = DARK_SURFACE_PRESETS[surface] ?? DARK_SURFACE_PRESETS.midnight;
   const inheritColors = surface === fallbackSurface || surface === "custom";
+  const fbBg = inheritColors ? normalizeHexColor(fallback?.bgHex, preset.bgHex) : preset.bgHex;
+  const fbFg = inheritColors ? normalizeHexColor(fallback?.fgHex, preset.fgHex) : preset.fgHex;
   const config = {
     mode: DARK_MODES.includes(raw?.mode) ? raw.mode
       : DARK_MODES.includes(fallback?.mode) ? fallback.mode : DEFAULT_DARK_CONFIG.mode,
     surface,
-    bgHex: normalizeHexColor(raw?.bgHex,
-      inheritColors ? normalizeHexColor(fallback?.bgHex, preset.bgHex) : preset.bgHex),
-    fgHex: normalizeHexColor(raw?.fgHex,
-      inheritColors ? normalizeHexColor(fallback?.fgHex, preset.fgHex) : preset.fgHex),
+    bgHex: normalizeHexColor(raw?.bgHex, fbBg),
+    fgHex: normalizeHexColor(raw?.fgHex, fbFg),
+    brightness: normalizeSlider(raw?.brightness, 50, 150, normalizeSlider(fallback?.brightness, 50, 150, 100)),
+    contrast: normalizeSlider(raw?.contrast, 50, 150, normalizeSlider(fallback?.contrast, 50, 150, 100)),
+    sepia: normalizeSlider(raw?.sepia, 0, 100, normalizeSlider(fallback?.sepia, 0, 100, 0)),
+    grayscale: normalizeSlider(raw?.grayscale, 0, 100, normalizeSlider(fallback?.grayscale, 0, 100, 0)),
+    imageBrightness: normalizeSlider(raw?.imageBrightness, 50, 100, normalizeSlider(fallback?.imageBrightness, 50, 100, 92)),
+    autoSkipDark: typeof raw?.autoSkipDark === "boolean" ? raw.autoSkipDark
+      : typeof fallback?.autoSkipDark === "boolean" ? fallback.autoSkipDark : DEFAULT_DARK_CONFIG.autoSkipDark,
   };
-  for (const [key, [min, max]] of Object.entries(SLIDER_RANGES)) {
-    config[key] = normalizeSlider(raw?.[key], min, max,
-      normalizeSlider(fallback?.[key], min, max, DEFAULT_DARK_CONFIG[key]));
-  }
-  config.autoSkipDark = typeof raw?.autoSkipDark === "boolean" ? raw.autoSkipDark
-    : typeof fallback?.autoSkipDark === "boolean" ? fallback.autoSkipDark : DEFAULT_DARK_CONFIG.autoSkipDark;
-  return config;
+  return markNormalized(config);
 }
 
 export function serializeStealthDarkConfig(config, revision = 1) {
   if (config?.mode !== "dynamic" && config?.mode !== "filter") {
     return "";
   }
-  const normalized = normalizeDarkConfig(config);
+  const normalized = config[NORMALIZED_TAG] === true ? config : normalizeDarkConfig(config);
   return "v1:" + [
     normalized.mode === "dynamic" ? 1 : 2, Number(normalized.autoSkipDark),
     normalized.bgHex.slice(1), normalized.fgHex.slice(1),
@@ -90,10 +125,24 @@ export function serializeStealthDarkConfig(config, revision = 1) {
 }
 
 export function canonicalizeSiteKey(input) {
-  if (typeof input !== "string" || !input.trim()) {
+  if (typeof input !== "string") {
     return null;
   }
-  let address = input.trim();
+  const len = input.length;
+  if (len === 0) {
+    return null;
+  }
+  if (len <= 253 && FAST_DOMAIN_HOST.test(input) && !input.includes("--")) {
+    return input;
+  }
+  const address0 = input.trim();
+  if (!address0) {
+    return null;
+  }
+  if (address0.length <= 253 && FAST_DOMAIN_HOST.test(address0) && !address0.includes("--")) {
+    return address0;
+  }
+  let address = address0;
   if (!/^https?:\/\//i.test(address)) {
     const barePort = /^(?:[^:/?#@]+\.[^:/?#@]*|localhost):\d+(?:[/?#]|$)/i;
     if ((/^[a-z][a-z\d+.-]*:/i.test(address) && !barePort.test(address)) ||
@@ -110,9 +159,18 @@ export function canonicalizeSiteKey(input) {
 }
 
 export function resolveEffectiveDarkConfig({ profileDefault, brandDefault, siteRule } = {}) {
-  let config = normalizeDarkConfig(profileDefault);
   const hasBrandDefault = brandDefault != null;
   const hasSiteRule = siteRule != null;
+  if (!hasBrandDefault && !hasSiteRule && profileDefault &&
+      (profileDefault === DEFAULT_DARK_CONFIG || profileDefault[NORMALIZED_TAG] === true)) {
+    return {
+      config: normalizeDarkConfig(profileDefault),
+      source: "profile",
+      hasSiteRule: false,
+      hasBrandDefault: false,
+    };
+  }
+  let config = normalizeDarkConfig(profileDefault);
   if (hasBrandDefault) {
     config = normalizeDarkConfig(brandDefault, config);
   }

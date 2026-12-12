@@ -183,24 +183,32 @@ export class BrandAgentNetworkObserver {
     return { ...found, info };
   }
 
+  _hasTrackedTabs() {
+    return this.registry.sessions.size > 0 || this.registry.poolTabs.size > 0;
+  }
+
   onHttpModifyRequest(subject) {
     const channel = this._asInterface(subject, typeof Ci !== "undefined" ? Ci?.nsIChannel : null);
     if (!channel) {
       return;
     }
-    const found = this.findTabForChannel(channel);
     const info = channel.loadInfo;
     const policyType = numberOrZero(info?.externalContentPolicyType);
     const isDoc = policyType === TYPE_DOCUMENT;
     const isSubdoc = policyType === TYPE_SUBDOCUMENT;
-    const url = channel.URI?.spec ?? "";
-    const key = channelCorrelationKey(channel);
-    const httpChan = this._asInterface(channel, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null) ?? channel;
+    const hasTracked = this._hasTrackedTabs();
+    if (!hasTracked && !isDoc && !isSubdoc) {
+      return;
+    }
     const allowed = typeof this.policyEnforcer?.mayLoadDocument === "function"
       ? this.policyEnforcer.mayLoadDocument(channel.URI, info)
       : true;
+    const found = hasTracked ? this.findTabForChannel(channel) : null;
     if (!allowed) {
       if (found) {
+        const url = channel.URI?.spec ?? "";
+        const key = channelCorrelationKey(channel);
+        const httpChan = this._asInterface(channel, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null) ?? channel;
         const stage = isSubdoc ? "subframe" : "document";
         const attribution = formatBlockAttribution({ url, stage });
         found.record.network?.recordBlocked({
@@ -223,6 +231,9 @@ export class BrandAgentNetworkObserver {
     if (!found) {
       return;
     }
+    const url = channel.URI?.spec ?? "";
+    const key = channelCorrelationKey(channel);
+    const httpChan = this._asInterface(channel, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null) ?? channel;
     if (found.session?.overrides?.acceptLanguage && typeof httpChan?.setRequestHeader === "function") {
       try {
         httpChan.setRequestHeader("Accept-Language", found.session.overrides.acceptLanguage, false);
@@ -439,6 +450,9 @@ export class BrandAgentNetworkObserver {
   }
 
   onHttpExamineResponse(subject) {
+    if (!this._hasTrackedTabs()) {
+      return;
+    }
     const httpChan = this._asInterface(subject, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null);
     if (!httpChan) {
       return;
@@ -521,6 +535,9 @@ export class BrandAgentNetworkObserver {
   }
 
   onHttpStopRequest(subject) {
+    if (!this._hasTrackedTabs()) {
+      return;
+    }
     const channel = this._asInterface(subject, typeof Ci !== "undefined" ? Ci?.nsIChannel : null);
     if (!channel) {
       return;

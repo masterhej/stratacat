@@ -185,7 +185,6 @@ export const BrandAgentManager = {
       await BrandCatalog.init();
       this._registerActor();
       policyEnforcer.registerNavigationPolicy();
-      await BrandAgentFileBroker.init();
       BrandAgentFileBroker.setLeaseValidator((ownerId, epoch) => this.isLeaseCurrent(ownerId, epoch));
       this._unregisterStatusProvider = BrandCatalog.registerStatusProvider?.(uuid => sessionService.statusForBrand(uuid)) ?? null;
       this._unsubscribeCatalog = BrandCatalog.subscribe?.(topic => { if (topic === "brands") sessionService.handleBrandsCatalogUpdate(); }) ?? null;
@@ -200,9 +199,11 @@ export const BrandAgentManager = {
         this.attachWindow(win);
         sessionService.sweepStrayAgentTabs(win);
       }
-      await artifactsService.initDownloadsObserver().catch(console.error);
-      await sessionService.loadRecoveredSessions().catch(console.error);
-      await cookiePersistence.restoreAllPersistedSessionCookies().catch(console.error);
+      await Promise.all([
+        BrandAgentFileBroker.init(),
+        sessionService.loadRecoveredSessions().catch(console.error),
+        cookiePersistence.restoreAllPersistedSessionCookies().catch(console.error),
+      ]);
       sessionService.scheduleDailyCatalogBackup();
       this._initialized = true;
       sessionService.setInitialized(true);

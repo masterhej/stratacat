@@ -317,6 +317,29 @@ export class BrandWindowController {
     this.initHandoffObservers();
     this.listen(window, "unload", () => this.destroy(), { once: true });
     this.listen(window, "SSWindowStateReady", () => this.restoreSessionBrand());
+    let brandsDirtyDuringInit = false;
+    let statusDirtyDuringInit = false;
+    let libraryDirtyDuringInit = false;
+    this.unsubscribe = this.backend.subscribe?.(kind => {
+      if (!this.rail) {
+        if (kind === "status") {
+          statusDirtyDuringInit = true;
+        } else if (kind === "library") {
+          libraryDirtyDuringInit = true;
+        } else {
+          brandsDirtyDuringInit = true;
+        }
+        return;
+      }
+      if (kind === "status") {
+        this.queueStatus();
+        this.drawer.onAgentStatusChanged();
+      } else if (kind === "library") {
+        this.drawer.refresh();
+      } else {
+        this.run(() => this.refreshBrands());
+      }
+    });
     await Promise.all([this.refreshBrands(), SessionStore.promiseInitialized]);
     if (this.destroyed) {
       return;
@@ -360,7 +383,15 @@ export class BrandWindowController {
     this.mountImageSearchMenu();
 
     this.titleObserver = new window.MutationObserver(() => this.updateTitle());
-    this.titleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+    const titleElement = Array.from(document.head?.children ?? []).find(
+      child => (child.localName ?? child.tagName ?? "").toLowerCase() === "title",
+    );
+    if (titleElement) {
+      this.titleObserver.observe(titleElement, { childList: true, subtree: true, characterData: true });
+      this.titleObserver.observe(document.head, { childList: true });
+    } else if (document.head) {
+      this.titleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+    }
     this.observeUserContext();
 
     for (const name of ["TabOpen", "TabClose", "TabSelect", "TabShow",
@@ -434,18 +465,17 @@ export class BrandWindowController {
     window.getComputedStyle(root).getPropertyValue("--brandbrowser-accent");
     root.setAttribute("brandbrowser-ready", "");
 
-    this.unsubscribe = this.backend.subscribe?.(kind => {
-      if (kind === "status") {
+    if (brandsDirtyDuringInit) {
+      await this.refreshBrands();
+    } else {
+      if (statusDirtyDuringInit) {
         this.queueStatus();
         this.drawer.onAgentStatusChanged();
-      } else if (kind === "library") {
-        this.drawer.refresh();
-      } else {
-        this.run(() => this.refreshBrands());
       }
-    });
-    // Re-read after subscribing to cover changes during startup.
-    await this.refreshBrands();
+      if (libraryDirtyDuringInit) {
+        this.drawer.refresh();
+      }
+    }
   }
 
   mountStylesheet() {
@@ -792,7 +822,11 @@ export class BrandWindowController {
   }
 
   get availableBrands() {
-    return this.brands.filter(brand => !brand.archived);
+    if (this._availableBrandsSource !== this.brands) {
+      this._availableBrandsSource = this.brands;
+      this._availableBrandsCache = this.brands.filter(brand => !brand.archived);
+    }
+    return this._availableBrandsCache;
   }
 
   get activeBrand() {
@@ -851,6 +885,7 @@ export class BrandWindowController {
       this.applyTabFilter();
       this.ensureSelectedTab();
       this.renderChrome();
+      this.rail.updateStatus();
       this.drawer.refresh();
     }
   }
@@ -901,10 +936,11 @@ export class BrandWindowController {
     return this.contexts.get(Number(tab?.getAttribute("usercontextid"))) ?? null;
   }
 
-  isExtensionTab(tab, uri = tab?.linkedBrowser?.currentURI) {
+  isExtensionTab(tab, uri) {
     if (!tab || tab.closing || Number(tab.getAttribute("usercontextid")) > 0) {
       return false;
     }
+    uri ??= tab.linkedBrowser?.currentURI;
     let extension = uri?.scheme === "moz-extension" || Boolean(uri?.spec?.startsWith("moz-extension:"));
     if (!extension && !this.navigatedDefaultTabs.has(tab) &&
         (!uri?.spec || uri.spec === "about:blank")) {
@@ -918,9 +954,11 @@ export class BrandWindowController {
         }
       }
     }
-    if (extension && tab.getAttribute(EXTENSION_TAB) !== "true") {
-      tab.setAttribute(EXTENSION_TAB, "true");
-    } else if (!extension) {
+    if (extension) {
+      if (tab.getAttribute(EXTENSION_TAB) !== "true") {
+        tab.setAttribute(EXTENSION_TAB, "true");
+      }
+    } else if (tab.hasAttribute(EXTENSION_TAB)) {
       tab.removeAttribute(EXTENSION_TAB);
     }
     return extension;
@@ -931,19 +969,28 @@ export class BrandWindowController {
   }
 
   isVisibleInBrand(tab, uuid = this.active_brand_uuid, uri) {
-    if (tab?.getAttribute?.(AGENT_EPHEMERAL) === "1" &&
-        tab?.getAttribute?.(AGENT_HANDOFF) !== "1") {
+    if (!tab || tab.closing) {
       return false;
     }
+    if (tab.getAttribute?.(AGENT_EPHEMERAL) === "1" &&
+        tab.getAttribute?.(AGENT_HANDOFF) !== "1") {
+      return false;
+    }
+    const ctxId = Number(tab.getAttribute("usercontextid"));
+    if (ctxId > 0) {
+      return (this.contexts.get(ctxId) ?? null) === uuid;
+    }
     const extension = this.isExtensionTab(tab, uri);
-    return this.belongsTo(tab, uuid) || (uuid !== null && extension);
+    return uuid === null || extension;
   }
 
   filterTab(tab, uri) {
     const visible = this.isVisibleInBrand(tab, this.active_brand_uuid, uri);
     if (visible) {
-      tab.removeAttribute(HIDDEN);
-    } else {
+      if (tab.hasAttribute(HIDDEN)) {
+        tab.removeAttribute(HIDDEN);
+      }
+    } else if (tab.getAttribute(HIDDEN) !== "true") {
       tab.setAttribute(HIDDEN, "true");
     }
     return visible;
@@ -1246,7 +1293,6 @@ export class BrandWindowController {
     if (this.destroyed || !this.curtain || this.curtain.hidden || this.curtainFrame) {
       return;
     }
-    let paintedTab = null;
     const checkFrame = frameTime => {
       this.curtainFrame = 0;
       if (this.destroyed) {
@@ -1268,10 +1314,9 @@ export class BrandWindowController {
       const panel = panels?.children?.[panels.selectedIndex];
       const ready = panel?.id === tab.linkedPanel &&
         (!browser.isRemoteBrowser || browser.hasLayers);
-      if (ready && paintedTab === tab) {
+      if (ready) {
         this.hideCurtain();
       } else {
-        paintedTab = ready ? tab : null;
         this.curtainFrame = this.window.requestAnimationFrame(checkFrame);
       }
     };

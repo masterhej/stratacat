@@ -20,11 +20,11 @@ export class BrandAgentChild extends JSWindowActorChild {
   constructor() {
     super();
     this._timers = { setTimeout, clearTimeout };
-    this.refStore = new AgentRefStore(this);
-    this.consoleObserver = new AgentConsoleObserver(this);
-    this.domSnapshotAndExtract = new AgentDomSnapshotAndExtract(this, this.refStore);
-    this.inputSynthesizer = new AgentInputSynthesizer(this, this.refStore);
-    this.evalAndSecrets = new AgentEvalAndSecrets(this, this.refStore, this.domSnapshotAndExtract);
+    this._refStore = null;
+    this._consoleObserver = null;
+    this._domSnapshotAndExtract = null;
+    this._inputSynthesizer = null;
+    this._evalAndSecrets = null;
     this._heldMouseButtons = 0;
     this._heldModifierKeys = new Set();
     this._lastMouseX = null;
@@ -32,6 +32,17 @@ export class BrandAgentChild extends JSWindowActorChild {
     this._tip = null;
     this._pickerObserver = null;
   }
+
+  get refStore() { return (this._refStore ??= new AgentRefStore(this)); }
+  set refStore(v) { this._refStore = v; }
+  get consoleObserver() { return (this._consoleObserver ??= new AgentConsoleObserver(this)); }
+  set consoleObserver(v) { this._consoleObserver = v; }
+  get domSnapshotAndExtract() { return (this._domSnapshotAndExtract ??= new AgentDomSnapshotAndExtract(this, this.refStore)); }
+  set domSnapshotAndExtract(v) { this._domSnapshotAndExtract = v; }
+  get inputSynthesizer() { return (this._inputSynthesizer ??= new AgentInputSynthesizer(this, this.refStore)); }
+  set inputSynthesizer(v) { this._inputSynthesizer = v; }
+  get evalAndSecrets() { return (this._evalAndSecrets ??= new AgentEvalAndSecrets(this, this.refStore, this.domSnapshotAndExtract)); }
+  set evalAndSecrets(v) { this._evalAndSecrets = v; }
 
   get win() { return this.contentWindow ?? this.document?.defaultView ?? null; }
   get document() { return this.contentWindow?.document ?? super.document ?? null; }
@@ -53,11 +64,14 @@ export class BrandAgentChild extends JSWindowActorChild {
   set _leaseEpoch(v) { this.refStore.leaseEpoch = v; }
 
   handleEvent(event) {
+    const owner = numberOrZero(this.browsingContext?.top?.agentJobOwnerId);
+    if (!owner) {
+      return;
+    }
     registerContentPolicy();
     this._ensureConsoleCapture();
     if (event?.type === "DOMContentLoaded" && this.browsingContext &&
-        this.browsingContext === this.browsingContext.top &&
-        numberOrZero(this.browsingContext.agentJobOwnerId) > 0) {
+        this.browsingContext === this.browsingContext.top) {
       try {
         this.sendAsyncMessage("BrandAgent:DOMContentLoaded", {
           url: this.win?.document?.location?.href ?? "",
@@ -175,9 +189,9 @@ export class BrandAgentChild extends JSWindowActorChild {
   fillSecretValue(args) { return this.evalAndSecrets.fillSecretValue(args); }
 
   didDestroy() {
-    try { this.domSnapshotAndExtract.abortAllFetches(); } catch {}
-    try { this.inputSynthesizer.dispose(); } catch {}
-    try { this.consoleObserver.dispose(); } catch {}
-    try { this.refStore.dispose(); } catch {}
+    try { this._domSnapshotAndExtract?.abortAllFetches(); } catch {}
+    try { this._inputSynthesizer?.dispose(); } catch {}
+    try { this._consoleObserver?.dispose(); } catch {}
+    try { this._refStore?.dispose(); } catch {}
   }
 }

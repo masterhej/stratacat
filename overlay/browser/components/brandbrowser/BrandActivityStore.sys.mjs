@@ -1,5 +1,4 @@
 import { Sqlite } from "resource://gre/modules/Sqlite.sys.mjs";
-import { Downloads } from "resource://gre/modules/Downloads.sys.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import {
   ACTIVITY_DDL,
@@ -10,12 +9,29 @@ import {
   sanitizeUrl,
 } from "resource:///modules/brandbrowser/core/BrandUrlSanitizer.mjs";
 
+const lazy = {};
+if (
+  typeof ChromeUtils !== "undefined" &&
+  typeof ChromeUtils.defineESModuleGetters === "function"
+) {
+  ChromeUtils.defineESModuleGetters(lazy, {
+    Downloads: "resource://gre/modules/Downloads.sys.mjs",
+  });
+}
+
 export const MAX_OPEN_ACTIVITY_DATABASES = 4;
 
 const ACTIVITY_DIRECTORY = "activity";
 const VISIT_DEDUP_WINDOW_MS = 5000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+let textEncoder = null;
+
+function execCached(db, sql, params) {
+  return typeof db.executeCached === "function"
+    ? db.executeCached(sql, params)
+    : db.execute(sql, params);
+}
 
 function rowValue(row, name) {
   try {
@@ -60,7 +76,7 @@ function urlHash(url) {
   const hash = Cc["@mozilla.org/security/hash;1"].createInstance(
     Ci.nsICryptoHash,
   );
-  const bytes = new TextEncoder().encode(url);
+  const bytes = (textEncoder ??= new TextEncoder()).encode(url);
   hash.init(Ci.nsICryptoHash.SHA256);
   hash.update(bytes, bytes.length);
   return Array.from(hash.finish(false), (c) =>
@@ -111,6 +127,7 @@ export const BrandActivityStore = {
   _attachedWindows: new WeakSet(),
   _downloadList: null,
   _downloadView: null,
+  _downloadInitPromise: null,
   _recordedDownloads: new WeakSet(),
 
   async init() {
@@ -124,7 +141,9 @@ export const BrandActivityStore = {
     await BrandCatalog.init();
     this._attachExistingWindows();
     Services.obs.addObserver(this, "domwindowopened");
-    await this._startDownloadObservation();
+    this._downloadInitPromise = this._startDownloadObservation().catch((ex) =>
+      console.error("BrandActivityStore: download observation failed", ex),
+    );
   },
 
   QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
@@ -227,7 +246,11 @@ export const BrandActivityStore = {
       onDownloadChanged: (download) =>
         this._maybeRecordCompletedDownload(download),
     };
-    this._downloadList = await Downloads.getList(Downloads.ALL);
+    const downloadsApi = lazy.Downloads ?? (typeof Downloads !== "undefined" ? Downloads : null);
+    if (!downloadsApi) {
+      return;
+    }
+    this._downloadList = await downloadsApi.getList(downloadsApi.ALL);
     await Promise.resolve(this._downloadList.addView(this._downloadView));
   },
 
@@ -340,24 +363,26 @@ export const BrandActivityStore = {
         });
         db = await Sqlite.openConnection({ path });
         try {
-          await db.execute("PRAGMA journal_mode=WAL");
-          await db.execute("PRAGMA synchronous=NORMAL");
-          await db.execute("PRAGMA wal_autocheckpoint=64");
-          await db.execute("PRAGMA journal_size_limit=2097152");
-          await db.executeTransaction(async () => {
-            const [row] = await db.execute("PRAGMA user_version");
-            const version = row.getResultByName("user_version");
-            const migrate = version === 0 && (await db.tableExists("visits"));
-            const ddl = migrate ? ACTIVITY_MIGRATION_0_TO_1 + ACTIVITY_DDL : ACTIVITY_DDL;
-            for (const sql of ddl.split(";")
-              .map((s) => s.trim())
-              .filter(Boolean)) {
-              await db.execute(sql);
-            }
-            if (version === 0) {
+          const [, , , , [row]] = await Promise.all([
+            db.execute("PRAGMA journal_mode=WAL"),
+            db.execute("PRAGMA synchronous=NORMAL"),
+            db.execute("PRAGMA wal_autocheckpoint=64"),
+            db.execute("PRAGMA journal_size_limit=2097152"),
+            db.execute("PRAGMA user_version"),
+          ]);
+          const version = row.getResultByName("user_version");
+          if (version < 1) {
+            await db.executeTransaction(async () => {
+              const migrate = version === 0 && (await db.tableExists("visits"));
+              const ddl = migrate ? ACTIVITY_MIGRATION_0_TO_1 + ACTIVITY_DDL : ACTIVITY_DDL;
+              for (const sql of ddl.split(";")
+                .map((s) => s.trim())
+                .filter(Boolean)) {
+                await db.execute(sql);
+              }
               await db.execute("PRAGMA user_version = 1");
-            }
-          });
+            });
+          }
         } catch (error) {
           await db.close();
           throw error;
@@ -400,7 +425,8 @@ export const BrandActivityStore = {
           Math.abs(time - last.time) < VISIT_DEDUP_WINDOW_MS) {
         return false;
       }
-      await db.execute(
+      await execCached(
+        db,
         `INSERT INTO visits
       (brand_id,user_context_id,url_hash,sanitized_url,title,restorable,visited_at)
       VALUES(:uuid,:userContextId,:hash,:url,:title,:restorable,:time)`,
@@ -425,7 +451,8 @@ export const BrandActivityStore = {
 
   searchHistory(uuid, query = "", limit = 100, { restorableOnly = false } = {}) {
     return this._withDatabase(uuid, async (db) => {
-      const rows = await db.execute(
+      const rows = await execCached(
+        db,
         `SELECT * FROM visits
         WHERE (:restorableOnly = 0 OR restorable = 1)
         AND (sanitized_url LIKE :pattern ESCAPE '\\' OR title LIKE :pattern ESCAPE '\\')
@@ -455,7 +482,8 @@ export const BrandActivityStore = {
     }
     const origin = prePathFor(prePath);
     return this._withDatabase(brand.uuid, async (db) => {
-      const rows = await db.execute(
+      const rows = await execCached(
+        db,
         `SELECT * FROM visits WHERE sanitized_url=:origin OR
         substr(sanitized_url,1,length(:origin)+1)=:origin||'/' ORDER BY visited_at DESC,id DESC LIMIT 1`,
         { origin },
@@ -466,7 +494,8 @@ export const BrandActivityStore = {
 
   listDownloads(uuid, limit = 200) {
     return this._withDatabase(uuid, async (db) => {
-      const rows = await db.execute(
+      const rows = await execCached(
+        db,
         "SELECT * FROM downloads ORDER BY ended_at DESC LIMIT :limit",
         { limit: normalizeLimit(limit) },
       );
@@ -501,6 +530,10 @@ export const BrandActivityStore = {
     } catch (ex) {}
     for (let window of Services.wm.getEnumerator("navigator:browser")) {
       this.detachWindow(window);
+    }
+    if (this._downloadInitPromise) {
+      await this._downloadInitPromise.catch(() => {});
+      this._downloadInitPromise = null;
     }
     if (this._downloadList && this._downloadView) {
       try {

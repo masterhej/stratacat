@@ -391,3 +391,43 @@ test("BrandTunnelManager ignores non-HTTP notification subjects before QueryInte
   tunnel.observe(channel, "http-on-opening-request");
   assert.equal(queried, true);
 });
+
+test("BrandAgentChild skips helper instantiation and content policy registration on non-agent pages", () => {
+  let policyRegistered = false;
+  let helperImported = false;
+  const actorUrl = new URL("actors/BrandAgentChild.sys.mjs", component);
+  const raw = readFileSync(actorUrl, "utf8");
+  const stripped = raw
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^export\s+\{[^}]*\};?\s*$/gm, "")
+    .replace(/^export\s+class\s+/m, "class ");
+  const sandbox = {
+    JSWindowActorChild: class {},
+    BrandAgentChildRefStore: class { constructor() { helperImported = true; } },
+    BrandAgentChildConsoleObserver: class { constructor() { helperImported = true; } },
+    BrandAgentChildDomSnapshotAndExtract: class { constructor() { helperImported = true; } },
+    BrandAgentChildInputSynthesizer: class { constructor() { helperImported = true; } },
+    BrandAgentChildEvalAndSecrets: class { constructor() { helperImported = true; } },
+    numberOrZero: value => (Number.isFinite(Number(value ?? 0)) ? Number(value ?? 0) : 0),
+    ChromeUtils: { generateQI: () => () => {} },
+    Components: {
+      ID: id => id,
+      manager: { QueryInterface: () => ({ registerFactory() { policyRegistered = true; } }) },
+    },
+    Cc: { "@mozilla.org/categorymanager;1": { getService: () => ({ addCategoryEntry() { policyRegistered = true; } }) } },
+    Ci: { nsIComponentRegistrar: {}, nsICategoryManager: {}, nsIContentPolicy: { ACCEPT: 1, REJECT_OTHER: -4 } },
+    Services: { cpmm: { sharedData: { get: () => null } } },
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  const BrandAgentChild = vm.runInNewContext(`${stripped}\nBrandAgentChild;`, sandbox, { filename: actorUrl.pathname });
+  const child = new BrandAgentChild();
+  child.browsingContext = { id: 10, top: { id: 10, agentJobOwnerId: 0 } };
+  child.handleEvent({ type: "DOMWindowCreated" });
+  child.handleEvent({ type: "DOMContentLoaded" });
+  assert.equal(helperImported, false);
+  assert.equal(policyRegistered, false);
+  child.didDestroy();
+  assert.equal(helperImported, false);
+});

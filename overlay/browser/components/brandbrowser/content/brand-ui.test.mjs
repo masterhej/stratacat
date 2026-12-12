@@ -5025,3 +5025,36 @@ test("Agent server caps clients, expires unauthenticated clients, and cleans up 
   assert.equal(server._clients.size, 31);
   assert.equal(timers.size, 29);
 });
+
+test("rail switches active selection in place and rebuilds only on structural changes", async t => {
+  const { controller } = await setupController({
+    brands: [
+      { uuid: "brand-a", name: "Alpha", userContextId: 1, accent: "#7c5cff", pinned: true },
+      { uuid: "brand-b", name: "Beta", userContextId: 2, accent: "#00c2ff", pinned: true },
+    ],
+  });
+  t.after(() => controller.destroy());
+
+  const btnA = controller.rail.buttonsByUuid.get("brand-a");
+  const btnB = controller.rail.buttonsByUuid.get("brand-b");
+  assert.ok(btnA && btnB);
+  assert.equal(btnA.getAttribute("aria-current"), "true");
+  assert.equal(btnB.getAttribute("aria-current"), null);
+
+  // Switching brands must reuse existing rail button DOM nodes instead of rebuilding.
+  assert.equal(controller.switchBrand("brand-b"), true);
+  assert.equal(controller.rail.buttonsByUuid.get("brand-a"), btnA);
+  assert.equal(controller.rail.buttonsByUuid.get("brand-b"), btnB);
+  assert.equal(btnA.getAttribute("aria-current"), null);
+  assert.equal(btnB.getAttribute("aria-current"), "true");
+
+  // Mutating a rendered presentation property must trigger a clean structural rebuild.
+  controller.brands = controller.brands.map(b =>
+    b.uuid === "brand-b" ? { ...b, name: "Beta Renamed" } : b
+  );
+  controller.rail.render();
+  const rebuiltB = controller.rail.buttonsByUuid.get("brand-b");
+  assert.notEqual(rebuiltB, btnB);
+  assert.equal(rebuiltB.getAttribute("aria-current"), "true");
+  assert.equal(rebuiltB.getAttribute("aria-label"), "Beta Renamed");
+});

@@ -6,19 +6,24 @@ import {
   BrandBackendAdapter,
   BrandCatalog,
 } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
-import { BrandBookmarks } from "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs";
-import { BrandActivityStore } from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
 import { BrandDarkModeService } from "resource:///modules/brandbrowser/BrandDarkModeService.sys.mjs";
-import { BrandDeletionService } from "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs";
 import { BrandFileGuard } from "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs";
-import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
-import { BrandTabUnloader } from "resource:///modules/brandbrowser/BrandTabUnloader.sys.mjs";
 import { BrandTunnelManager } from "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
   BuiltInThemes: "resource:///modules/BuiltInThemes.sys.mjs",
+  BrandActivityStore:
+    "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs",
+  BrandBookmarks:
+    "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs",
+  BrandDeletionService:
+    "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs",
+  BrandRouter:
+    "resource:///modules/brandbrowser/BrandRouter.sys.mjs",
+  BrandTabUnloader:
+    "resource:///modules/brandbrowser/BrandTabUnloader.sys.mjs",
   BrandUrlbarProvider:
     "resource:///modules/brandbrowser/BrandUrlbarProvider.sys.mjs",
   BrandWindowController:
@@ -115,7 +120,13 @@ export const BrandBrowserGlue = {
   },
   async _init() {
     this._registerAboutAgentsModule();
-    this._migrateLegacyPrefs();
+    const legacyMigratedPref = "stratacat.legacyPrefsMigrated";
+    if (!Services.prefs.getBoolPref(legacyMigratedPref, false)) {
+      this._migrateLegacyPrefs();
+      if (!Services.prefs.prefIsLocked(legacyMigratedPref)) {
+        Services.prefs.setBoolPref(legacyMigratedPref, true);
+      }
+    }
     const branch = Services.prefs.getDefaultBranch("");
     if (!Services.prefs.prefIsLocked("stratacat.agent.enabled")) {
       branch.setBoolPref("stratacat.agent.enabled", false);
@@ -166,25 +177,36 @@ export const BrandBrowserGlue = {
         console.error(`BrandBrowserGlue: ${label} initialization failed`, ex);
       }
     };
-    BrandBookmarks.armBrowserPlacesWait();
+    lazy.BrandBookmarks.armBrowserPlacesWait();
     await Promise.all([
       attempt("BrandCatalog", () => BrandCatalog.init()),
       attempt("BrandDarkModeService", () => BrandDarkModeService.init()),
     ]);
-    await attempt("BrandBookmarks", () => BrandBookmarks.init());
-    await attempt("BrandRouter", () => BrandRouter.init());
-    await attempt("BrandDeletionService", () => BrandDeletionService.init());
-    await attempt("BrandActivityStore", () => BrandActivityStore.init());
-    await attempt("BrandTunnelManager", () => BrandTunnelManager.init());
-    await attempt("BrandTabUnloader", () => BrandTabUnloader.init());
-    await attempt("BrandAgentManager", () => lazy.BrandAgentManager.init());
-    await attempt("BrandAgentServer", () => lazy.BrandAgentServer.init());
-    await attempt("BrandUrlbarProvider", () => {
-      this._provider = lazy.BrandUrlbarProvider;
-      this._provider.register();
-    });
+    await Promise.all([
+      attempt("BrandBookmarks", () => lazy.BrandBookmarks.init()),
+      attempt("BrandRouter", () => lazy.BrandRouter.init()),
+      attempt("BrandDeletionService", () => lazy.BrandDeletionService.init()),
+      attempt("BrandActivityStore", () => lazy.BrandActivityStore.init()),
+      attempt("BrandTunnelManager", () => BrandTunnelManager.init()),
+      attempt("BrandTabUnloader", () => lazy.BrandTabUnloader.init()),
+      attempt("BrandAgentManager", () => lazy.BrandAgentManager.init()).then(() =>
+        attempt("BrandAgentServer", () => lazy.BrandAgentServer.init()),
+      ),
+    ]);
     if (!this._shuttingDown && lazy.AddonManager.isReady) {
       await this._ensureDefaultThemeOnce();
+    }
+  },
+  _ensureUrlbarProvider() {
+    if (this._provider || this._shuttingDown) {
+      return;
+    }
+    try {
+      this._provider = lazy.BrandUrlbarProvider;
+      this._provider.register();
+    } catch (ex) {
+      this._provider = null;
+      console.error("BrandBrowserGlue: BrandUrlbarProvider initialization failed", ex);
     }
   },
   _registerAboutAgentsModule() {
@@ -421,18 +443,30 @@ export const BrandBrowserGlue = {
     const defaultThemeId = "default-theme@mozilla.org";
     const stratacatThemeId = "stratacat@cyberfracture.com";
     const initializedPref = "stratacat.themeInitialized";
+    const legacyCleanedPref = "stratacat.legacyThemeCleaned";
     const prefs = Services.prefs;
-    await lazy.AddonManager.readyPromise;
     const activeThemeId = prefs.getStringPref(
       "extensions.activeThemeID",
       defaultThemeId,
     );
     const initialized = prefs.getBoolPref(initializedPref, false);
     if (
-      activeThemeId === removedThemeId ||
+      initialized &&
+      activeThemeId !== removedThemeId &&
+      prefs.getBoolPref(legacyCleanedPref, false)
+    ) {
+      return;
+    }
+    await lazy.AddonManager.readyPromise;
+    const currentActiveThemeId = prefs.getStringPref(
+      "extensions.activeThemeID",
+      defaultThemeId,
+    );
+    if (
+      currentActiveThemeId === removedThemeId ||
       (!initialized &&
-        (activeThemeId === defaultThemeId ||
-          activeThemeId === stratacatThemeId))
+        (currentActiveThemeId === defaultThemeId ||
+          currentActiveThemeId === stratacatThemeId))
     ) {
       let theme = await lazy.AddonManager.getAddonByID(stratacatThemeId);
       if (!theme) {
@@ -445,7 +479,7 @@ export const BrandBrowserGlue = {
           await theme.enable();
         }
         const resolvedId = theme.id ??
-          (activeThemeId === removedThemeId ? defaultThemeId : stratacatThemeId);
+          (currentActiveThemeId === removedThemeId ? defaultThemeId : stratacatThemeId);
         if (prefs.getStringPref("extensions.activeThemeID", "") !== resolvedId) {
           prefs.setStringPref("extensions.activeThemeID", resolvedId);
         }
@@ -457,15 +491,25 @@ export const BrandBrowserGlue = {
       prefs.setBoolPref(initializedPref, true);
     }
     const removedTheme = await lazy.AddonManager.getAddonByID(removedThemeId);
+    let legacyRemovedOrAbsent = !removedTheme;
     if (
-      removedTheme && !(activeThemeId === removedThemeId && prefs.prefIsLocked("extensions.activeThemeID")) &&
+      removedTheme && !(currentActiveThemeId === removedThemeId && prefs.prefIsLocked("extensions.activeThemeID")) &&
       (removedTheme.permissions & lazy.AddonManager.PERM_CAN_UNINSTALL)
     ) {
       try {
         await removedTheme.uninstall();
+        legacyRemovedOrAbsent = true;
       } catch (ex) {
         console.error("BrandBrowserGlue: failed to uninstall legacy theme", ex);
       }
+    }
+    if (
+      legacyRemovedOrAbsent &&
+      prefs.getBoolPref(initializedPref, false) &&
+      prefs.getStringPref("extensions.activeThemeID", defaultThemeId) !== removedThemeId &&
+      !prefs.prefIsLocked(legacyCleanedPref)
+    ) {
+      prefs.setBoolPref(legacyCleanedPref, true);
     }
   },
   observe(win, topic) {
@@ -488,24 +532,29 @@ export const BrandBrowserGlue = {
             return null;
           }
           if (win.document) {
+            this._ensureUrlbarProvider();
             await this._ensureDefaultThemeOnce();
           }
           if (this._shuttingDown || win.closed) {
             return null;
           }
-          BrandRouter.attachWindow(win);
+          lazy.BrandRouter.attachWindow(win);
           BrandDarkModeService.attachWindow(win);
-          BrandActivityStore.attachWindow(win);
-          BrandTabUnloader.attachWindow(win);
+          lazy.BrandActivityStore.attachWindow(win);
+          lazy.BrandTabUnloader.attachWindow(win);
           const controller = await lazy.BrandWindowController.attach(win, BrandBackendAdapter);
           if (controller && !win.closed) {
+            let lastNotifiedBrandUuid = Symbol("unset");
             const refreshBookmarks = () => {
               if (controller.destroyed || win.closed) {
                 return;
               }
-              BrandBackendAdapter.onBrandSwitched(
-                win, BrandBookmarks.getActiveBrandUuidForWindow(win)
-              ).catch(console.error);
+              const nextBrandUuid = lazy.BrandBookmarks.getActiveBrandUuidForWindow(win);
+              if (nextBrandUuid === lastNotifiedBrandUuid) {
+                return;
+              }
+              lastNotifiedBrandUuid = nextBrandUuid;
+              BrandBackendAdapter.onBrandSwitched(win, nextBrandUuid).catch(console.error);
             };
             // TabSelect fires inside switchBrand, before the controller commits the UUID.
             controller.listen(win.gBrowser.tabContainer, "TabSelect", () =>
@@ -540,7 +589,7 @@ export const BrandBrowserGlue = {
     Services.obs.removeObserver(this, beforeShowTopic);
     Services.obs.removeObserver(this, windowTopic);
     // Initialization can still be waiting for the browser's Places startup.
-    BrandBookmarks.cancelBrowserPlacesWait();
+    lazy.BrandBookmarks.cancelBrowserPlacesWait();
     await this._ready?.catch(console.error);
     try {
       await lazy.BrandAgentServer?.shutdown?.();
@@ -554,13 +603,13 @@ export const BrandBrowserGlue = {
     }
     this._unregisterAboutAgentsModule();
     BrandFileGuard.shutdown();
-    BrandRouter.shutdown();
-    BrandTabUnloader.shutdown();
+    lazy.BrandRouter.shutdown();
+    lazy.BrandTabUnloader.shutdown();
     this._provider?.unregister();
-    await BrandDeletionService.shutdown();
+    await lazy.BrandDeletionService.shutdown();
     await BrandTunnelManager.shutdown();
-    await BrandActivityStore.shutdown();
-    await BrandBookmarks.shutdown();
+    await lazy.BrandActivityStore.shutdown();
+    await lazy.BrandBookmarks.shutdown();
     await BrandCatalog.shutdown();
   },
 };
