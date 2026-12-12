@@ -129,6 +129,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": []
   },
@@ -138,6 +139,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "name"
@@ -149,6 +151,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -161,6 +164,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "from",
@@ -173,6 +177,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -185,6 +190,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -197,6 +203,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "path"
@@ -208,6 +215,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -220,6 +228,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -232,6 +241,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -244,6 +254,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -256,6 +267,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -269,6 +281,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "brand",
@@ -281,6 +294,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": []
   },
@@ -290,6 +304,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "path"
@@ -301,6 +316,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -313,6 +329,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "path"
@@ -324,6 +341,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -336,6 +354,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": []
   },
@@ -345,6 +364,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "id"
@@ -356,6 +376,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -368,6 +389,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "handoff_id"
@@ -379,6 +401,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "handoff_id"
@@ -390,6 +413,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "handoff_id"
@@ -401,6 +425,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -412,6 +437,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -423,6 +449,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -434,6 +461,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -445,6 +473,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [
       "text"
     ],
@@ -460,6 +489,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [
       "text"
     ],
@@ -474,6 +504,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -486,6 +517,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -498,6 +530,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -510,6 +543,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -522,6 +556,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [
       "secret_value"
     ],
@@ -536,6 +571,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [
       "username",
       "password"
@@ -550,6 +586,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -561,6 +598,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -572,6 +610,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -584,6 +623,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -595,6 +635,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -606,6 +647,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -617,6 +659,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -628,6 +671,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -640,6 +684,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -651,6 +696,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -663,6 +709,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -674,6 +721,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id",
@@ -686,6 +734,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "pre_auth",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [
       "token"
     ],
@@ -699,6 +748,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "bootstrap",
     "session": false,
+    "read_only": true,
     "sensitive_fields": [],
     "required": []
   },
@@ -708,6 +758,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "pre_auth",
     "session": false,
+    "read_only": true,
     "sensitive_fields": [],
     "required": []
   },
@@ -717,6 +768,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "bootstrap",
     "session": false,
+    "read_only": true,
     "sensitive_fields": [],
     "required": []
   },
@@ -726,6 +778,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "bootstrap",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [
       "session_token"
     ],
@@ -739,6 +792,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "bootstrap",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [
       "session_token"
     ],
@@ -753,6 +807,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": []
   },
@@ -762,6 +817,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": []
   },
@@ -771,6 +827,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": []
   },
@@ -780,6 +837,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": []
   },
@@ -789,6 +847,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "management",
     "session": false,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "target_session_id"
@@ -800,6 +859,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": []
   },
@@ -809,6 +869,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "url"
@@ -820,6 +881,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "observer",
     "auth_tier": "session",
     "session": true,
+    "read_only": true,
     "sensitive_fields": [],
     "required": []
   },
@@ -829,6 +891,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -840,6 +903,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -851,6 +915,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -862,6 +927,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "mutation",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "tab_id"
@@ -873,6 +939,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
     "lane": "control",
     "auth_tier": "session",
     "session": true,
+    "read_only": false,
     "sensitive_fields": [],
     "required": [
       "name"

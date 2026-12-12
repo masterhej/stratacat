@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -18,6 +19,7 @@ type reply struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      uint64          `json:"id"`
 	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
 	Result  json.RawMessage `json:"result"`
 	Error   *protocol.Error `json:"error"`
 }
@@ -28,10 +30,11 @@ type Client struct {
 	writer chan struct{}
 	done   chan struct{}
 
-	mu      sync.Mutex
-	nextID  uint64
-	pending map[uint64]chan reply
-	err     error
+	mu       sync.Mutex
+	nextID   uint64
+	pending  map[uint64]chan reply
+	onNotify func(method string, params json.RawMessage)
+	err      error
 }
 
 func Connect(ctx context.Context, target Target, sessionToken string) (*Client, error) {
@@ -86,10 +89,17 @@ func authenticate(ctx context.Context, conn net.Conn, token string) (*Client, er
 		pending: make(map[uint64]chan reply),
 	}
 	go c.read()
+	authParams := map[string]string{"token": token}
+	if name := os.Getenv("STRATACAT_CLIENT_NAME"); name != "" {
+		authParams["client_name"] = name
+	}
+	if cid := os.Getenv("STRATACAT_CLIENT_ID"); cid != "" {
+		authParams["client_id"] = cid
+	}
 	var auth struct {
 		OK bool `json:"ok"`
 	}
-	if err := c.Call(ctx, "auth", map[string]string{"token": token}, &auth); err != nil || !auth.OK {
+	if err := c.Call(ctx, "auth", authParams, &auth); err != nil || !auth.OK {
 		c.Close()
 		if err != nil {
 			return nil, fmt.Errorf("agent authentication failed: %w", err)
@@ -97,6 +107,14 @@ func authenticate(ctx context.Context, conn net.Conn, token string) (*Client, er
 		return nil, errors.New("agent authentication rejected")
 	}
 	return c, nil
+}
+
+// SetNotificationHandler registers a callback invoked on incoming browser
+// JSON-RPC notifications (such as agent.event).
+func (c *Client) SetNotificationHandler(fn func(method string, params json.RawMessage)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onNotify = fn
 }
 
 func (c *Client) Done() <-chan struct{} { return c.done }
@@ -126,7 +144,14 @@ func (c *Client) read() {
 			return
 		}
 		if response.Method != "" && response.ID == 0 {
-			continue // Browser notification.
+			c.mu.Lock()
+			handler := c.onNotify
+			c.mu.Unlock()
+			if handler != nil {
+				paramsCopy := append(json.RawMessage(nil), response.Params...)
+				go handler(response.Method, paramsCopy)
+			}
+			continue
 		}
 		if response.ID == 0 || response.Method != "" || (response.Result == nil) == (response.Error == nil) {
 			c.finish(errors.New("invalid agent JSON-RPC response"))

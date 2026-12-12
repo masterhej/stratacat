@@ -153,6 +153,7 @@ async function loadWave3ManagerHarness() {
   const srcPath = path.join(REPO_ROOT, "overlay/browser/components/brandbrowser/BrandAgentManager.sys.mjs");
   const lifecycleUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs", import.meta.url).href;
   const observersUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentObservers.mjs", import.meta.url).href;
+  const authLogicUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs", import.meta.url).href;
   const protocolUrl = new URL("../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs", import.meta.url).href;
 
   let code = fs.readFileSync(srcPath, "utf8");
@@ -165,6 +166,7 @@ async function loadWave3ManagerHarness() {
   code = code.replace(/import\s*\{[^}]*\}\s*from\s*"resource:\/\/\/modules\/brandbrowser\/BrandFileGuard\.sys\.mjs";/u, "const { ensureBrandRoots, resolveBrandUploadRoot } = globalThis.__MOCKS__;");
   code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentLifecycle\.mjs"/gu, JSON.stringify(lifecycleUrl));
   code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentObservers\.mjs"/gu, JSON.stringify(observersUrl));
+  code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentAuthLogic\.mjs"/gu, JSON.stringify(authLogicUrl));
   code = code.replace(/"resource:\/\/\/modules\/brandbrowser\/core\/BrandAgentProtocol\.mjs"/gu, JSON.stringify(protocolUrl));
 
   let uuidCounter = 0;

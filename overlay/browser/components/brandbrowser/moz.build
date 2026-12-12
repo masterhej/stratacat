@@ -4,6 +4,7 @@ JAR_MANIFESTS += ["jar.mn"]
 
 EXTRA_JS_MODULES.brandbrowser += [
     "BrandActivityStore.sys.mjs",
+    "BrandAgentAudit.sys.mjs",
     "BrandAgentFileBroker.sys.mjs",
     "BrandAgentManager.sys.mjs",
     "BrandAgentServer.sys.mjs",
@@ -23,6 +24,7 @@ EXTRA_JS_MODULES.brandbrowser += [
 ]
 
 EXTRA_JS_MODULES.brandbrowser.core += [
+    "core/BrandAgentAuthLogic.mjs",
     "core/BrandAgentContract.generated.mjs",
     "core/BrandAgentLifecycle.mjs",
     "core/BrandAgentObservers.mjs",

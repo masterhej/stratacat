@@ -15,16 +15,21 @@ import (
 )
 
 type Discovery struct {
-	Version     int             `json:"version"`
-	Transport   string          `json:"transport,omitempty"`
-	Endpoint    string          `json:"endpoint,omitempty"`
-	PID         int             `json:"pid"`
-	ProfileHash string          `json:"profile_hash"`
-	ProfileName string          `json:"profile_name"`
-	ProfileDir  string          `json:"profile_dir,omitempty"`
-	SocketPath  string          `json:"socket_path"`
-	AuthToken   string          `json:"-"`
-	StartedAt   json.RawMessage `json:"started_at"`
+	Version           int             `json:"version"`
+	Transport         string          `json:"transport,omitempty"`
+	Endpoint          string          `json:"endpoint,omitempty"`
+	PID               int             `json:"pid"`
+	ProfileHash       string          `json:"profile_hash"`
+	ProfileName       string          `json:"profile_name"`
+	ProfilePath       string          `json:"profile_path,omitempty"`
+	ProfileDir        string          `json:"profile_dir,omitempty"`
+	InstanceName      string          `json:"instance_name,omitempty"`
+	VersionString     string          `json:"version_string,omitempty"`
+	ProtocolVersion   string          `json:"protocol_version,omitempty"`
+	ManagementEnabled bool            `json:"management_enabled,omitempty"`
+	SocketPath        string          `json:"socket_path"`
+	AuthToken         string          `json:"-"`
+	StartedAt         json.RawMessage `json:"started_at"`
 }
 
 func (d Discovery) Address() string {
@@ -32,6 +37,16 @@ func (d Discovery) Address() string {
 		return d.Endpoint
 	}
 	return d.SocketPath
+}
+
+func (d Discovery) DisplayInstance() string {
+	if d.InstanceName != "" {
+		return d.InstanceName
+	}
+	if d.ProfileName != "" {
+		return d.ProfileName
+	}
+	return d.ProfileHash
 }
 
 // IsLoopbackEndpoint accepts only a numeric IPv4 loopback address and port.
@@ -45,15 +60,47 @@ func IsLoopbackEndpoint(endpoint string) bool {
 }
 
 type Target struct {
-	Socket  string
-	Profile string
+	Socket    string
+	Profile   string
+	Instance  string
+	SocketDir string
 }
 
-// Resolve selects a profile, an explicit Unix socket, or a discovered TCP
+// AgentSocketEnv returns STRATACAT_AGENT_SOCK, or BRANDBROWSER_AGENT_SOCK when
+// the Stratacat variable is unset or empty.
+func AgentSocketEnv() string {
+	if value := os.Getenv("STRATACAT_AGENT_SOCK"); value != "" {
+		return value
+	}
+	return os.Getenv("BRANDBROWSER_AGENT_SOCK")
+}
+
+// AgentSocketDirEnv returns STRATACAT_AGENT_SOCKET_DIR if set.
+func AgentSocketDirEnv() string {
+	return os.Getenv("STRATACAT_AGENT_SOCKET_DIR")
+}
+
+// AgentInstanceEnv returns STRATACAT_INSTANCE if set.
+func AgentInstanceEnv() string {
+	if value := os.Getenv("STRATACAT_INSTANCE"); value != "" {
+		return value
+	}
+	return os.Getenv("STRATACAT_INSTANCE_NAME")
+}
+
+// Resolve selects a profile/instance, an explicit Unix socket, or a discovered TCP
 // endpoint. A Unix socket's sidecar supplies its bootstrap token if present.
 func (target Target) Resolve() (Discovery, error) {
 	socket := target.Socket
-	if socket == "" && target.Profile == "" {
+	instance := target.Instance
+	if instance == "" {
+		instance = AgentInstanceEnv()
+	}
+	socketDir := target.SocketDir
+	if socketDir == "" {
+		socketDir = AgentSocketDirEnv()
+	}
+	if socket == "" && target.Profile == "" && instance == "" {
 		socket = AgentSocketEnv()
 	}
 	if socket != "" && (runtime.GOOS != "windows" || !IsLoopbackEndpoint(socket)) {
@@ -84,48 +131,84 @@ func (target Target) Resolve() (Discovery, error) {
 	}
 
 	var matches []Discovery
-	for _, d := range Discover() {
+	for _, d := range DiscoverInDirs(socketDir) {
 		if socket != "" && (d.Transport != "tcp" || d.Endpoint != socket) {
 			continue
 		}
-		if target.Profile == "" || target.Profile == d.ProfileName || target.Profile == d.ProfileHash {
-			matches = append(matches, d)
+		if target.Profile != "" &&
+			target.Profile != d.ProfileName &&
+			target.Profile != d.ProfileHash &&
+			target.Profile != d.ProfilePath {
+			continue
 		}
+		if instance != "" &&
+			instance != d.InstanceName &&
+			instance != d.ProfileName {
+			continue
+		}
+		matches = append(matches, d)
 	}
 	switch len(matches) {
 	case 0:
 		if socket != "" {
 			return Discovery{}, fmt.Errorf("no live Stratacat agent at %s", socket)
 		}
+		if instance != "" {
+			return Discovery{}, fmt.Errorf("no live Stratacat agent for instance %q", instance)
+		}
 		if target.Profile != "" {
 			return Discovery{}, fmt.Errorf("no live Stratacat agent for profile %q", target.Profile)
 		}
-		return Discovery{}, errors.New("no live Stratacat agent sockets found")
+		return Discovery{}, errors.New("no live Stratacat agent sockets found (ensure Stratacat is running with --agent or STRATACAT_ENABLE_AGENT=1; run 'stratacat-agent doctor' to inspect searched paths)")
 	case 1:
 		return matches[0], nil
 	default:
-		return Discovery{}, errors.New("multiple live Stratacat agent sockets match; use --profile or --socket")
+		var lines []string
+		for _, m := range matches {
+			lines = append(lines, fmt.Sprintf("  - instance=%q pid=%d profile=%q started_at=%s address=%s",
+				m.DisplayInstance(), m.PID, m.ProfileName, strings.TrimSpace(string(m.StartedAt)), m.Address()))
+		}
+		return Discovery{}, fmt.Errorf("multiple live Stratacat agent sockets match; select one with --instance, --profile, or --socket:\n%s",
+			strings.Join(lines, "\n"))
 	}
 }
 
-// AgentSocketEnv returns STRATACAT_AGENT_SOCK, or BRANDBROWSER_AGENT_SOCK when
-// the Stratacat variable is unset or empty.
-func AgentSocketEnv() string {
-	if value := os.Getenv("STRATACAT_AGENT_SOCK"); value != "" {
-		return value
+// DiscoveryDirs returns the ordered, deduplicated list of directories searched
+// for Stratacat agent discovery sidecars.
+func DiscoveryDirs(explicitDir string) []string {
+	var raw []string
+	if explicitDir == "" {
+		explicitDir = AgentSocketDirEnv()
 	}
-	return os.Getenv("BRANDBROWSER_AGENT_SOCK")
+	if explicitDir != "" && filepath.IsAbs(explicitDir) {
+		raw = append(raw, explicitDir)
+	}
+	raw = append(raw, platformDiscoveryDirs()...)
+
+	dirs := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, dir := range raw {
+		if dir == "" {
+			continue
+		}
+		cleaned := filepath.Clean(dir)
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			dirs = append(dirs, cleaned)
+		}
+	}
+	return dirs
 }
 
 // Discover ignores stale and untrusted records and returns each socket once.
 func Discover() []Discovery {
-	var dirs []string
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); runtime.GOOS != "windows" && filepath.IsAbs(dir) {
-		dirs = append(dirs, filepath.Join(dir, "bb"))
-	}
-	if dir := defaultDiscoveryDir(); dir != "" {
-		dirs = append(dirs, dir)
-	}
+	return DiscoverInDirs("")
+}
+
+// DiscoverInDirs discovers live Stratacat instances starting with explicitDir
+// (if non-empty) followed by the standard state, runtime, and fallback dirs.
+func DiscoverInDirs(explicitDir string) []Discovery {
+	dirs := DiscoveryDirs(explicitDir)
 	found := make([]Discovery, 0)
 	seen := make(map[string]bool)
 	for _, dir := range dirs {

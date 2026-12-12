@@ -116,3 +116,81 @@ func TestDiscoveryRejectsWrongPeerPID(t *testing.T) {
 		t.Fatal("authenticated to the wrong socket peer")
 	}
 }
+
+func TestMultiInstanceAmbiguityListsCandidatesAndInstanceFlag(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	handler := func(r testserver.Request) (any, *protocol.Error) {
+		return map[string]bool{"ok": true}, nil
+	}
+	sockA := testserver.Start(t, runtimeDir, "11111111", "prof-alpha", handler)
+	sockB := testserver.Start(t, runtimeDir, "22222222", "prof-beta", handler)
+
+	// Tag instance_name in the sidecars (#18).
+	tagInstance := func(sock, name string) {
+		t.Helper()
+		if runtime.GOOS == "windows" {
+			return
+		}
+		metaPath := strings.TrimSuffix(sock, ".sock") + ".json"
+		raw, err := os.ReadFile(metaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc["instance_name"] = name
+		encoded, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metaPath, encoded, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tagInstance(sockA, "work-1")
+	tagInstance(sockB, "staging-2")
+
+	_, err := (client.Target{}).Resolve()
+	if err == nil {
+		t.Fatal("expected ambiguity error with two live instances")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "multiple live") || !strings.Contains(msg, "prof-alpha") || !strings.Contains(msg, "prof-beta") {
+		t.Fatalf("ambiguity error should list all candidates: %s", msg)
+	}
+	if runtime.GOOS != "windows" {
+		if !strings.Contains(msg, "work-1") || !strings.Contains(msg, "staging-2") {
+			t.Fatalf("ambiguity error should list instance names: %s", msg)
+		}
+		found, err := (client.Target{Instance: "staging-2"}).Resolve()
+		if err != nil || found.Address() != sockB {
+			t.Fatalf("Resolve(Instance=staging-2) = %+v, %v (want %s)", found, err, sockB)
+		}
+	}
+}
+
+func TestDiscoveryDirsIncludesExplicitAndXDGState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix discovery dir layout")
+	}
+	stateDir := t.TempDir()
+	explicitDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+	dirs := client.DiscoveryDirs(explicitDir)
+	if len(dirs) < 2 || dirs[0] != explicitDir {
+		t.Fatalf("DiscoveryDirs(%q) = %v, want explicit first", explicitDir, dirs)
+	}
+	wantState := filepath.Join(stateDir, "stratacat", "agent")
+	foundState := false
+	for _, d := range dirs {
+		if d == wantState {
+			foundState = true
+			break
+		}
+	}
+	if !foundState {
+		t.Fatalf("DiscoveryDirs missing XDG_STATE_HOME dir %q: %v", wantState, dirs)
+	}
+}

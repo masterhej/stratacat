@@ -64,6 +64,7 @@ function generateJS({ errorsDoc, methods }) {
       lane: m.lane,
       auth_tier: m.auth_tier,
       session: Boolean(m.session),
+      read_only: Boolean(m.annotations?.readOnlyHint),
       sensitive_fields: Array.isArray(m.sensitive_fields) ? m.sensitive_fields : [],
       required: Array.isArray(m.required) ? m.required : [],
     };

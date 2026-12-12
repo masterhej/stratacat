@@ -141,6 +141,7 @@ async function loadAgentManagerHarness() {
   const protocolMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentProtocol.mjs");
   const lifecycleMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs");
   const observersMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentObservers.mjs");
+  const authLogicMod = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs");
   const schemaMod = await import("../../overlay/browser/components/brandbrowser/core/BrandSchema.mjs");
 
   const brands = new Map([
@@ -307,6 +308,7 @@ async function loadAgentManagerHarness() {
     ...protocolMod,
     ...lifecycleMod,
     ...observersMod,
+    ...authLogicMod,
   });
 
   const stripped = source

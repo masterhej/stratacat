@@ -245,11 +245,13 @@ add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function sock
   const enabled = "stratacat.agent.enabled";
   const runtimeDir = await IOUtils.createUniqueDirectory(PathUtils.tempDir, "bb-test-", 0o700);
   const previousRuntime = Services.env.get("XDG_RUNTIME_DIR");
+  const previousSocketDir = Services.env.get("STRATACAT_AGENT_SOCKET_DIR");
   const previousEnabled = Services.env.get("BRANDBROWSER_ENABLE_AGENT");
   const clients = [];
   let release;
   try {
     Services.env.set("XDG_RUNTIME_DIR", runtimeDir);
+    Services.env.set("STRATACAT_AGENT_SOCKET_DIR", PathUtils.join(runtimeDir, "bb"));
     Services.env.set("BRANDBROWSER_ENABLE_AGENT", "");
     Services.prefs.setBoolPref(enabled, false);
     await server.init();
@@ -272,9 +274,12 @@ add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function sock
     await client.send(1, "brands.list", {});
     Assert.equal((await client.read()).error.code, -32001);
     await client.send(2, "auth", { token: discovery.auth_token });
-    Assert.equal((await client.read()).result.server_version, "1.0");
+    Assert.equal((await client.read()).result.server_version, "1.2");
     await client.send(3, "session.start", { brand: brand.uuid });
     const { session_id, session_token } = (await client.read()).result;
+    // Bootstrap scope cannot drive or stop a session without authenticating with session_token (#16).
+    await client.send(99, "session.stop", { session_id });
+    Assert.equal((await client.read()).error.data.agent_code, "unauthorized");
     const scoped = connectAgent(server.socketPath);
     clients.push(scoped);
     await scoped.send(1, "auth", { token: session_token });
@@ -285,7 +290,8 @@ add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function sock
     await scoped.send(3, "session.status", { session_id: "some-other-session" });
     Assert.equal((await scoped.read()).error.code, -32001);
     const session = manager.sessionForToken(session_token);
-    session.actionQueue = new Promise(resolve => { release = resolve; });
+    const releasePromise = new Promise(resolve => { release = resolve; });
+    session.sessionQueue.enqueue(() => releasePromise);
     await scoped.send(4, "tab.open", { session_id, url: "about:blank" });
     await scoped.send(5, "session.status", { session_id });
     const reply = await scoped.read();
@@ -306,6 +312,7 @@ add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function sock
     await server.shutdown();
     Services.prefs.clearUserPref(enabled);
     Services.env.set("XDG_RUNTIME_DIR", previousRuntime);
+    Services.env.set("STRATACAT_AGENT_SOCKET_DIR", previousSocketDir);
     Services.env.set("BRANDBROWSER_ENABLE_AGENT", previousEnabled);
     await IOUtils.remove(runtimeDir, { recursive: true });
   }

@@ -17,6 +17,13 @@ func defaultDiscoveryDir() string {
 	return filepath.Join(base, "bb")
 }
 
+func platformDiscoveryDirs() []string {
+	if dir := defaultDiscoveryDir(); dir != "" {
+		return []string{dir}
+	}
+	return nil
+}
+
 func openDiscovery(path string) (*os.File, error) {
 	// Open the leaf itself if it is a reparse point so Stat can reject it.
 	name, err := syscall.UTF16PtrFromString(path)

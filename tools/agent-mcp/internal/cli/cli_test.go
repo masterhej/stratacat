@@ -26,7 +26,7 @@ func TestUploadArguments(t *testing.T) {
 	fs := flag.NewFlagSet("upload", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	args := []string{"--tab", "tab", "e8", "--path", `["literal-file"]`, "--paths", `["another,file"]`}
-	params, _, err := commandArgs(fs, args, commands["upload"], tool)
+	params, _, err := commandArgs(fs, args, commands["upload"], tool, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func parseCommandArgs(name string, args ...string) (map[string]json.RawMessage, 
 	}
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	params, _, err := commandArgs(fs, args, cmd, tool)
+	params, _, err := commandArgs(fs, args, cmd, tool, nil)
 	return params, err
 }
 
@@ -332,6 +332,7 @@ func TestOptimalCLIRoundTrips(t *testing.T) {
 
 func setIsolatedCacheDir(t *testing.T, dir string) string {
 	t.Helper()
+	t.Setenv("STRATACAT_AGENT_PROFILE", "test-shell")
 	switch runtime.GOOS {
 	case "windows":
 		t.Setenv("LocalAppData", dir)
@@ -343,11 +344,11 @@ func setIsolatedCacheDir(t *testing.T, dir string) string {
 	default:
 		t.Setenv("XDG_CACHE_HOME", dir)
 	}
-	sessionDir, err := sessionDirectory()
+	sessionDir, err := sessionDirectoryForKey("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return filepath.Join(sessionDir, cacheFilename)
+	return sessionDir
 }
 
 func TestSessionCache(t *testing.T) {
@@ -360,26 +361,102 @@ func TestSessionCache(t *testing.T) {
 		firstSocket = "127.0.0.1:41001"
 		secondSocket = "127.0.0.1:41002"
 	}
-	first := cachedSession{SessionHandle: browser.SessionHandle{ID: "first", Token: "token-1"}, Socket: firstSocket}
-	second := cachedSession{SessionHandle: browser.SessionHandle{ID: "second", Token: "token-2"}, Socket: secondSocket}
+	first := cachedSession{SessionHandle: browser.SessionHandle{ID: "first", Token: "token-1"}, Brand: "Alpha", Socket: firstSocket}
+	second := cachedSession{SessionHandle: browser.SessionHandle{ID: "second", Token: "token-2"}, Brand: "Beta", Socket: secondSocket}
 	for _, handle := range []cachedSession{first, second} {
-		if err := saveSession(handle); err != nil {
+		if err := saveSession("", handle); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := clearSession(first.ID, first.Socket); err != nil {
+	// Multiple cached brands require --brand or --session disambiguation.
+	var ambig options
+	if err := ambig.useCachedSession(io.Discard); err == nil || !strings.Contains(err.Error(), "multiple cached sessions") {
+		t.Fatalf("expected multiple cached sessions ambiguity error, got: %+v, %v", ambig, err)
+	}
+	// Selecting by --brand picks the right cached session.
+	byBrand := options{brand: "Alpha"}
+	if err := byBrand.useCachedSession(io.Discard); err != nil || byBrand.session != first.SessionHandle || byBrand.target.Socket != first.Socket {
+		t.Fatalf("brand cache selection failed: %+v, %v", byBrand, err)
+	}
+	// Clearing Alpha leaves Beta as the sole session (auto-selected without --brand).
+	if err := clearSession("", first.ID, first.Socket); err != nil {
 		t.Fatal(err)
 	}
 	var opts options
-	if err := opts.useCachedSession(); err != nil || opts.session != second.SessionHandle || opts.target.Socket != second.Socket {
+	if err := opts.useCachedSession(io.Discard); err != nil || opts.session != second.SessionHandle || opts.target.Socket != second.Socket {
 		t.Fatalf("cached handle selection failed: %+v, %v", opts, err)
 	}
-	if err := clearSession(second.ID, second.Socket); err != nil {
+	// Clearing Beta leaves no sessions.
+	if err := clearSession("", second.ID, second.Socket); err != nil {
 		t.Fatal(err)
 	}
 	opts = options{}
-	if err := opts.useCachedSession(); err != nil || opts.session.ID != "" {
+	if err := opts.useCachedSession(io.Discard); err != nil || opts.session.ID != "" {
 		t.Fatalf("stopped session was restored: %+v, %v", opts, err)
+	}
+}
+
+func TestSessionCacheShellIsolationAndEnvConflict(t *testing.T) {
+	setIsolatedCacheDir(t, t.TempDir())
+	t.Setenv("BRANDBROWSER_AGENT_SOCK", "")
+	t.Setenv("STRATACAT_AGENT_SOCK", "")
+	sock := "/shell.sock"
+	if runtime.GOOS == "windows" {
+		sock = "127.0.0.1:41009"
+	}
+	if err := saveSession("shell-a", cachedSession{
+		SessionHandle: browser.SessionHandle{ID: "sess-a", Token: "tok-a"},
+		Brand:         "BrandA",
+		Socket:        sock,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSession("shell-b", cachedSession{
+		SessionHandle: browser.SessionHandle{ID: "sess-b", Token: "tok-b"},
+		Brand:         "BrandB",
+		Socket:        sock,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	optsA := options{cacheKey: "shell-a"}
+	if err := optsA.useCachedSession(io.Discard); err != nil || optsA.session.ID != "sess-a" {
+		t.Fatalf("shell-a isolation failed: %+v, %v", optsA, err)
+	}
+	optsB := options{cacheKey: "shell-b"}
+	if err := optsB.useCachedSession(io.Discard); err != nil || optsB.session.ID != "sess-b" {
+		t.Fatalf("shell-b isolation failed: %+v, %v", optsB, err)
+	}
+
+	// #54: env STRATACAT_SESSION disagreeing with cache emits a clear warning.
+	var warn bytes.Buffer
+	conflict := options{
+		cacheKey:   "shell-a",
+		envSession: true,
+		session:    browser.SessionHandle{ID: "env-other", Token: "env-tok"},
+	}
+	if err := conflict.useCachedSession(&warn); err != nil {
+		t.Fatalf("conflict resolution returned unexpected error: %v", err)
+	}
+	if !strings.Contains(warn.String(), "warning: STRATACAT_SESSION") {
+		t.Fatalf("expected env-vs-cache warning, got: %q", warn.String())
+	}
+	if conflict.session.ID != "env-other" {
+		t.Fatalf("env session should take precedence, got %q", conflict.session.ID)
+	}
+
+	// forgetCachedSessions removes only matching brand or all.
+	removed, err := forgetCachedSessions("shell-a", "BrandA", false)
+	if err != nil || removed != 1 {
+		t.Fatalf("forget BrandA = %d, %v", removed, err)
+	}
+	remaining, _, err := listCachedSessions("shell-a")
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("shell-a remaining = %+v, %v", remaining, err)
+	}
+	remainingB, _, err := listCachedSessions("shell-b")
+	if err != nil || len(remainingB) != 1 {
+		t.Fatalf("shell-b should be unaffected: %+v, %v", remainingB, err)
 	}
 }
 
@@ -390,7 +467,8 @@ func TestCLISessionRoundTrips(t *testing.T) {
 		// On Windows both discovery and session cache resolve under %LocalAppData%.
 		cache = runtimeDir
 	}
-	cachePath := setIsolatedCacheDir(t, cache)
+	cacheDir := setIsolatedCacheDir(t, cache)
+	cachePath := filepath.Join(cacheDir, brandCacheFilename("Example"))
 	t.Setenv("BRANDBROWSER_SESSION", "")
 	t.Setenv("BRANDBROWSER_SESSION_TOKEN", "")
 	t.Setenv("STRATACAT_SESSION", "")
@@ -566,5 +644,112 @@ func TestHelpPrintsOnceAndStructuredExitCodes(t *testing.T) {
 	}
 	if err := json.Unmarshal(emptyErr.Bytes(), &missingPayload); err != nil || missingPayload.Error.Code != "invalid_params" {
 		t.Fatalf("--json empty subcommand stderr not clean JSON: %q (%v)", emptyErr.String(), err)
+	}
+}
+
+func TestVersionDoctorAndSessionListForget(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	cache := t.TempDir()
+	if runtime.GOOS == "windows" {
+		cache = runtimeDir
+	}
+	setIsolatedCacheDir(t, cache)
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+
+	socket := testserver.Start(t, runtimeDir, "dddddddd", "docprof", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			return map[string]any{"ok": true}, nil
+		case "brands.list":
+			return map[string]any{"brands": []map[string]any{{"name": "BrandOne", "uuid": "u-1"}}}, nil
+		case "session.status":
+			return map[string]any{"status": "active"}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected method " + r.Method}
+	})
+
+	if err := saveSession("", cachedSession{
+		SessionHandle: browser.SessionHandle{ID: "s-1", Token: "t-1"},
+		Brand:         "BrandOne",
+		Socket:        socket,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// version --json
+	var verOut, verErr bytes.Buffer
+	if code := Run(ctx, []string{"version", "--json"}, strings.NewReader(""), &verOut, &verErr); code != 0 {
+		t.Fatalf("version --json exit = %d, stderr = %s", code, verErr.String())
+	}
+	var verPayload map[string]any
+	if err := json.Unmarshal(verOut.Bytes(), &verPayload); err != nil || verPayload["client_version"] == "" {
+		t.Fatalf("version --json output = %s (%v)", verOut.String(), err)
+	}
+
+	// doctor --json
+	var docOut, docErr bytes.Buffer
+	if code := Run(ctx, []string{"doctor", "--json"}, strings.NewReader(""), &docOut, &docErr); code != 0 {
+		t.Fatalf("doctor --json exit = %d, stderr = %s", code, docErr.String())
+	}
+	var docPayload struct {
+		AgentReachable bool  `json:"agent_reachable"`
+		Brands         []any `json:"brands"`
+		CachedSessions []any `json:"cached_sessions"`
+	}
+	if err := json.Unmarshal(docOut.Bytes(), &docPayload); err != nil || !docPayload.AgentReachable || len(docPayload.Brands) != 1 || len(docPayload.CachedSessions) != 1 {
+		t.Fatalf("doctor --json = %+v (raw=%s, err=%v)", docPayload, docOut.String(), err)
+	}
+
+	// session list
+	var listOut, listErr bytes.Buffer
+	if code := Run(ctx, []string{"session", "list", "--json"}, strings.NewReader(""), &listOut, &listErr); code != 0 {
+		t.Fatalf("session list exit = %d, stderr = %s", code, listErr.String())
+	}
+	var listPayload struct {
+		Sessions []struct {
+			Brand  string `json:"brand"`
+			Live   bool   `json:"live"`
+			Status string `json:"status"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(listOut.Bytes(), &listPayload); err != nil || len(listPayload.Sessions) != 1 || !listPayload.Sessions[0].Live || listPayload.Sessions[0].Brand != "BrandOne" {
+		t.Fatalf("session list = %+v (raw=%s, err=%v)", listPayload, listOut.String(), err)
+	}
+
+	// session forget --all
+	var forgetOut, forgetErr bytes.Buffer
+	if code := Run(ctx, []string{"session", "forget", "--all", "--json"}, strings.NewReader(""), &forgetOut, &forgetErr); code != 0 {
+		t.Fatalf("session forget exit = %d, stderr = %s", code, forgetErr.String())
+	}
+	remaining, _, err := listCachedSessions("")
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected empty cache after forget --all, got %+v (%v)", remaining, err)
+	}
+}
+
+func TestWave4CLIArguments(t *testing.T) {
+	findParams := parseCommand(t, "find", "tab-1", "--text", "Sign in", "--role", "button", "--limit", "5")
+	assertJSONEqual(t, findParams["tab_id"], `"tab-1"`)
+	assertJSONEqual(t, findParams["text"], `"Sign in"`)
+	assertJSONEqual(t, findParams["role"], `"button"`)
+	assertJSONEqual(t, findParams["limit"], `5`)
+
+	netParams := parseCommand(t, "network log", "tab-1", "--filter", `{"url_glob":"*/api/*"}`, "--max-entries", "25")
+	assertJSONEqual(t, netParams["tab_id"], `"tab-1"`)
+	assertJSONEqual(t, netParams["filter"], `{"url_glob":"*/api/*"}`)
+	assertJSONEqual(t, netParams["max_entries"], `25`)
+
+	consoleParams := parseCommand(t, "console", "tab-1", "--levels", "error", "--max-entries", "20")
+	assertJSONEqual(t, consoleParams["tab_id"], `"tab-1"`)
+	assertJSONEqual(t, consoleParams["levels"], `["error"]`)
+	assertJSONEqual(t, consoleParams["max_entries"], `20`)
+
+	// Regression (#11): distinct punctuation brands must not collide on cache filename.
+	if brandCacheFilename("Acme.1") == brandCacheFilename("Acme-1") {
+		t.Fatalf("brandCacheFilename collision between Acme.1 and Acme-1: %q", brandCacheFilename("Acme.1"))
 	}
 }

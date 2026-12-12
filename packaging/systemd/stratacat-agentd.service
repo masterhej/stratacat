@@ -1,0 +1,21 @@
+[Unit]
+Description=Stratacat Headless Local AI Agent Runtime
+Documentation=https://github.com/Alex9001/stratacat
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=MOZ_HEADLESS=1
+Environment=STRATACAT_ENABLE_AGENT=1
+Environment=STRATACAT_NO_ONBOARDING=1
+# For headful VNC handoffs, drop MOZ_HEADLESS=1 and set DISPLAY=:2 (Xvfb + x11vnc).
+# For headless brand provisioning APIs, add --agent-management (writes a 0600 management token).
+ExecStart=/usr/bin/stratacat --headless --agent --no-first-run --profile %h/.local/share/stratacat/agent-profile
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+MemoryMax=4G
+OOMScoreAdjust=200
+
+[Install]
+WantedBy=default.target

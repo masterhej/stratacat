@@ -39,12 +39,12 @@ func openCacheDir(dir string) (*os.File, error) {
 	return f, nil
 }
 
-func openCacheFile(parent *os.File) (*os.File, error) {
-	fd, err := syscall.Openat(int(parent.Fd()), cacheFilename, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+func openCacheFile(parent *os.File, filename string) (*os.File, error) {
+	fd, err := syscall.Openat(int(parent.Fd()), filename, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), cacheFilename)
+	f := os.NewFile(uintptr(fd), filename)
 	if err := checkMode(f, 0600, syscall.S_IFREG); err != nil {
 		f.Close()
 		return nil, err

@@ -63,7 +63,32 @@ func textResult(text string, isError bool) toolResult {
 // session before returning. Browser calls run separately from the stdio loop.
 func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &session{target: opts.Target, active: opts.Session}
+	notifications := make(chan any, 64)
+	var s *session
+	s = &session{
+		target: opts.Target,
+		active: opts.Session,
+		onNotify: func(method string, params json.RawMessage) {
+			scrubbed := browser.ScrubSensitiveText(string(browser.RedactTokenFieldsJSON(params)), s.knownTokens()...)
+			var data any
+			if json.Unmarshal([]byte(scrubbed), &data) != nil {
+				data = scrubbed
+			}
+			frame := map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/message",
+				"params": map[string]any{
+					"level":  "info",
+					"logger": "stratacat." + method,
+					"data":   data,
+				},
+			}
+			select {
+			case notifications <- frame:
+			default:
+			}
+		},
+	}
 	defer func() {
 		cancel()
 		err = errors.Join(err, s.shutdown())
@@ -108,6 +133,10 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err 
 			timer := time.NewTimer(time.Second)
 			defer timer.Stop()
 			drain = timer.C
+		case note := <-notifications:
+			if err := encoder.Encode(note); err != nil {
+				return err
+			}
 		case call := <-replies:
 			<-call.slots
 			if err := encoder.Encode(call.reply); err != nil {
@@ -201,7 +230,7 @@ func handle(req request) response {
 		}
 		return success(req.ID, map[string]any{
 			"protocolVersion": version,
-			"capabilities":    map[string]any{"tools": struct{}{}},
+			"capabilities":    map[string]any{"tools": struct{}{}, "logging": struct{}{}},
 			"serverInfo":      map[string]string{"name": "stratacat-agent", "version": browser.ServerVersion},
 		})
 	case "ping":

@@ -278,7 +278,10 @@ export const BrandBrowserGlue = {
 
   _showOnboarding(controller) {
     if (this._onboardingShown || Cu.isInAutomation || runningHeadless() ||
-        Services.env.get("STRATACAT_NO_ONBOARDING") === "1" ||
+        environmentFlag("STRATACAT_NO_ONBOARDING") ||
+        environmentFlag("STRATACAT_ENABLE_AGENT") ||
+        environmentFlag("BRANDBROWSER_ENABLE_AGENT") ||
+        Services.prefs.getBoolPref("stratacat.agent.enabled", false) ||
         Services.prefs.prefIsLocked(ONBOARDED_PREF) || Services.prefs.prefIsLocked(PRESET_PREF) ||
         Services.prefs.getBoolPref(ONBOARDED_PREF, false)) {
       return;

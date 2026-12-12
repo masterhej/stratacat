@@ -31,6 +31,10 @@ import {
   summarizeHolder,
 } from "resource:///modules/brandbrowser/core/BrandAgentLifecycle.mjs";
 import {
+  constantTimeStringEqual,
+  isBrandAllowedByAcl,
+} from "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs";
+import {
   TabConsoleRing,
   TabNavigationTracker,
   TabNetworkRing,
@@ -174,15 +178,29 @@ function agentError(code, message, details = {}) {
   return error;
 }
 
+let tokenEncoder = null;
+
+function sha256Digest(value) {
+  if (typeof Cc !== "undefined" && Cc?.["@mozilla.org/security/hash;1"] && typeof Ci !== "undefined" && Ci?.nsICryptoHash) {
+    if (!tokenEncoder) {
+      tokenEncoder = new TextEncoder();
+    }
+    const hasher = Cc["@mozilla.org/security/hash;1"].createInstance(Ci.nsICryptoHash);
+    hasher.init(Ci.nsICryptoHash.SHA256);
+    const bytes = tokenEncoder.encode(String(value ?? ""));
+    hasher.update(bytes, bytes.length);
+    return hasher.finish(false);
+  }
+  return String(value ?? "");
+}
+
 function constantTimeEqual(a, b) {
   const sa = String(a ?? "");
   const sb = String(b ?? "");
-  let diff = sa.length ^ sb.length;
-  const len = Math.max(sa.length, sb.length);
-  for (let i = 0; i < len; i++) {
-    diff |= (sa.charCodeAt(i) || 0) ^ (sb.charCodeAt(i) || 0);
+  if (!sa || !sb) {
+    return false;
   }
-  return diff === 0 && sa.length > 0;
+  return constantTimeStringEqual(sha256Digest(sa), sha256Digest(sb));
 }
 
 function markAgentTabAttributes(tab, { owned = true, ephemeral = true } = {}) {
@@ -679,12 +697,14 @@ export const BrandAgentManager = {
     if (!value) {
       return null;
     }
+    let matched = null;
     for (const session of this._sessions.values()) {
-      if (constantTimeEqual(session.token, value) && this.isLeaseCurrent(session.jobOwnerId)) {
-        return session;
+      const equal = constantTimeEqual(session.token, value);
+      if (equal && this.isLeaseCurrent(session.jobOwnerId) && !matched) {
+        matched = session;
       }
     }
-    return null;
+    return matched;
   },
 
   _touchSession(session) {
@@ -890,7 +910,7 @@ export const BrandAgentManager = {
       this._withSessionMutation(params.session_id, control, operation, params.tab_id, { captureTabDelta });
     switch (method) {
       case "brands.list":
-        return this.listAgentBrands();
+        return this.listAgentBrands(meta);
       case "session.start":
         return this.startSession(params, meta);
       case "session.attach":
@@ -1351,9 +1371,13 @@ export const BrandAgentManager = {
     return list;
   },
 
-  async listAgentBrands() {
+  async listAgentBrands(meta = {}) {
     await BrandCatalog.init();
-    const brands = await BrandCatalog.listBrands();
+    const allBrands = await BrandCatalog.listBrands();
+    const brands = meta.clientAcl
+      ? allBrands.filter(brand => isBrandAllowedByAcl(meta.clientAcl, brand))
+      : allBrands;
+    const hideSessionIds = meta.authScope === "bootstrap" || meta.authScope === "client_acl";
     return {
       brands: brands.map((brand) => {
         const sessions = this._sessionsForBrand(brand.uuid);
@@ -1373,7 +1397,7 @@ export const BrandAgentManager = {
           agent_allowed: brand.agentAllowed === true,
           allowed_origins: Array.isArray(brand.allowedOrigins) ? [...brand.allowedOrigins] : [],
           upload_root: resolveBrandUploadRoot(brand.uuid) ?? brand.uploadDir ?? "",
-          active_session_id: primary?.id ?? null,
+          ...(hideSessionIds ? {} : { active_session_id: primary?.id ?? null }),
           active_sessions_count: sessions.length,
           max_sessions: this._maxSessionsForBrand(brand),
           holder: holders[0] ?? null,
@@ -1422,8 +1446,16 @@ export const BrandAgentManager = {
     if (record.archived || record.deletionState || BrandCatalog.isDeletionPendingCached(record.uuid)) {
       throw agentError("brand_unavailable", "Archived or deleting profiles cannot start agent sessions");
     }
+    if (meta.clientAcl && !isBrandAllowedByAcl(meta.clientAcl, record)) {
+      throw agentError("unauthorized_scope", `Client ${meta.clientAcl.client} is not authorized for profile ${record.name}`, {
+        rpcCode: -32001,
+      });
+    }
     if (record.agentAllowed !== true) {
-      throw agentError("brand_agent_denied", `Profile ${record.name} does not allow agent automation`);
+      throw agentError(
+        "brand_agent_denied",
+        `Profile ${record.name} does not allow agent automation. Enable it in the profile editor (and ensure the global runtime is enabled via --agent, STRATACAT_ENABLE_AGENT=1, or Settings > Tabs and browsing > stratacat.agent.enabled).`,
+      );
     }
     const allowedOrigins = intersectPolicyOrigins(record.allowedOrigins, allowed_origins);
     let uploadRoot = resolveBrandUploadRoot(record.uuid) ?? record.uploadDir ?? "";
@@ -1462,6 +1494,13 @@ export const BrandAgentManager = {
         continue;
       }
       if (if_busy === "takeover") {
+        if (meta.clientAcl &&
+            !meta.clientAcl.scopes?.includes("session") &&
+            !meta.clientAcl.scopes?.includes("management")) {
+          throw agentError("unauthorized_scope", `Read-only client ${meta.clientAcl.client} cannot take over active sessions`, {
+            rpcCode: -32001,
+          });
+        }
         const victim = selectTakeoverCandidate(existing, {
           force: Boolean(force),
           takeoverIdleMs: DEFAULT_TAKEOVER_IDLE_S * 1000,
@@ -1523,7 +1562,7 @@ export const BrandAgentManager = {
       connectionId: meta.connectionId ?? null,
       peerPid: Number.isInteger(meta.peerPid) ? meta.peerPid : null,
       clientName: String(client_name || meta.clientName || ""),
-      clientId: String(client_id ?? ""),
+      clientId: String(client_id || meta.clientId || ""),
       purpose: String(purpose ?? ""),
       status: "active",
       paused: false,
@@ -1584,6 +1623,18 @@ export const BrandAgentManager = {
     if (!constantTimeEqual(session.token, session_token)) {
       throw agentError("invalid_session_token", "Invalid per-session token", { rpcCode: -32001 });
     }
+    if (meta.clientAcl) {
+      const brandRecord = this._findBrand(session.brandUuid) ?? {
+        uuid: session.brandUuid,
+        name: session.brandName,
+        slug: session.brandSlug,
+      };
+      if (!isBrandAllowedByAcl(meta.clientAcl, brandRecord)) {
+        throw agentError("unauthorized_scope", `Client ${meta.clientAcl.client} is not authorized for profile ${session.brandName}`, {
+          rpcCode: -32001,
+        });
+      }
+    }
     if (session.expiresAt <= Date.now()) {
       this.expireSession(session.id).catch(() => {});
       throw agentError("session_not_found", "Agent session has expired");
@@ -1625,7 +1676,11 @@ export const BrandAgentManager = {
   },
 
   async forceStopSession({ target_session_id, keep_tabs = "none", reason = "force-stop" } = {}, meta = {}) {
-    if (meta.authScope && meta.authScope !== "management") {
+    const hasManagementScope =
+      !meta.authScope ||
+      meta.authScope === "management" ||
+      (meta.authScope === "client_acl" && meta.clientAcl?.scopes?.includes("management"));
+    if (!hasManagementScope) {
       throw agentError("unauthorized_scope", "session.force_stop requires management scope", { rpcCode: -32001 });
     }
     const session = this._sessions.get(String(target_session_id ?? ""));

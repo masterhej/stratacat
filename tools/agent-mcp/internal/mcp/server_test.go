@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"brandbrowser-agent/internal/browser"
+	"brandbrowser-agent/internal/client"
 	"brandbrowser-agent/internal/mcp"
 	"brandbrowser-agent/internal/protocol"
 	"brandbrowser-agent/internal/testserver"
@@ -842,4 +843,148 @@ func (h *harness) exchange(t *testing.T, id, method string, params any) json.Raw
 		t.Fatalf("reply ID = %q, want %q", reply.ID, id)
 	}
 	return reply.Result
+}
+
+func TestMCPMultiBrandConcurrentSessionsAndSessionTokenProof(t *testing.T) {
+	h := startMCP(t)
+	var mu sync.Mutex
+	seenProof := map[string]string{}
+	stopped := map[string]bool{}
+	socket := testserver.Start(t, testserver.Runtime(t), "eeeeeeee", "multi", func(req testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case "auth":
+			return map[string]any{"ok": true, "server_version": "1.2"}, nil
+		case "session.start":
+			brand := req.String("brand")
+			if brand == "BrandA" {
+				return map[string]any{
+					"session_id":    "sess-a",
+					"session_token": "tok-a",
+					"brand_name":    "BrandA",
+					"brand_uuid":    "uuid-a",
+				}, nil
+			}
+			if brand == "BrandB" {
+				return map[string]any{
+					"session_id":    "sess-b",
+					"session_token": "tok-b",
+					"brand_name":    "BrandB",
+					"brand_uuid":    "uuid-b",
+				}, nil
+			}
+		case "tab.open":
+			sid := req.String("session_id")
+			tok := req.String("session_token")
+			// Enforce #16: shared bootstrap connection must send matching session_token proof!
+			if (sid == "sess-a" && tok != "tok-a") || (sid == "sess-b" && tok != "tok-b") {
+				return nil, &protocol.Error{Code: -32001, Message: "missing or wrong session_token proof"}
+			}
+			seenProof[sid] = tok
+			return map[string]any{"tab_id": "tab-" + sid}, nil
+		case "session.stop":
+			sid := req.String("session_id")
+			tok := req.String("session_token")
+			if (sid == "sess-a" && tok != "tok-a") || (sid == "sess-b" && tok != "tok-b") {
+				return nil, &protocol.Error{Code: -32001, Message: "missing session_token on stop"}
+			}
+			stopped[sid] = true
+			return map[string]any{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected method " + req.Method}
+	})
+	t.Setenv("STRATACAT_AGENT_SOCK", socket)
+	h.run(t)
+
+	// Start two distinct brand sessions concurrently in the same MCP process (#28).
+	h.exchange(t, "s1", "tools/call", tool("session_start", map[string]any{"brand": "BrandA"}))
+	h.exchange(t, "s2", "tools/call", tool("session_start", map[string]any{"brand": "BrandB"}))
+
+	// Drive both concurrently by specifying session_id; each must attach its own session_token (#16).
+	h.exchange(t, "o1", "tools/call", tool("open_tab", map[string]any{"session_id": "sess-a", "url": "https://a.example"}))
+	h.exchange(t, "o2", "tools/call", tool("open_tab", map[string]any{"session_id": "sess-b", "url": "https://b.example"}))
+
+	// EOF triggers shutdown which stops BOTH active sessions.
+	h.input.Close()
+	select {
+	case err := <-h.done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-h.ctx.Done():
+		t.Fatal("MCP did not shut down cleanly")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if seenProof["sess-a"] != "tok-a" || seenProof["sess-b"] != "tok-b" {
+		t.Fatalf("session_token proofs = %v, want both sess-a and sess-b", seenProof)
+	}
+	if !stopped["sess-a"] || !stopped["sess-b"] {
+		t.Fatalf("shutdown stopped = %v, want both sess-a and sess-b stopped", stopped)
+	}
+}
+
+func TestMCPPinnedSessionCanStillStartSecondBrand(t *testing.T) {
+	var mu sync.Mutex
+	authTokens := []string{}
+	socket := testserver.Start(t, testserver.Runtime(t), "ffffffff", "pinned", func(req testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case "auth":
+			authTokens = append(authTokens, req.String("token"))
+			return map[string]any{"ok": true, "server_version": "1.2"}, nil
+		case "brands.list":
+			return map[string]any{"brands": []map[string]any{{"name": "BrandB"}}}, nil
+		case "session.start":
+			return map[string]any{"session_id": "sess-b", "session_token": "tok-b", "brand_name": "BrandB"}, nil
+		case "session.stop":
+			return map[string]any{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected " + req.Method}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	serveIn, input := io.Pipe()
+	output, serveOut := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- mcp.Serve(ctx, serveIn, serveOut, mcp.Options{
+			Target:  client.Target{Socket: socket},
+			Session: browser.SessionHandle{ID: "sess-a", Token: "tok-a", BrandName: "BrandA"},
+		})
+		serveOut.Close()
+	}()
+	enc := json.NewEncoder(input)
+	dec := json.NewDecoder(output)
+	if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "b1", "method": "tools/call", "params": tool("list_brands", nil)}); err != nil {
+		t.Fatal(err)
+	}
+	var reply mcpReply
+	if err := dec.Decode(&reply); err != nil || reply.Error != nil {
+		t.Fatalf("list_brands under pinned session failed: %+v, %v", reply, err)
+	}
+	if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "s2", "method": "tools/call", "params": tool("session_start", map[string]any{"brand": "BrandB"})}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.Decode(&reply); err != nil || reply.Error != nil {
+		t.Fatalf("session_start under pinned session failed: %+v, %v", reply, err)
+	}
+	input.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	foundBootstrap := false
+	for _, tok := range authTokens {
+		if tok == "bootstrap-token" {
+			foundBootstrap = true
+		}
+	}
+	if !foundBootstrap {
+		t.Fatalf("expected bootstrap auth for list_brands/session_start, got auth tokens: %v", authTokens)
+	}
 }

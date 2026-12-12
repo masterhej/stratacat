@@ -19,6 +19,28 @@ func defaultDiscoveryDir() string {
 	return filepath.Join(base, "bb-"+strconv.Itoa(os.Getuid()))
 }
 
+func platformDiscoveryDirs() []string {
+	var dirs []string
+	// 1. Fixed per-uid state location independent of per-bot XDG_RUNTIME_DIR (#19).
+	if stateHome := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(stateHome) {
+		dirs = append(dirs, filepath.Join(stateHome, "stratacat", "agent"))
+	} else if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		dirs = append(dirs, filepath.Join(home, ".local", "state", "stratacat", "agent"))
+	}
+	// 2. XDG_RUNTIME_DIR/bb and Linux /run/user/<uid>/bb.
+	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(runtimeDir) {
+		dirs = append(dirs, filepath.Join(runtimeDir, "bb"))
+	}
+	if runtime.GOOS == "linux" {
+		dirs = append(dirs, filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "bb"))
+	}
+	// 3. Fallback /tmp/bb-<uid> (or /private/tmp/bb-<uid>).
+	if dir := defaultDiscoveryDir(); dir != "" {
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
 func openDiscovery(path string) (*os.File, error) {
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {

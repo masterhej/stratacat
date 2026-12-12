@@ -36,6 +36,11 @@ func Runtime(t *testing.T) string {
 	t.Helper()
 	t.Setenv("BRANDBROWSER_AGENT_SOCK", "")
 	t.Setenv("STRATACAT_AGENT_SOCK", "")
+	t.Setenv("STRATACAT_AGENT_SOCKET_DIR", "")
+	t.Setenv("STRATACAT_INSTANCE", "")
+	t.Setenv("STRATACAT_CLIENT_NAME", "")
+	t.Setenv("STRATACAT_CLIENT_ID", "")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	switch runtime.GOOS {
 	case "windows":
 		dir := t.TempDir()

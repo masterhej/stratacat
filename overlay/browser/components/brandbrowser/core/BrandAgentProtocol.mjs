@@ -71,6 +71,9 @@ function safeUint(value, fallback = 0) {
  * created. If it does not fit, a short per-user temporary directory is used.
  */
 export function computeAgentSocketLayout({
+  socketDir = "",
+  stateHome = "",
+  homeDir = "",
   runtimeDir = "",
   uid = 0,
   profileHash = "",
@@ -82,17 +85,36 @@ export function computeAgentSocketLayout({
   const hash8 = safeProfileHash8(profileHash);
   const socketName = `${hash8}-${numericPid}.sock`;
   const discoveryName = `${hash8}-${numericPid}.json`;
-  const absoluteRuntime = typeof runtimeDir === "string" && runtimeDir.startsWith("/");
-  const preferredRuntime = stripTrailingSlashes(typeof runtimeDir === "string" ? runtimeDir : "/");
-  const preferredDirectory = joinPosix(preferredRuntime, "bb");
   const fallbackDirectory = `${platform === "Darwin" ? "/private/tmp" : "/tmp"}/bb-${numericUid}`;
+
+  let preferredDirectory = "";
+  let preferredRuntime = "";
+  const hasExplicitSocketDir = typeof socketDir === "string" && socketDir.startsWith("/");
+  const hasStateHome = typeof stateHome === "string" && stateHome.startsWith("/");
+  const hasHomeDir = typeof homeDir === "string" && homeDir.startsWith("/");
+  const hasRuntimeDir = typeof runtimeDir === "string" && runtimeDir.startsWith("/");
+
+  if (hasExplicitSocketDir) {
+    preferredDirectory = stripTrailingSlashes(socketDir);
+    preferredRuntime = preferredDirectory;
+  } else if (hasStateHome) {
+    preferredRuntime = stripTrailingSlashes(stateHome);
+    preferredDirectory = joinPosix(preferredRuntime, "stratacat/agent");
+  } else if (hasHomeDir) {
+    preferredRuntime = stripTrailingSlashes(homeDir);
+    preferredDirectory = joinPosix(preferredRuntime, ".local/state/stratacat/agent");
+  } else {
+    preferredRuntime = stripTrailingSlashes(typeof runtimeDir === "string" ? runtimeDir : "/");
+    preferredDirectory = joinPosix(preferredRuntime, "bb");
+  }
 
   let directory = preferredDirectory;
   let usedFallback = false;
+  const hasPreferred = hasExplicitSocketDir || hasStateHome || hasHomeDir || hasRuntimeDir;
   // The protocol budget leaves room for the slash, profile hash, pid, suffix,
   // and future-proofing of very large pids. It is deliberately stricter than
   // measuring only the current leaf name.
-  if (!absoluteRuntime || utf8ByteLength(directory) + AGENT_SOCKET_PATH_BUDGET > AGENT_SOCKET_MAX_PATH_BYTES) {
+  if (!hasPreferred || utf8ByteLength(directory) + AGENT_SOCKET_PATH_BUDGET > AGENT_SOCKET_MAX_PATH_BYTES) {
     directory = fallbackDirectory;
     usedFallback = true;
   }

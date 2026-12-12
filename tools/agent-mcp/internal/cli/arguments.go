@@ -17,32 +17,48 @@ type command struct {
 }
 
 var commands = map[string]command{
-	"brands":         {"list_brands", nil},
-	"session start":  {"session_start", []string{"brand"}},
-	"session status": {"session_status", nil},
-	"session stop":   {"session_stop", nil},
-	"tabs":           {"list_tabs", nil},
-	"open":           {"open_tab", []string{"url"}},
-	"close":          {"close_tab", []string{"tab_id"}},
-	"release":        {"release_tab", []string{"tab_id"}},
-	"navigate":       {"navigate", []string{"tab_id", "url"}},
-	"snapshot":       {"snapshot", []string{"tab_id"}},
-	"extract":        {"extract", []string{"tab_id"}},
-	"fetch":          {"brand_fetch", []string{"tab_id", "url"}},
-	"screenshot":     {"screenshot", []string{"tab_id"}},
-	"click":          {"click", []string{"tab_id", "ref"}},
-	"hover":          {"hover", []string{"tab_id", "ref"}},
-	"drag":           {"drag", []string{"tab_id", "from_ref", "to_ref"}},
-	"scroll":         {"scroll", []string{"tab_id", "ref"}},
-	"fill":           {"fill", []string{"tab_id", "ref", "text"}},
-	"insert":         {"insert_text", []string{"tab_id", "text"}},
-	"press":          {"press_key", []string{"tab_id", "key"}},
-	"select":         {"select_option", []string{"tab_id", "ref", "value"}},
-	"batch":          {"batch_actions", []string{"tab_id", "steps"}},
-	"upload":         {"upload_file", []string{"tab_id", "ref"}},
-	"wait":           {"wait_for", []string{"tab_id"}},
-	"dialog":         {"handle_dialog", []string{"tab_id"}},
-	"handoff":        {"request_human_handoff", []string{"tab_id", "reason"}},
+	"brands":             {"list_brands", nil},
+	"info":               {"agent_info", nil},
+	"health":             {"agent_health", nil},
+	"session start":      {"session_start", []string{"brand"}},
+	"session attach":     {"session_attach", []string{"session_id", "session_token"}},
+	"session status":     {"session_status", nil},
+	"session heartbeat":  {"session_heartbeat", nil},
+	"session renew":      {"session_renew", nil},
+	"session stop":       {"session_stop", nil},
+	"session force-stop": {"session_force_stop", []string{"target_session_id"}},
+	"events":             {"events_poll", nil},
+	"lock":               {"brand_lock", []string{"name"}},
+	"tabs":               {"list_tabs", nil},
+	"open":               {"open_tab", []string{"url"}},
+	"claim":              {"claim_tab", []string{"tab_id"}},
+	"close":              {"close_tab", []string{"tab_id"}},
+	"release":            {"release_tab", []string{"tab_id"}},
+	"navigate":           {"navigate", []string{"tab_id", "url"}},
+	"snapshot":           {"snapshot", []string{"tab_id"}},
+	"find":               {"find", []string{"tab_id"}},
+	"extract":            {"extract", []string{"tab_id"}},
+	"fetch":              {"brand_fetch", []string{"tab_id", "url"}},
+	"screenshot":         {"screenshot", []string{"tab_id"}},
+	"save-pdf":           {"save_pdf", []string{"tab_id", "path_in_download_root"}},
+	"click":              {"click", []string{"tab_id", "ref"}},
+	"hover":              {"hover", []string{"tab_id", "ref"}},
+	"drag":               {"drag", []string{"tab_id", "from_ref", "to_ref"}},
+	"scroll":             {"scroll", []string{"tab_id", "ref"}},
+	"fill":               {"fill", []string{"tab_id", "ref", "text"}},
+	"fill-http-auth":     {"fill_http_auth", []string{"tab_id"}},
+	"insert":             {"insert_text", []string{"tab_id", "text"}},
+	"press":              {"press_key", []string{"tab_id", "key"}},
+	"select":             {"select_option", []string{"tab_id", "ref", "value"}},
+	"batch":              {"batch_actions", []string{"tab_id", "steps"}},
+	"upload":             {"upload_file", []string{"tab_id", "ref"}},
+	"wait":               {"wait_for", []string{"tab_id"}},
+	"dialog":             {"handle_dialog", []string{"tab_id"}},
+	"network log":        {"network_log", []string{"tab_id"}},
+	"network capture":    {"network_capture", []string{"tab_id"}},
+	"network body":       {"network_body", []string{"tab_id", "id"}},
+	"console":            {"console_log", []string{"tab_id"}},
+	"handoff":            {"request_human_handoff", []string{"tab_id", "reason"}},
 }
 
 type argument struct {
@@ -180,7 +196,7 @@ func validateObject(object map[string]json.RawMessage, schema *browser.Property)
 	return nil
 }
 
-func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool) (map[string]json.RawMessage, string, error) {
+func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool, globalBrand *string) (map[string]json.RawMessage, string, error) {
 	fields := make(map[string]*argument)
 	properties := make(map[string]browser.Property, len(tool.InputSchema.Properties))
 	for key, property := range tool.InputSchema.Properties {
@@ -194,6 +210,9 @@ func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool
 		name := strings.ReplaceAll(key, "_", "-")
 		arg := &argument{property: property}
 		fields[key] = arg
+		if fs.Lookup(name) != nil {
+			continue
+		}
 		description := property.Description
 		if description == "" {
 			description = property.Type
@@ -209,7 +228,7 @@ func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool
 		fs.Var(arg, name, description)
 	}
 	for alias, key := range map[string]string{"tab": "tab_id", "path": "paths", "asset-id": "asset_ids", "origin": "allowed_origins"} {
-		if arg := fields[key]; arg != nil {
+		if arg := fields[key]; arg != nil && fs.Lookup(alias) == nil {
 			canonical := "--" + strings.ReplaceAll(key, "_", "-")
 			if arg.property.Type == "array" {
 				fs.Func(alias, "Append one item to "+canonical, func(item string) error {
@@ -226,6 +245,13 @@ func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool
 	}
 	if err := parseFlags(fs, args); err != nil {
 		return nil, "", err
+	}
+	if globalBrand != nil && *globalBrand != "" {
+		if arg := fields["brand"]; arg != nil && arg.value == nil {
+			if err := arg.Set(*globalBrand); err != nil {
+				return nil, "", fmt.Errorf("brand: %w", err)
+			}
+		}
 	}
 	positional := fs.Args()
 	for _, key := range cmd.positional {

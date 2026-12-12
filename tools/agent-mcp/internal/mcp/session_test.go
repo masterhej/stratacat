@@ -24,15 +24,16 @@ func TestDefinitiveSessionRejection(t *testing.T) {
 				return nil, &protocol.Error{Code: -32001, Message: "rejected", Data: data}
 			})
 			s := session{target: client.Target{Socket: socket}, active: browser.SessionHandle{ID: "job", Token: "token"}}
+			defer s.shutdown()
 			status, _ := browser.Lookup("session_status")
 			if !authFailed {
 				_, err := s.call(context.Background(), status, map[string]json.RawMessage{"session_id": json.RawMessage(`"other"`)})
-				if err == nil || s.active.ID != "job" || s.conn == nil {
+				if err == nil || s.active.ID != "job" || s.bootConn == nil {
 					t.Fatal("unrelated rejection changed active session")
 				}
 			}
 			if _, err := s.call(context.Background(), status, map[string]json.RawMessage{}); err == nil ||
-				s.active.ID != "" || s.conn != nil {
+				s.active.ID != "" || s.sessionConn != nil {
 				t.Fatal("rejected handle survived")
 			}
 		})

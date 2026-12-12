@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"brandbrowser-agent/internal/browser"
 	"brandbrowser-agent/internal/client"
@@ -23,12 +25,19 @@ import (
 type options struct {
 	target                      client.Target
 	session                     browser.SessionHandle
+	brand                       string
+	cacheKey                    string
+	envSession                  bool
 	compact, noCache, showToken bool
 }
 
 func (o *options) flags(fs *flag.FlagSet) {
 	fs.StringVar(&o.target.Socket, "socket", o.target.Socket, "Browser agent socket path")
 	fs.StringVar(&o.target.Profile, "profile", o.target.Profile, "Browser profile name or hash")
+	fs.StringVar(&o.target.Instance, "instance", o.target.Instance, "Browser instance name")
+	fs.StringVar(&o.target.SocketDir, "socket-dir", o.target.SocketDir, "Directory containing browser agent sockets")
+	fs.StringVar(&o.brand, "brand", o.brand, "Brand profile name or UUID (selects cached session)")
+	fs.StringVar(&o.cacheKey, "cache-key", o.cacheKey, "CLI session cache namespace key")
 	fs.StringVar(&o.session.ID, "session", o.session.ID, "Agent session ID")
 	fs.StringVar(&o.session.Token, "token", o.session.Token, "Agent session token")
 	fs.BoolVar(&o.compact, "json", o.compact, "Print compact JSON")
@@ -132,10 +141,14 @@ func jsonRequested(args []string) bool {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer, seenTokens *[]string) error {
-	o := options{session: browser.SessionHandle{
-		ID:    envOrLegacy("STRATACAT_SESSION", "BRANDBROWSER_SESSION"),
-		Token: envOrLegacy("STRATACAT_SESSION_TOKEN", "BRANDBROWSER_SESSION_TOKEN"),
-	}}
+	envSessionID := envOrLegacy("STRATACAT_SESSION", "BRANDBROWSER_SESSION")
+	o := options{
+		session: browser.SessionHandle{
+			ID:    envSessionID,
+			Token: envOrLegacy("STRATACAT_SESSION_TOKEN", "BRANDBROWSER_SESSION_TOKEN"),
+		},
+		envSession: envSessionID != "",
+	}
 	rememberToken := func(tok string) {
 		if tok != "" && seenTokens != nil {
 			*seenTokens = append(*seenTokens, tok)
@@ -153,6 +166,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		}
 		return usageOrInvalidParams(err)
 	}
+	global.Visit(func(f *flag.Flag) {
+		if f.Name == "session" {
+			o.envSession = false
+		}
+	})
 	rememberToken(o.session.Token)
 	args = global.Args()
 	if len(args) == 0 {
@@ -169,14 +187,24 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	}
 	if name == "session" {
 		if len(args) == 0 {
-			return invalidParamsError(errors.New("usage: stratacat-agent session start|status|stop"))
+			return invalidParamsError(errors.New("usage: stratacat-agent session start|attach|status|heartbeat|renew|stop|force-stop|list|forget"))
 		}
 		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
-			fmt.Fprintln(out, "Usage: stratacat-agent session start|status|stop [flags]")
+			fmt.Fprintln(out, "Usage: stratacat-agent session start|attach|status|heartbeat|renew|stop|force-stop|list|forget [flags]")
+			return flag.ErrHelp
+		}
+		name, args = name+" "+args[0], args[1:]
+	} else if name == "network" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent network log|capture|body"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent network log|capture|body [flags]")
 			return flag.ErrHelp
 		}
 		name, args = name+" "+args[0], args[1:]
 	}
+
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
@@ -188,6 +216,71 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	}
 	o.flags(fs)
 	switch name {
+	case "version":
+		if err := parseFlags(fs, args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				printHelp()
+			}
+			return usageOrInvalidParams(err)
+		}
+		payload := map[string]any{
+			"client":           "stratacat-agent",
+			"client_version":   browser.ServerVersion,
+			"protocol_version": browser.ProtocolVersion,
+			"go_version":       runtime.Version(),
+			"os":               runtime.GOOS,
+			"arch":             runtime.GOARCH,
+		}
+		if o.compact {
+			return printJSON(out, payload, true)
+		}
+		fmt.Fprintf(out, "stratacat-agent %s (protocol %s, %s/%s)\n",
+			browser.ServerVersion, browser.ProtocolVersion, runtime.GOOS, runtime.GOARCH)
+		return nil
+
+	case "doctor":
+		if err := parseFlags(fs, args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				printHelp()
+			}
+			return usageOrInvalidParams(err)
+		}
+		return runDoctor(ctx, o, out)
+
+	case "session list":
+		if err := parseFlags(fs, args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				printHelp()
+			}
+			return usageOrInvalidParams(err)
+		}
+		return runSessionList(ctx, o, out)
+
+	case "session forget":
+		all := fs.Bool("all", false, "Forget all cached sessions in this cache namespace")
+		if err := parseFlags(fs, args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				printHelp()
+			}
+			return usageOrInvalidParams(err)
+		}
+		brand := o.brand
+		if brand == "" && fs.NArg() > 0 {
+			brand = fs.Arg(0)
+		}
+		if !*all && brand == "" {
+			return invalidParamsError(errors.New("session forget requires --brand NAME or --all"))
+		}
+		removed, err := forgetCachedSessions(o.cacheKey, brand, *all)
+		if err != nil {
+			return err
+		}
+		return printJSON(out, map[string]any{
+			"ok":        true,
+			"removed":   removed,
+			"cache_key": resolveCacheKey(o.cacheKey),
+		}, o.compact)
+
 	case "mcp", "discover":
 		if err := parseFlags(fs, args); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -201,14 +294,15 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		if name == "mcp" {
 			return mcp.Serve(ctx, in, out, mcp.Options{Target: o.target, Session: o.session})
 		}
-		if o.target.Socket != "" || o.target.Profile != "" || client.AgentSocketEnv() != "" {
+		if o.target.Socket != "" || o.target.Profile != "" || o.target.Instance != "" || client.AgentSocketEnv() != "" {
 			found, err := o.target.Resolve()
 			if err != nil {
 				return err
 			}
 			return printJSON(out, []client.Discovery{found}, o.compact)
 		}
-		return printJSON(out, client.Discover(), o.compact)
+		return printJSON(out, client.DiscoverInDirs(o.target.SocketDir), o.compact)
+
 	case "stage-file":
 		root := fs.String("root", "", "Session upload root")
 		path := fs.String("path", "", "File to stage relative to the root, or an absolute path beneath it")
@@ -238,19 +332,174 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if !ok {
 		return withErrorCode("internal_error", fmt.Errorf("tool %q is not registered", cmd.tool))
 	}
-	params, output, err := commandArgs(fs, args, cmd, tool)
+	params, output, err := commandArgs(fs, args, cmd, tool, &o.brand)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printHelp()
 		}
 		return usageOrInvalidParams(err)
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "session" {
+			o.envSession = false
+		}
+	})
 	return runCommand(ctx, o, tool, params, output, out, stderr, seenTokens)
+}
+
+func runSessionList(ctx context.Context, o options, out io.Writer) error {
+	cached, dir, err := listCachedSessions(o.cacheKey)
+	if err != nil {
+		return err
+	}
+	type item struct {
+		Brand     string `json:"brand"`
+		SessionID string `json:"session_id"`
+		Socket    string `json:"socket_path"`
+		SavedAt   int64  `json:"saved_at,omitempty"`
+		Live      bool   `json:"live"`
+		Status    string `json:"status,omitempty"`
+	}
+	items := make([]item, 0, len(cached))
+	for _, c := range cached {
+		entry := item{
+			Brand:     c.brandLabel(),
+			SessionID: c.ID,
+			Socket:    c.Socket,
+			SavedAt:   c.SavedAt,
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		conn, err := client.Connect(probeCtx, client.Target{Socket: c.Socket}, c.Token)
+		if err == nil {
+			var status struct {
+				Status string `json:"status"`
+			}
+			if callErr := conn.Call(probeCtx, "session.status", map[string]string{"session_id": c.ID}, &status); callErr == nil {
+				entry.Live = true
+				entry.Status = status.Status
+			}
+			conn.Close()
+		}
+		cancel()
+		items = append(items, entry)
+	}
+	return printJSON(out, map[string]any{
+		"cache_key": resolveCacheKey(o.cacheKey),
+		"cache_dir": dir,
+		"sessions":  items,
+	}, o.compact)
+}
+
+func runDoctor(ctx context.Context, o options, out io.Writer) error {
+	dirs := client.DiscoveryDirs(o.target.SocketDir)
+	type dirReport struct {
+		Path   string `json:"path"`
+		Exists bool   `json:"exists"`
+		Mode   string `json:"mode,omitempty"`
+	}
+	dirReports := make([]dirReport, 0, len(dirs))
+	for _, dir := range dirs {
+		rep := dirReport{Path: dir}
+		if st, err := os.Lstat(dir); err == nil {
+			rep.Exists = true
+			rep.Mode = fmt.Sprintf("%04o", st.Mode().Perm())
+		}
+		dirReports = append(dirReports, rep)
+	}
+	instances := client.DiscoverInDirs(o.target.SocketDir)
+	cached, cacheDir, _ := listCachedSessions(o.cacheKey)
+	type cachedSummary struct {
+		Brand     string `json:"brand"`
+		SessionID string `json:"session_id"`
+		Socket    string `json:"socket_path"`
+	}
+	cacheSummaries := make([]cachedSummary, 0, len(cached))
+	for _, c := range cached {
+		cacheSummaries = append(cacheSummaries, cachedSummary{
+			Brand:     c.brandLabel(),
+			SessionID: c.ID,
+			Socket:    c.Socket,
+		})
+	}
+
+	envVars := map[string]string{}
+	for _, key := range []string{
+		"STRATACAT_AGENT_SOCK", "BRANDBROWSER_AGENT_SOCK",
+		"STRATACAT_AGENT_SOCKET_DIR", "STRATACAT_INSTANCE", "STRATACAT_INSTANCE_NAME",
+		"STRATACAT_AGENT_PROFILE", "STRATACAT_SESSION",
+		"STRATACAT_CLIENT_NAME", "STRATACAT_CLIENT_ID",
+		"XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DISPLAY",
+	} {
+		if val := os.Getenv(key); val != "" {
+			envVars[key] = val
+		}
+	}
+
+	var warnings []string
+	if o.envSession && len(cached) > 0 {
+		matched := false
+		for _, c := range cached {
+			if c.ID == o.session.ID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			warnings = append(warnings, fmt.Sprintf("STRATACAT_SESSION=%q disagrees with cached session(s) in %s", o.session.ID, cacheDir))
+		}
+	}
+	if len(instances) == 0 {
+		warnings = append(warnings, "No live Stratacat agent instances discovered. Launch Stratacat with --agent (or STRATACAT_ENABLE_AGENT=1, or Settings > Tabs and browsing > Enable local AI agent runtime).")
+	}
+
+	var agentBrands []any
+	agentReachable := false
+	var probeTarget client.Target
+	hasExplicitTarget := o.target.Socket != "" || o.target.Profile != "" || o.target.Instance != "" || client.AgentSocketEnv() != "" || client.AgentInstanceEnv() != ""
+	if hasExplicitTarget {
+		if resolved, err := o.target.Resolve(); err == nil {
+			probeTarget = client.Target{Socket: resolved.Address()}
+		} else {
+			warnings = append(warnings, "Target resolution failed: "+err.Error())
+		}
+	} else if len(instances) > 0 {
+		probeTarget = client.Target{Socket: instances[0].Address()}
+	}
+	if probeTarget.Socket != "" {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		conn, err := client.Connect(probeCtx, probeTarget, "")
+		if err == nil {
+			agentReachable = true
+			var resp struct {
+				Brands []any `json:"brands"`
+			}
+			if conn.Call(probeCtx, "brands.list", map[string]any{}, &resp) == nil {
+				agentBrands = resp.Brands
+			}
+			conn.Close()
+		}
+		cancel()
+	}
+
+	report := map[string]any{
+		"client_version":   browser.ServerVersion,
+		"protocol_version": browser.ProtocolVersion,
+		"socket_dirs":      dirReports,
+		"instances":        instances,
+		"agent_reachable":  agentReachable,
+		"brands":           agentBrands,
+		"cache_key":        resolveCacheKey(o.cacheKey),
+		"cache_dir":        cacheDir,
+		"cached_sessions":  cacheSummaries,
+		"env_overrides":    envVars,
+		"warnings":         warnings,
+	}
+	return printJSON(out, report, o.compact)
 }
 
 func runCommand(ctx context.Context, o options, tool browser.Tool, params map[string]json.RawMessage, output string, out, stderr io.Writer, seenTokens *[]string) error {
 	if tool.Session && !o.noCache {
-		if err := o.useCachedSession(); err != nil {
+		if err := o.useCachedSession(stderr); err != nil {
 			return err
 		}
 	}
@@ -262,6 +511,18 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 			return withErrorCode("session_not_found", errors.New("no active session; run session start or supply --session"))
 		}
 		params["session_id"], _ = json.Marshal(o.session.ID)
+	}
+	if tool.Method == "session.start" {
+		if params["client_name"] == nil {
+			if name := os.Getenv("STRATACAT_CLIENT_NAME"); name != "" {
+				params["client_name"], _ = json.Marshal(name)
+			}
+		}
+		if params["client_id"] == nil {
+			if cid := os.Getenv("STRATACAT_CLIENT_ID"); cid != "" {
+				params["client_id"], _ = json.Marshal(cid)
+			}
+		}
 	}
 	ctx, cancel := browser.PrepareCall(ctx, tool.Method, params)
 	defer cancel()
@@ -285,8 +546,20 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 		if seenTokens != nil {
 			*seenTokens = append(*seenTokens, started.Token)
 		}
+		var brandArg string
+		if raw := params["brand"]; len(raw) > 0 {
+			_ = json.Unmarshal(raw, &brandArg)
+		}
+		brandLabel := started.BrandName
+		if brandLabel == "" {
+			brandLabel = brandArg
+		}
 		if !o.noCache {
-			if err := saveSession(cachedSession{SessionHandle: started, Socket: conn.SocketPath()}); err != nil {
+			if err := saveSession(o.cacheKey, cachedSession{
+				SessionHandle: started,
+				Socket:        conn.SocketPath(),
+				Brand:         brandLabel,
+			}); err != nil {
 				fmt.Fprintln(stderr, "could not save session handle:", err)
 			}
 		}
@@ -296,7 +569,7 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 		}
 	case "session.stop":
 		if !o.noCache {
-			if err := clearSession(o.session.ID, conn.SocketPath()); err != nil {
+			if err := clearSession(o.cacheKey, o.session.ID, conn.SocketPath()); err != nil {
 				fmt.Fprintln(stderr, "could not clear session handle:", err)
 			}
 		}
@@ -344,12 +617,14 @@ func envOrLegacy(primary, legacy string) string {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage: stratacat-agent [options] command [arguments]
 Commands:
-  mcp, discover, stage-file
-  brands, session start|status|stop, tabs, open, close, release, navigate
-  snapshot, extract, fetch, screenshot, click, hover, drag, scroll
-  fill, insert, press, select, batch, upload, wait, dialog, handoff
+  mcp, discover, doctor, health, info, version, stage-file
+  brands, session start|attach|status|heartbeat|renew|stop|force-stop|list|forget
+  events, lock, tabs, open, claim, close, release, navigate
+  snapshot, find, extract, fetch, screenshot, save-pdf
+  click, hover, drag, scroll, fill, fill-http-auth, insert, press, select, batch, upload
+  wait, dialog, network log|capture|body, console, handoff
 
-Options: --socket PATH, --profile NAME, --session ID, --token TOKEN, --json, --no-cache, --show-token
+Options: --socket PATH, --socket-dir DIR, --instance NAME, --profile NAME, --brand NAME, --cache-key KEY, --session ID, --token TOKEN, --json, --no-cache, --show-token
 Run a command with --help for its flags.
 `)
 }

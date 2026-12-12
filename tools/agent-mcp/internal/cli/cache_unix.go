@@ -31,8 +31,8 @@ func openCacheDir(dir string) (*os.File, error) {
 	return openCachePath(dir, syscall.O_DIRECTORY, syscall.S_IFDIR, 0700)
 }
 
-func openCacheFile(parent *os.File) (*os.File, error) {
-	path := filepath.Join(parent.Name(), cacheFilename)
+func openCacheFile(parent *os.File, filename string) (*os.File, error) {
+	path := filepath.Join(parent.Name(), filename)
 	f, err := openCachePath(path, syscall.O_NONBLOCK, syscall.S_IFREG, 0600)
 	if err != nil {
 		return nil, err

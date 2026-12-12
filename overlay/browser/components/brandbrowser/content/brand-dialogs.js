@@ -291,7 +291,26 @@ var BrandDialogs = class {
     };
     agentEnabled.addEventListener("change", updateAllowedOrigins);
     updateAllowedOrigins();
-    agent.append(agentEnabledField, this.field("agent-allowed-origins", allowedOrigins));
+    const agentGlobalHint = controller.label(
+      controller.element("p", "brandbrowser-field-note"),
+      "agent-global-hint",
+    );
+    const openGlobalSettings = controller.button("agent-open-global-settings", () => {
+      try {
+        controller.window.openPreferences?.("general-tabs");
+      } catch {
+        try {
+          controller.window.openTrustedLinkIn?.("about:preferences#general", "tab");
+        } catch {}
+      }
+      dialog.close();
+    }, "brandbrowser-agent-global-link");
+    agent.append(
+      agentEnabledField,
+      this.field("agent-allowed-origins", allowedOrigins),
+      agentGlobalHint,
+      openGlobalSettings,
+    );
 
     fields.append(identity, social.field, paths, route.field, route.safeguards, agent);
     const cancel = controller.button("cancel", () => dialog.close());

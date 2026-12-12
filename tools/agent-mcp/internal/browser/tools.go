@@ -108,8 +108,10 @@ func callTimeout(args map[string]json.RawMessage) time.Duration {
 }
 
 type SessionHandle struct {
-	ID    string `json:"session_id"`
-	Token string `json:"session_token"`
+	ID        string `json:"session_id"`
+	Token     string `json:"session_token"`
+	BrandName string `json:"brand_name,omitempty"`
+	BrandUUID string `json:"brand_uuid,omitempty"`
 }
 
 type Screenshot struct {

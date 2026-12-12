@@ -13,6 +13,7 @@ import { PRESET_IDS, PRIVACY_PRESETS } from "../core/BrandPrivacyPresets.mjs";
 import { ENDPOINT_KEYS, normalizeRefererOrigin } from "../core/BrandEndpointPolicy.mjs";
 import * as DarkModeSchema from "../core/BrandDarkModeSchema.mjs";
 import * as AgentProtocol from "../core/BrandAgentProtocol.mjs";
+import * as AgentAuthLogic from "../core/BrandAgentAuthLogic.mjs";
 import * as BrandSchema from "../core/BrandSchema.mjs";
 
 const { STEALTH_UNDER_RFP_PREF } = DarkModeSchema;
@@ -4949,6 +4950,7 @@ test("Agent server caps clients, expires unauthenticated clients, and cleans up 
   const errors = [];
   const server = loadBrandService("BrandAgentServer", {
     ...AgentProtocol,
+    ...AgentAuthLogic,
     Cr: { NS_BINDING_ABORTED: 1 },
     Ci: {},
     Cc: {

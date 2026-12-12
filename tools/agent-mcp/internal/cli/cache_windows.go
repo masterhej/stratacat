@@ -53,8 +53,8 @@ func openCacheDir(dir string) (*os.File, error) {
 	return openCachePath(dir, os.ModeDir)
 }
 
-func openCacheFile(parent *os.File) (*os.File, error) {
-	return openCachePath(filepath.Join(parent.Name(), cacheFilename), 0)
+func openCacheFile(parent *os.File, filename string) (*os.File, error) {
+	return openCachePath(filepath.Join(parent.Name(), filename), 0)
 }
 
 func openCachePath(path string, kind os.FileMode) (*os.File, error) {

@@ -965,3 +965,34 @@ diff --git a/browser/modules/PermissionUI.sys.mjs b/browser/modules/PermissionUI
  
      if (this.usePermissionManager && this.permissionKey) {
        // If we're reading and setting permissions, then we need
+diff --git a/browser/components/BrowserContentHandler.sys.mjs b/browser/components/BrowserContentHandler.sys.mjs
+--- a/browser/components/BrowserContentHandler.sys.mjs
++++ b/browser/components/BrowserContentHandler.sys.mjs
+@@ -759,5 +759,27 @@ export function nsBrowserContentHandler() {}
+   /* nsICommandLineHandler */
+   handle: function bch_handle(cmdLine) {
++    if (cmdLine.handleFlag("agent", false)) {
++      Services.env.set("STRATACAT_ENABLE_AGENT", "1");
++    }
++    if (cmdLine.handleFlag("agent-management", false)) {
++      Services.env.set("STRATACAT_AGENT_MANAGEMENT", "1");
++    }
++    if (cmdLine.handleFlag("no-first-run", false)) {
++      Services.env.set("STRATACAT_NO_ONBOARDING", "1");
++    }
++    try {
++      let agentSocketDir = cmdLine.handleFlagWithParam("agent-socket-dir", false);
++      if (agentSocketDir) {
++        Services.env.set("STRATACAT_AGENT_SOCKET_DIR", agentSocketDir);
++      }
++    } catch (ex) {}
++    try {
++      let agentInstance = cmdLine.handleFlagWithParam("agent-instance", false);
++      if (agentInstance) {
++        Services.env.set("STRATACAT_INSTANCE_NAME", agentInstance);
++      }
++    } catch (ex) {}
++
+     if (
+       cmdLine.handleFlag("kiosk", false) ||
+       cmdLine.handleFlagWithParam("kiosk-monitor", false)
