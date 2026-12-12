@@ -237,9 +237,7 @@ function pruneAndFilterNode(node, { interactiveOnly, viewportOnly, viewport, rol
   }];
 }
 
-function assignPrioritizedBudget(root, maxNodes) {
-  // Collect all meaningful nodes in DFS order, then prioritize interactive/editable
-  // nodes first so small max_nodes budgets always include form controls (#21).
+function prioritizedMeaningfulItems(root) {
   const all = [];
   const collect = (node, parent) => {
     if (!node) return;
@@ -249,15 +247,6 @@ function assignPrioritizedBudget(root, maxNodes) {
     }
   };
   collect(root, null);
-
-  const countMeaningful = all.filter(item => item.order > 0 && !isUnnamedGroup(item.node)).length;
-  if (maxNodes === 0) {
-    return { tree: { ...root, children: [] }, emitted: 0, total: countMeaningful, omitted: countMeaningful, truncated: countMeaningful > 0 };
-  }
-  if (!Number.isSafeInteger(maxNodes) || maxNodes < 0 || countMeaningful <= maxNodes) {
-    return { tree: root, emitted: countMeaningful, total: countMeaningful, omitted: 0, truncated: false };
-  }
-
   const interactiveItems = [];
   const otherItems = [];
   for (const item of all) {
@@ -270,19 +259,10 @@ function assignPrioritizedBudget(root, maxNodes) {
       otherItems.push(item);
     }
   }
+  return [...interactiveItems, ...otherItems];
+}
 
-  const selected = new Set([root]);
-  let emitted = 0;
-  for (const item of [...interactiveItems, ...otherItems]) {
-    if (emitted >= maxNodes) {
-      break;
-    }
-    selected.add(item.node);
-    emitted++;
-  }
-
-  // Rebuild tree retaining only selected nodes, splicing descendants of omitted
-  // intermediate ancestors directly into the nearest kept ancestor.
+function rebuildSelectedTree(root, selected) {
   const rebuild = (node, isRoot = false) => {
     if (!node) return [];
     const keptChildren = [];
@@ -296,10 +276,60 @@ function assignPrioritizedBudget(root, maxNodes) {
     }
     return keptChildren;
   };
+  return rebuild(root, true)[0] ?? { ...root, children: [] };
+}
 
-  const tree = rebuild(root, true)[0] ?? { ...root, children: [] };
-  const omitted = Math.max(0, countMeaningful - emitted);
-  return { tree, emitted, total: countMeaningful, omitted, truncated: omitted > 0 };
+function assignPrioritizedBudget(root, maxNodes, cursor = 0) {
+  // Collect meaningful nodes in DFS order, then prioritize interactive/editable
+  // nodes first so small max_nodes budgets always include form controls (#21).
+  const orderedItems = prioritizedMeaningfulItems(root);
+  const total = orderedItems.length;
+  const start = Math.max(0, Math.min(total, Number.isSafeInteger(cursor) ? cursor : 0));
+  if (maxNodes === 0 || start >= total) {
+    const emitted = 0;
+    return {
+      tree: { ...root, children: [] },
+      emitted,
+      total,
+      omitted: Math.max(0, total - start),
+      truncated: total - start > 0,
+      cursor: start,
+      nextCursor: total - start > 0 ? start : null,
+    };
+  }
+
+  const remaining = total - start;
+  const limit = !Number.isSafeInteger(maxNodes) || maxNodes < 0
+    ? remaining
+    : Math.min(maxNodes, remaining);
+  const selected = new Set([root]);
+  let emitted = 0;
+  for (const item of orderedItems.slice(start, start + limit)) {
+    selected.add(item.node);
+    emitted++;
+  }
+  const tree = rebuildSelectedTree(root, selected);
+  const omitted = Math.max(0, total - start - emitted);
+  return {
+    tree,
+    emitted,
+    total,
+    omitted,
+    truncated: omitted > 0,
+    cursor: start,
+    nextCursor: omitted > 0 ? start + emitted : null,
+  };
+}
+
+function serializedEnvelopeBytes(tree, envelopeBase = null) {
+  try {
+    const serialized = envelopeBase && typeof envelopeBase === "object"
+      ? JSON.stringify({ ...envelopeBase, tree })
+      : JSON.stringify(tree);
+    return encoder.encode(serialized ?? "null").byteLength;
+  } catch {
+    return Number.MAX_SAFE_INTEGER;
+  }
 }
 
 function compactBoxArray(box) {
@@ -351,7 +381,10 @@ function projectNode(node, { includeBoxes = false, fieldSet = null }) {
 }
 
 /**
- * Full Wave 6 post-processing pipeline for snapshot trees (#21, #38, #41).
+ * Full snapshot post-processing pipeline (#21, #38, #41). When max_bytes is
+ * supplied the measured size is the full serialized envelope (envelopeBase plus
+ * the tree), not merely the tree payload. cursor is a deterministic position in
+ * the prioritized meaningful-node stream and next_cursor continues that stream.
  */
 export function processSnapshotTree(root, {
   interactiveOnly = false,
@@ -361,9 +394,14 @@ export function processSnapshotTree(root, {
   includeBoxes = false,
   fields = null,
   maxNodes = 2400,
+  maxBytes = null,
+  max_bytes = maxBytes,
+  cursor = 0,
+  envelopeBase = null,
+  envelope = null,
 } = {}) {
   if (!root) {
-    return { tree: null, emitted: 0, total: 0, omitted: 0, truncated: false };
+    return { tree: null, emitted: 0, total: 0, omitted: 0, truncated: false, cursor: 0 };
   }
   const roleSet = Array.isArray(roles) && roles.length
     ? new Set(roles.map(r => String(r ?? "").trim().toLowerCase()).filter(Boolean))
@@ -380,18 +418,58 @@ export function processSnapshotTree(root, {
     isRoot: true,
   })[0] ?? { role: root.role ?? "document", name: root.name ?? "", children: [] };
 
-  const budgeted = assignPrioritizedBudget(pruned, maxNodes);
-  const projected = projectNode(budgeted.tree, {
-    includeBoxes: Boolean(includeBoxes),
-    fieldSet,
+  const normalizedCursor = Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0;
+  const byteCap = Number.isSafeInteger(max_bytes) && max_bytes > 0 ? max_bytes : null;
+  const envelopeFields = envelopeBase ?? envelope ?? null;
+  const projectBudget = budgeted => ({
+    budgeted,
+    projected: projectNode(budgeted.tree, { includeBoxes: Boolean(includeBoxes), fieldSet }),
   });
+  const measure = candidate => serializedEnvelopeBytes(candidate.projected, envelopeFields);
 
+  let nodeLimit = Number.isSafeInteger(maxNodes) && maxNodes >= 0 ? maxNodes : 2400;
+  let selected = projectBudget(assignPrioritizedBudget(pruned, nodeLimit, normalizedCursor));
+  let envelopeBytes = measure(selected);
+  let byteTruncated = false;
+
+  if (byteCap && envelopeBytes > byteCap) {
+    byteTruncated = true;
+    let low = 0;
+    let high = Math.max(0, nodeLimit);
+    let best = projectBudget(assignPrioritizedBudget(pruned, 0, normalizedCursor));
+    let bestBytes = measure(best);
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      const candidate = projectBudget(assignPrioritizedBudget(pruned, mid, normalizedCursor));
+      const bytes = measure(candidate);
+      if (bytes <= byteCap) {
+        best = candidate;
+        bestBytes = bytes;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    selected = best;
+    envelopeBytes = bestBytes;
+  }
+
+  const budgeted = selected.budgeted;
+  const omitted = Math.max(0, budgeted.total - budgeted.cursor - budgeted.emitted);
+  const nextCursor = omitted > 0 && budgeted.emitted > 0
+    ? budgeted.cursor + budgeted.emitted
+    : (omitted > 0 ? budgeted.cursor : null);
   return {
-    tree: projected,
+    tree: selected.projected,
     emitted: budgeted.emitted,
     total: budgeted.total,
-    omitted: budgeted.omitted,
-    truncated: budgeted.truncated,
+    omitted,
+    truncated: Boolean(budgeted.truncated || byteTruncated || omitted > 0),
+    byte_truncated: byteTruncated,
+    cursor: normalizedCursor,
+    ...(nextCursor != null && omitted > 0 ? { next_cursor: nextCursor } : {}),
+    envelope_bytes: envelopeBytes,
+    max_bytes: byteCap ?? undefined,
   };
 }
 
@@ -438,9 +516,14 @@ export function renderCompactTree(root, { maxBytes = null } = {}) {
   const emittedRefLines = new Map();
   let bytes = 0;
   let truncated = false;
-  const byteCap = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : Infinity;
+  const byteCap = maxBytes === null || maxBytes === undefined
+    ? Infinity
+    : Number.isSafeInteger(maxBytes) && maxBytes >= 0
+      ? maxBytes
+      : Infinity;
+  const keyFor = (ref, parentRef, ordinal) => JSON.stringify([String(ref ?? ""), String(parentRef ?? ""), Number(ordinal) || 0]);
 
-  function append(node, depth) {
+  function append(node, depth, parentRef = "", ordinal = 0) {
     if (!node || truncated) {
       return;
     }
@@ -454,21 +537,32 @@ export function renderCompactTree(root, { maxBytes = null } = {}) {
         truncated = true;
         return;
       }
+      if (byteCap === 0) {
+        truncated = true;
+        return;
+      }
       lines.push(line);
       if (node.ref) {
-        emittedRefLines.set(node.ref, formatted);
+        const entry = {
+          ref: String(node.ref),
+          parent_ref: String(parentRef ?? ""),
+          ordinal: Number(ordinal) || 0,
+          line: formatted,
+        };
+        emittedRefLines.set(keyFor(entry.ref, entry.parent_ref, entry.ordinal), entry);
       }
       bytes += lineBytes;
     }
+    let childOrdinal = 0;
     for (const child of node.children ?? []) {
-      append(child, nextDepth);
+      append(child, nextDepth, node.ref ?? parentRef, childOrdinal++);
       if (truncated) {
         return;
       }
     }
   }
 
-  append(root, 0);
+  append(root, 0, "", 0);
   return {
     compactTree: lines.join("\n"),
     truncated,
@@ -478,40 +572,94 @@ export function renderCompactTree(root, { maxBytes = null } = {}) {
 }
 
 /**
- * Build a Map<ref, compactLine> for O(N) keyed snapshot diffs (#22).
+ * Build a structurally keyed Map for O(N) snapshot diffs (#22). The key is
+ * (ref, parent_ref, ordinal); the entry value carries that tuple plus the
+ * compact line. Including structure in the key makes moves add/remove pairs
+ * instead of false in-place updates and avoids relying on a synthetic document
+ * fallback when only unreferenced chrome changed.
  */
 export function flattenRefLines(root) {
   const map = new Map();
-  function walk(node) {
+  const keyFor = (ref, parentRef, ordinal) => JSON.stringify([String(ref ?? ""), String(parentRef ?? ""), Number(ordinal) || 0]);
+  function walk(node, parentRef = "", ordinal = 0) {
     if (!node || typeof node !== "object") {
       return;
     }
     if (node.ref) {
-      map.set(node.ref, formatCompactLine(node));
+      const entry = {
+        ref: String(node.ref),
+        parent_ref: String(parentRef ?? ""),
+        ordinal: Number(ordinal) || 0,
+        line: formatCompactLine(node),
+      };
+      map.set(keyFor(entry.ref, entry.parent_ref, entry.ordinal), entry);
     }
+    let childOrdinal = 0;
     for (const child of node.children ?? []) {
-      walk(child);
+      walk(child, node.ref ?? parentRef, childOrdinal++);
     }
   }
   walk(root);
   return map;
 }
 
+function normalizedDiffEntry(key, value) {
+  if (value && typeof value === "object" && Object.hasOwn(value, "line")) {
+    return {
+      ref: String(value.ref ?? ""),
+      parent_ref: String(value.parent_ref ?? ""),
+      ordinal: Number(value.ordinal) || 0,
+      line: String(value.line ?? ""),
+      key,
+    };
+  }
+  // Backward compatibility for callers that still pass Map<ref,line>.
+  return {
+    ref: String(key),
+    parent_ref: "",
+    ordinal: 0,
+    line: String(value ?? ""),
+    key,
+  };
+}
+
+function diffPayload(op, entry) {
+  return {
+    op,
+    ref: entry.ref,
+    parent_ref: entry.parent_ref,
+    ordinal: entry.ordinal,
+    line: entry.line,
+  };
+}
+
 /**
- * Compute real keyed diff between two ref->line maps (#22).
+ * Compute a true keyed structural diff between two flattened snapshots (#22).
+ * No @document sentinel is emitted: if ref-bearing structure is unchanged,
+ * changes is legitimately empty even when unrelated envelope metadata changed.
  */
 export function computeKeyedDiff(prevMap, nextMap) {
+  const prev = new Map();
+  const next = new Map();
+  for (const [key, value] of prevMap?.entries?.() ?? []) {
+    prev.set(key, normalizedDiffEntry(key, value));
+  }
+  for (const [key, value] of nextMap?.entries?.() ?? []) {
+    next.set(key, normalizedDiffEntry(key, value));
+  }
+
   const changes = [];
-  for (const [ref, nextLine] of nextMap.entries()) {
-    if (!prevMap.has(ref)) {
-      changes.push({ op: "add", ref, line: nextLine });
-    } else if (prevMap.get(ref) !== nextLine) {
-      changes.push({ op: "update", ref, line: nextLine });
+  for (const [key, nextEntry] of next.entries()) {
+    const prevEntry = prev.get(key);
+    if (!prevEntry) {
+      changes.push(diffPayload("add", nextEntry));
+    } else if (prevEntry.line !== nextEntry.line) {
+      changes.push(diffPayload("update", nextEntry));
     }
   }
-  for (const [ref, prevLine] of prevMap.entries()) {
-    if (!nextMap.has(ref)) {
-      changes.push({ op: "remove", ref, line: prevLine });
+  for (const [key, prevEntry] of prev.entries()) {
+    if (!next.has(key)) {
+      changes.push(diffPayload("remove", prevEntry));
     }
   }
   return {

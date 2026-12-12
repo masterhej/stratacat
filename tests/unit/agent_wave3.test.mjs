@@ -744,11 +744,11 @@ test("Wave 3 (#26, #15): WebAuthn/permission/HTTP auth prompts + fill_http_auth 
 });
 
 test("Wave 3 (#2): BrandAgentChild click/drag always clears _heldMouseButtons in finally", () => {
-  const childSource = fs.readFileSync(
-    path.join(REPO_ROOT, "overlay/browser/components/brandbrowser/actors/BrandAgentChild.sys.mjs"),
+  const synthSource = fs.readFileSync(
+    path.join(REPO_ROOT, "overlay/browser/components/brandbrowser/actors/child/AgentInputSynthesizer.sys.mjs"),
     "utf8",
   );
-  const finallyMatches = childSource.match(/finally\s*\{\s*this\._heldMouseButtons\s*&=\s*~buttons;/gu) ?? [];
+  const finallyMatches = synthSource.match(/finally\s*\{\s*this\._heldMouseButtons\s*&=\s*~buttons;/gu) ?? [];
   assert.equal(finallyMatches.length, 2, "both click() and drag() must release _heldMouseButtons in finally");
 });
 

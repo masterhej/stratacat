@@ -32,99 +32,12 @@ import * as BrandAgentLifecycle from "../../overlay/browser/components/brandbrow
 import * as BrandAgentAuthLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs";
 import * as BrandAgentAdminLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs";
 
+import { loadGeckoModule as loadGeckoModuleRecursive } from "./_helpers/load_gecko_module.mjs";
+
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
 function loadGeckoModule(relPath, moduleMap = {}, globals = {}) {
-  const fullPath = path.join(REPO_ROOT, relPath);
-  const raw = fs.readFileSync(fullPath, "utf8");
-  const lines = [];
-  const imports = [];
-  let inImport = false;
-  let importBuf = "";
-  for (const line of raw.split("\n")) {
-    if (!inImport && /^\s*import\s+/u.test(line)) {
-      inImport = true;
-      importBuf = line;
-      if (/from\s+["'][^"']+["']\s*;?\s*$/u.test(line)) {
-        imports.push(importBuf);
-        inImport = false;
-        importBuf = "";
-      }
-      continue;
-    }
-    if (inImport) {
-      importBuf += "\n" + line;
-      if (/from\s+["'][^"']+["']\s*;?\s*$/u.test(line)) {
-        imports.push(importBuf);
-        inImport = false;
-        importBuf = "";
-      }
-      continue;
-    }
-    lines.push(line);
-  }
-
-  const preamble = [];
-  for (const stmt of imports) {
-    const m = /import\s+([\s\S]+?)\s+from\s+["']([^"']+)["']/u.exec(stmt);
-    if (!m) continue;
-    const spec = m[1].trim();
-    const uri = m[2];
-    if (spec.startsWith("{")) {
-      const names = spec
-        .slice(1, -1)
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean)
-        .map(s => s.replace(/\s+as\s+/u, ": "));
-      preamble.push(`const { ${names.join(", ")} } = __imports[${JSON.stringify(uri)}];`);
-    } else {
-      preamble.push(`const ${spec} = __imports[${JSON.stringify(uri)}];`);
-    }
-  }
-
-  const exportedNames = [];
-  const body = lines
-    .join("\n")
-    .replace(/^export\s+(?:async\s+)?function\s+([A-Za-z0-9_$]+)/gmu, (_, name) => {
-      exportedNames.push(name);
-      return `function ${name}`;
-    })
-    .replace(/^export\s+class\s+([A-Za-z0-9_$]+)/gmu, (_, name) => {
-      exportedNames.push(name);
-      return `class ${name}`;
-    })
-    .replace(/^export\s+const\s+([A-Za-z0-9_$]+)/gmu, (_, name) => {
-      exportedNames.push(name);
-      return `const ${name}`;
-    });
-
-  const wrapped = `(function(__imports) {\n${preamble.join("\n")}\n${body}\nreturn { ${exportedNames.join(", ")} };\n})`;
-  const sandbox = {
-    console,
-    TextEncoder,
-    TextDecoder,
-    URL,
-    WeakRef,
-    WeakMap,
-    FinalizationRegistry,
-    Set,
-    Map,
-    Uint8Array,
-    ArrayBuffer,
-    Promise,
-    Date,
-    Math,
-    JSON,
-    Object,
-    Array,
-    String,
-    Number,
-    Boolean,
-    RegExp,
-    Error,
-    TypeError,
-    RangeError,
+  const defaultGlobals = {
     btoa: str => Buffer.from(str, "binary").toString("base64"),
     setTimeout: (fn, ms) => {
       const t = setTimeout(fn, ms);
@@ -169,8 +82,7 @@ function loadGeckoModule(relPath, moduleMap = {}, globals = {}) {
     JSWindowActorParent: class {},
     ...globals,
   };
-  const fn = vm.runInNewContext(wrapped, sandbox, { filename: fullPath });
-  return fn(moduleMap);
+  return loadGeckoModuleRecursive(path.join(REPO_ROOT, relPath), moduleMap, defaultGlobals);
 }
 
 // Lightweight DOM simulator for Child/Parent actor tests.

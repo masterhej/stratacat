@@ -13,29 +13,12 @@ import * as BrandAgentChallenges from "../../overlay/browser/components/brandbro
 import * as BrandAgentSnapshot from "../../overlay/browser/components/brandbrowser/core/BrandAgentSnapshot.mjs";
 import * as BrandAgentAdminLogic from "../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs";
 
+import { loadGeckoModule as loadGeckoModuleRecursive } from "./_helpers/load_gecko_module.mjs";
+
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 
 function loadGeckoModule(relPath, moduleMap, globals = {}) {
-  let code = fs.readFileSync(path.join(repoRoot, relPath), "utf8");
-  code = code.replace(
-    /import\s*\{([\s\S]*?)\}\s*from\s*"([^"]+)";/gu,
-    (_m, names, spec) => {
-      const bindings = names.split(",").map(s => s.trim()).filter(Boolean)
-        .map(s => s.replace(/\s+as\s+/u, ": ")).join(", ");
-      return `const { ${bindings} } = __imports[${JSON.stringify(spec)}];`;
-    },
-  );
-  const exportsList = [];
-  code = code.replace(/export\s+const\s+(\w+)\s*=/gu, (_m, n) => { exportsList.push(n); return `const ${n} =`; });
-  code = code.replace(/export\s+function\s+(\w+)/gu, (_m, n) => { exportsList.push(n); return `function ${n}`; });
-  code = code.replace(/export\s+class\s+(\w+)/gu, (_m, n) => { exportsList.push(n); return `class ${n}`; });
-  code += `\nreturn { ${exportsList.join(", ")} };`;
-  const sandbox = {
-    console, setTimeout, clearTimeout, URL, Map, Set, WeakMap, WeakSet, Promise, Date, Math, Number, String, Array, Object, Boolean, Error, TypeError, JSON, RegExp, TextEncoder, TextDecoder, Uint8Array,
-    __imports: moduleMap,
-    ...globals,
-  };
-  return vm.runInNewContext(`(function(){\n${code}\n})()`, sandbox, { filename: path.join(repoRoot, relPath) });
+  return loadGeckoModuleRecursive(path.join(repoRoot, relPath), moduleMap, globals);
 }
 
 test("Wave 8 (#12, #50): two-phase inspect_secret_target + fill_secret nonce binding, replay/origin guards, and zero-leak audit", async () => {

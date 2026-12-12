@@ -4,7 +4,6 @@ import {
 import {
   computeKeyedDiff,
   flattenRefLines,
-  formatCompactLine,
   processSnapshotTree,
   renderCompactTree,
 } from "resource:///modules/brandbrowser/core/BrandAgentSnapshot.mjs";
@@ -151,6 +150,33 @@ function errorOutcome(outcome, detail = "") {
   return error;
 }
 
+
+function isExpectedActorLookupError(error) {
+  const text = `${error?.name ?? ""} ${error?.message ?? error ?? ""}`;
+  return /InvalidStateError|cannot send at the moment|ActorDestroyed|NoSuchActor|dead object|actor.*(?:destroy|gone|missing)|not[_ ]initialized|not available|browsing context.*(?:closed|destroyed)|NS_ERROR_DOM_INVALID_STATE_ERR|NS_ERROR_NOT_INITIALIZED|NS_ERROR_NOT_AVAILABLE|NS_ERROR_ILLEGAL_VALUE/iu.test(text);
+}
+
+class ImmutableFrameMap extends Map {
+  constructor(entries = []) {
+    super();
+    for (const [key, value] of entries instanceof Map ? entries.entries() : entries) {
+      const frozenValue = value && typeof value === "object"
+        ? Object.freeze({
+            ...value,
+            rootOffset: value.rootOffset ? Object.freeze({ ...value.rootOffset }) : value.rootOffset,
+            frameBoxRoot: value.frameBoxRoot ? Object.freeze({ ...value.frameBoxRoot }) : value.frameBoxRoot,
+            clip: value.clip ? Object.freeze({ ...value.clip }) : value.clip,
+          })
+        : value;
+      super.set(key, frozenValue);
+    }
+    Object.freeze(this);
+  }
+  set() { throw new TypeError("discovered frame Map is immutable"); }
+  delete() { throw new TypeError("discovered frame Map is immutable"); }
+  clear() { throw new TypeError("discovered frame Map is immutable"); }
+}
+
 export class BrandAgentParent extends JSWindowActorParent {
   constructor() {
     super();
@@ -185,6 +211,113 @@ export class BrandAgentParent extends JSWindowActorParent {
     return owner;
   }
 
+
+  /**
+   * Discover same-process child frames into a per-call immutable Map. The map
+   * is seeded from the stable snapshot cache but never aliases or mutates it;
+   * callers explicitly adopt entries they need for follow-up mutation lanes.
+   */
+  async discoverChildFrames(rootBC = this.browsingContext, {
+    snapshotGen = 0,
+    leaseEpoch = 0,
+    seedFrames = null,
+  } = {}) {
+    const frames = new Map(seedFrames ?? this._frames ?? []);
+    if (!frames.has(0)) {
+      frames.set(0, {
+        frameIndex: 0,
+        actor: this,
+        browsingContext: rootBC,
+        browsingContextId: rootBC?.id ?? 0,
+        snapshotGen,
+        hostRef: null,
+        rootOffset: { x: 0, y: 0 },
+        parentFrameIndex: null,
+      });
+    }
+    const seenContexts = new Set([rootBC]);
+    let nextFrameIndex = Math.max(1, ...Array.from(frames.keys()).map(k => Number(k) + 1));
+
+    const visit = async (bc, parentIdx, parentActor) => {
+      for (const child of Array.from(bc?.children ?? [])) {
+        if (!child || seenContexts.has(child)) {
+          continue;
+        }
+        seenContexts.add(child);
+        let childActor = null;
+        try {
+          childActor = child.currentWindowGlobal?.getActor?.("BrandAgent") ?? null;
+        } catch (ex) {
+          if (!isExpectedActorLookupError(ex)) {
+            throw ex;
+          }
+          continue;
+        }
+        if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
+          continue;
+        }
+        let frameIndex = null;
+        for (const [idx, info] of frames.entries()) {
+          if (info.browsingContext === child && info.actor === childActor && info.hostRef) {
+            frameIndex = idx;
+            break;
+          }
+        }
+        if (frameIndex == null) {
+          const parentInfo = frames.get(parentIdx);
+          let bound = null;
+          try {
+            bound = await parentActor._query("BindFrameElement", {
+              browsingContextId: child.id ?? 0,
+              frameIndex: parentIdx,
+              expectedSnapshotGen: parentInfo?.snapshotGen ?? snapshotGen,
+              firstElementIndex: 1,
+              leaseEpoch,
+            });
+          } catch (ex) {
+            if (!isExpectedActorLookupError(ex)) {
+              throw ex;
+            }
+            continue;
+          }
+          if (bound?.outcome !== "ready" || !bound.hostRef) {
+            continue;
+          }
+          frameIndex = nextFrameIndex++;
+          const parentOffset = parentInfo?.rootOffset ?? { x: 0, y: 0 };
+          frames.set(frameIndex, {
+            frameIndex,
+            actor: childActor,
+            browsingContext: child,
+            browsingContextId: child.id ?? 0,
+            parentFrameIndex: parentIdx,
+            snapshotGen,
+            hostRef: bound.hostRef,
+            rootOffset: {
+              x: parentOffset.x + numberOrZero(bound.box?.x ?? bound.box?.left),
+              y: parentOffset.y + numberOrZero(bound.box?.y ?? bound.box?.top),
+            },
+            innerWindowId: numberOrZero(child.currentWindowGlobal?.innerWindowId),
+            principalOrigin: String(child.currentWindowGlobal?.documentPrincipal?.origin ?? ""),
+          });
+        }
+        await visit(child, frameIndex, childActor);
+      }
+    };
+    await visit(rootBC, 0, this);
+    return new ImmutableFrameMap(frames);
+  }
+
+  _adoptDiscoveredFrames(discovered) {
+    for (const [idx, info] of discovered?.entries?.() ?? []) {
+      const existing = this._frames.get(idx);
+      if (existing && (idx === 0 || (existing.snapshotGen ?? 0) >= (info?.snapshotGen ?? 0))) {
+        continue;
+      }
+      this._frames.set(idx, { ...info, rootOffset: { ...(info.rootOffset ?? { x: 0, y: 0 }) } });
+    }
+  }
+
   receiveMessage({ name, data }) {
     if (name === "BrandAgent:PickerOpening" && BrandAgentManager.isWindowAuthorized(this.manager)) {
       BrandAgentFileBroker.notePickerOpening({
@@ -213,7 +346,10 @@ export class BrandAgentParent extends JSWindowActorParent {
       }
       return await this.sendQuery(`BrandAgent:${command}`, { ...args, jobOwnerId: this.agentJobOwnerId });
     } catch (ex) {
-      return { outcome: args.ref || args.scope_ref ? "stale_ref" : "navigated", detail: ex?.message ?? String(ex) };
+      if (isExpectedActorLookupError(ex)) {
+        return { outcome: args.ref || args.scope_ref ? "stale_ref" : "navigated", detail: ex?.message ?? String(ex) };
+      }
+      throw ex;
     }
   }
 
@@ -230,6 +366,7 @@ export class BrandAgentParent extends JSWindowActorParent {
     max_nodes = DEFAULT_MAX_NODES,
     maxNodes = max_nodes,
     max_bytes = 24576,
+    cursor = 0,
     format = "json",
     pending_dialogs = [],
   } = {}) {
@@ -256,9 +393,9 @@ export class BrandAgentParent extends JSWindowActorParent {
       }
       throw error;
     }
-    for (const { actor } of frames.values()) {
-      actor._frames = frames;
-    }
+    // Keep the routing table private to this parent actor. Child frame actors
+    // must not share and mutate the same Map across lanes.
+    this._frames = new Map(frames);
 
     if (leaseEpoch && this._cacheLeaseEpoch && this._cacheLeaseEpoch !== leaseEpoch) {
       this._snapshotCache?.clear?.();
@@ -267,8 +404,11 @@ export class BrandAgentParent extends JSWindowActorParent {
       this._cacheLeaseEpoch = leaseEpoch;
     }
 
+    const pendingDialogs = Array.isArray(pending_dialogs) ? pending_dialogs : [];
+    const byteCap = Number.isSafeInteger(max_bytes) && max_bytes > 0 ? max_bytes : null;
+    const normalizedCursor = Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0;
     const effectiveMaxNodes = Number.isSafeInteger(maxNodes) && maxNodes >= 0 ? Math.min(maxNodes, 3000) : DEFAULT_MAX_NODES;
-    let processed = processSnapshotTree(collected?.tree ?? null, {
+    const processOptions = {
       interactiveOnly: Boolean(interactive_only),
       viewportOnly: Boolean(viewport_only),
       viewport: collected?.viewport ?? null,
@@ -276,42 +416,91 @@ export class BrandAgentParent extends JSWindowActorParent {
       includeBoxes: Boolean(include_boxes),
       fields: Array.isArray(fields) ? fields : null,
       maxNodes: effectiveMaxNodes,
+      cursor: normalizedCursor,
+    };
+    const envelopeBase = (refsCount = 0, omitted = 0, truncated = false, nextCursor = undefined) => ({
+      snapshot_gen: snapshotGen,
+      url: collected?.url ?? "",
+      title: collected?.title ?? "",
+      refs_count: refsCount,
+      omitted,
+      pending_dialogs: pendingDialogs,
+      truncated,
+      ...(collected?.challenge ? { challenge: collected.challenge } : {}),
+      ...(requestedDiffGenPlaceholder > 0 ? { diff_cache_miss: true } : {}),
+      viewport: collected?.viewport ?? null,
+      ...(nextCursor != null ? { next_cursor: nextCursor } : {}),
+      cursor: normalizedCursor,
     });
-    const byteCap = Number.isSafeInteger(max_bytes) && max_bytes > 0 ? max_bytes : null;
-    let byteTruncated = false;
-    let compact = null;
+    const requestedDiffGenPlaceholder = Number(diff_from_gen) || 0;
 
-    if (format === "compact") {
-      compact = renderCompactTree(processed.tree, { maxBytes: byteCap });
-    } else if (byteCap && processed.tree) {
-      let currentLimit = effectiveMaxNodes;
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const serializedBytes = snapshotTextEncoder.encode(JSON.stringify(processed.tree)).byteLength;
-        if (serializedBytes <= byteCap || currentLimit <= 1) {
-          if (serializedBytes > byteCap) {
-            byteTruncated = true;
-          }
+    let processed = processSnapshotTree(collected?.tree ?? null, processOptions);
+    if (format !== "compact" && byteCap) {
+      // Re-estimate twice because refs_count/omitted/truncated digit widths are
+      // themselves part of the full serialized envelope measured by max_bytes.
+      for (let pass = 0; pass < 3; pass++) {
+        const base = envelopeBase(countRefs(processed.tree), processed.omitted,
+          Boolean(processed.truncated || collected?.truncated), processed.next_cursor);
+        const candidate = processSnapshotTree(collected?.tree ?? null, {
+          ...processOptions,
+          maxBytes: byteCap,
+          envelopeBase: base,
+        });
+        if (candidate.emitted === processed.emitted && candidate.omitted === processed.omitted && pass > 0) {
+          processed = candidate;
           break;
         }
-        byteTruncated = true;
-        currentLimit = Math.max(1, Math.floor(currentLimit / 2));
-        processed = processSnapshotTree(collected?.tree ?? null, {
-          interactiveOnly: Boolean(interactive_only),
-          viewportOnly: Boolean(viewport_only),
-          viewport: collected?.viewport ?? null,
-          roles: Array.isArray(roles) ? roles : null,
-          includeBoxes: Boolean(include_boxes),
-          fields: Array.isArray(fields) ? fields : null,
-          maxNodes: currentLimit,
-        });
+        processed = candidate;
+      }
+    }
+
+    let byteTruncated = Boolean(processed.byte_truncated);
+    let compact = null;
+    if (format === "compact") {
+      if (!byteCap) {
+        compact = renderCompactTree(processed.tree);
+      } else {
+        const measureCompact = (text, refs = 0, omitted = processed.omitted, truncated = false) =>
+          snapshotTextEncoder.encode(JSON.stringify({
+            snapshot_gen: snapshotGen,
+            url: collected?.url ?? "",
+            title: collected?.title ?? "",
+            compact_tree: text,
+            refs_count: refs,
+            omitted,
+            pending_dialogs: pendingDialogs,
+            truncated,
+            ...(collected?.challenge ? { challenge: collected.challenge } : {}),
+            ...(requestedDiffGenPlaceholder > 0 ? { diff_cache_miss: true } : {}),
+            viewport: collected?.viewport ?? null,
+            cursor: normalizedCursor,
+          })).byteLength;
+        let low = 0;
+        let high = byteCap;
+        let best = renderCompactTree(processed.tree, { maxBytes: 1 });
+        let bestText = best.compactTree;
+        while (low <= high) {
+          const mid = Math.floor((low + high) / 2);
+          const candidate = renderCompactTree(processed.tree, { maxBytes: mid });
+          const bytes = measureCompact(candidate.compactTree, candidate.emittedRefs, processed.omitted,
+            Boolean(processed.truncated || collected?.truncated || candidate.truncated));
+          if (bytes <= byteCap) {
+            best = candidate;
+            bestText = candidate.compactTree;
+            low = mid + 1;
+          } else {
+            high = mid - 1;
+          }
+        }
+        compact = best;
+        byteTruncated ||= compact.truncated || measureCompact(bestText, compact.emittedRefs, processed.omitted,
+          Boolean(processed.truncated || collected?.truncated || compact.truncated)) > byteCap;
       }
     }
 
     const refLines = compact ? compact.emittedRefLines : flattenRefLines(processed.tree);
     const refsCount = compact ? compact.emittedRefs : countRefs(processed.tree);
     const hash = compact ? compact.compactTree : stableSerialize(processed.tree);
-    const pendingDialogs = Array.isArray(pending_dialogs) ? pending_dialogs : [];
-
     const requestedDiffGen = Number(diff_from_gen) || 0;
     const prevEntry = requestedDiffGen > 0 ? this._snapshotCache?.get?.(requestedDiffGen) ?? null : null;
     cacheSnapshotEntry(this, snapshotGen, { hash, refLines });
@@ -330,14 +519,11 @@ export class BrandAgentParent extends JSWindowActorParent {
           ...(collected?.challenge ? { challenge: collected.challenge } : {}),
         };
       }
-      const changes = diff.changes.length
-        ? diff.changes
-        : [{ op: "update", ref: "@document", line: formatCompactLine(processed.tree) }];
       return {
         snapshot_gen: snapshotGen,
         diff_from_gen: requestedDiffGen,
         unchanged: false,
-        changes,
+        changes: diff.changes,
         refs_count: refsCount,
         url: collected?.url ?? "",
         title: collected?.title ?? "",
@@ -355,10 +541,12 @@ export class BrandAgentParent extends JSWindowActorParent {
         refs_count: refsCount,
         omitted: processed.omitted,
         pending_dialogs: pendingDialogs,
-        truncated: Boolean(processed.truncated || collected?.truncated || compact.truncated),
+        truncated: Boolean(processed.truncated || collected?.truncated || compact.truncated || byteTruncated),
         ...(collected?.challenge ? { challenge: collected.challenge } : {}),
         ...(requestedDiffGen > 0 ? { diff_cache_miss: true } : {}),
         viewport: collected?.viewport ?? null,
+        cursor: normalizedCursor,
+        ...(processed.next_cursor != null ? { next_cursor: processed.next_cursor } : {}),
       };
     }
 
@@ -374,6 +562,8 @@ export class BrandAgentParent extends JSWindowActorParent {
       ...(collected?.challenge ? { challenge: collected.challenge } : {}),
       ...(requestedDiffGen > 0 ? { diff_cache_miss: true } : {}),
       viewport: collected?.viewport ?? null,
+      cursor: normalizedCursor,
+      ...(processed.next_cursor != null ? { next_cursor: processed.next_cursor } : {}),
     };
   }
 
@@ -519,7 +709,11 @@ export class BrandAgentParent extends JSWindowActorParent {
       let childActor = null;
       try {
         childActor = childContext.currentWindowGlobal?.getActor?.("BrandAgent") ?? null;
-      } catch (ex) {}
+      } catch (ex) {
+        if (!isExpectedActorLookupError(ex)) {
+          throw ex;
+        }
+      }
       if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
         truncated = true;
         continue;
@@ -643,10 +837,11 @@ export class BrandAgentParent extends JSWindowActorParent {
         return { outcome: "cross_frame_drag" };
       }
     }
-    return frameInfo.actor._performLocalInput(action, params, context, frameInfo);
+    return this._performLocalInput(action, params, context, frameInfo, frameInfo.actor);
   }
 
-  async _performLocalInput(action, params = {}, context = {}, frameInfo = null) {
+  async _performLocalInput(action, params = {}, context = {}, frameInfo = null, targetActor = null) {
+    targetActor ??= frameInfo?.actor ?? this;
     frameInfo ??= this._frames.get(params.frame_index ?? 0) ?? null;
     const mouseActions = new Set(["click", "hover", "drag", "scroll"]);
     const command = {
@@ -676,7 +871,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       const prepareArgs = action == "drag"
         ? { ref: params.from_ref ?? null, x: params.from_x, y: params.from_y, expectedSnapshotGen: context.snapshotGen ?? 0, leaseEpoch: context.leaseEpoch ?? 0 }
         : { ref: params.ref ?? null, x: params.x, y: params.y, useViewportCenter: localParams.useViewportCenter, expectedSnapshotGen: context.snapshotGen ?? 0, leaseEpoch: context.leaseEpoch ?? 0 };
-      const prepared = await this._query("PrepareTarget", prepareArgs);
+      const prepared = await targetActor._query("PrepareTarget", prepareArgs);
       if (prepared.outcome != "ready") {
         return prepared;
       }
@@ -685,7 +880,7 @@ export class BrandAgentParent extends JSWindowActorParent {
         return chain;
       }
       if (action == "drag") {
-        const end = await this._query("PrepareTarget", {
+        const end = await targetActor._query("PrepareTarget", {
           ref: params.to_ref ?? null,
           x: params.to_x,
           y: params.to_y,
@@ -707,20 +902,20 @@ export class BrandAgentParent extends JSWindowActorParent {
     if (grant) {
       const identity = { actionId: grant.actionId, leaseEpoch: context.leaseEpoch, expiresAt: grant.expiresAt };
       try {
-        const armed = await this._query("ArmPickerObserver", identity);
+        const armed = await targetActor._query("ArmPickerObserver", identity);
         if (armed.outcome !== "ready") {
           return armed;
         }
-        const clicked = await this._query(command, localParams);
+        const clicked = await targetActor._query(command, localParams);
         if (clicked.outcome !== "done") {
           return clicked;
         }
         return await grant.consumed ? clicked : { outcome: "chooser_cancelled", files: [] };
       } finally {
-        await this._query("ClearPickerObserver", identity);
+        await targetActor._query("ClearPickerObserver", identity);
       }
     }
-    const result = await this._query(command, localParams);
+    const result = await targetActor._query(command, localParams);
     if (result?.outcome == "stale_ref") {
       return { outcome: "stale_ref" };
     }
@@ -877,85 +1072,18 @@ export class BrandAgentParent extends JSWindowActorParent {
       });
     }
 
-    // Ensure top frame is registered at index 0.
-    if (!this._frames.has(0)) {
-      this._frames.set(0, {
-        frameIndex: 0,
-        actor: this,
-        browsingContext: this.browsingContext,
-        browsingContextId: this.browsingContext?.id ?? 0,
-        snapshotGen,
-        hostRef: null,
-        rootOffset: { x: 0, y: 0 },
-        parentFrameIndex: null,
-      });
-    }
+    const discovered = await this.discoverChildFrames(this.browsingContext, {
+      snapshotGen,
+      leaseEpoch: context.leaseEpoch ?? 0,
+    });
+    // Discovery is intentionally immutable during the observer lane. Adopt a
+    // detached copy only after discovery completes so follow-up input lanes can
+    // route refs without sharing a mutable Map across frame actors.
+    this._adoptDiscoveredFrames(discovered);
+    const candidates = Array.from(discovered.values()).filter(info => info?.actor);
 
-    const candidates = [{ frameIndex: 0, actor: this }];
-    const seenContexts = new Set([this.browsingContext]);
-    let nextFrameIndex = Math.max(1, ...Array.from(this._frames.keys()).map(k => Number(k) + 1));
-
-    const enqueueChildren = async (bc, parentIdx, parentActor) => {
-      for (const child of Array.from(bc?.children ?? [])) {
-        if (!child || seenContexts.has(child)) {
-          continue;
-        }
-        seenContexts.add(child);
-        let childActor = null;
-        try {
-          childActor = child.currentWindowGlobal?.getActor?.("BrandAgent") ?? null;
-        } catch {}
-        if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
-          continue;
-        }
-        let existingIdx = null;
-        for (const [idx, info] of this._frames.entries()) {
-          if (info.browsingContext === child && info.actor === childActor && info.hostRef) {
-            existingIdx = idx;
-            break;
-          }
-        }
-        let idx = existingIdx;
-        if (idx == null) {
-          const parentInfo = this._frames.get(parentIdx);
-          const bound = await parentActor._query("BindFrameElement", {
-            browsingContextId: child.id ?? 0,
-            frameIndex: parentIdx,
-            expectedSnapshotGen: parentInfo?.snapshotGen ?? snapshotGen,
-            firstElementIndex: 1,
-            leaseEpoch: context.leaseEpoch ?? 0,
-          });
-          if (bound?.outcome !== "ready" || !bound.hostRef) {
-            continue;
-          }
-          idx = nextFrameIndex++;
-          const parentOffset = parentInfo?.rootOffset ?? { x: 0, y: 0 };
-          const localOffset = {
-            x: parentOffset.x + numberOrZero(bound.box?.x ?? bound.box?.left),
-            y: parentOffset.y + numberOrZero(bound.box?.y ?? bound.box?.top),
-          };
-          this._frames.set(idx, {
-            frameIndex: idx,
-            actor: childActor,
-            browsingContext: child,
-            browsingContextId: child.id ?? 0,
-            parentFrameIndex: parentIdx,
-            snapshotGen,
-            hostRef: bound.hostRef,
-            rootOffset: localOffset,
-            innerWindowId: numberOrZero(child.currentWindowGlobal?.innerWindowId),
-            principalOrigin: String(child.currentWindowGlobal?.documentPrincipal?.origin ?? ""),
-          });
-        }
-        childActor._frames = this._frames;
-        candidates.push({ frameIndex: idx, actor: childActor });
-        await enqueueChildren(child, idx, childActor);
-      }
-    };
-    await enqueueChildren(this.browsingContext, 0, this);
-
-    const negState = params.state === "hidden" || params.state === "detached";
     let lastMeta = { outcome: "ready", matched: false, url: "", title: "", ready_state: "" };
+    let sawExistingForHidden = false;
     for (const candidate of candidates) {
       const res = await candidate.actor._query("MatchSelector", {
         ...params,
@@ -967,10 +1095,18 @@ export class BrandAgentParent extends JSWindowActorParent {
       if (candidate.frameIndex === 0 && res?.outcome === "ready") {
         lastMeta = res;
       }
+      if (candidate.frameIndex === 0 && (res?.outcome === "lease_revoked" || res?.outcome === "navigated")) {
+        return res;
+      }
       if (res?.outcome !== "ready") {
         continue;
       }
-      if (negState) {
+      if (params.state === "hidden") {
+        if (res.matched) {
+          return res;
+        }
+        sawExistingForHidden ||= Boolean(res.ref);
+      } else if (params.state === "detached") {
         if (!res.matched) {
           return { ...lastMeta, matched: false };
         }
@@ -978,7 +1114,12 @@ export class BrandAgentParent extends JSWindowActorParent {
         return res;
       }
     }
-    return negState ? { ...lastMeta, matched: true } : lastMeta;
+    if (params.state === "detached") {
+      return { ...lastMeta, matched: true };
+    }
+    return params.state === "hidden"
+      ? { ...lastMeta, matched: false }
+      : lastMeta;
   }
 
   async findElements(params = {}, context = {}) {
@@ -991,80 +1132,12 @@ export class BrandAgentParent extends JSWindowActorParent {
     const leaseEpoch = context.leaseEpoch ?? 0;
     const limit = Math.max(1, Math.min(100, Math.floor(Number(params.limit) || 10)));
 
-    if (!this._frames.has(0)) {
-      this._frames.set(0, {
-        frameIndex: 0,
-        actor: this,
-        browsingContext: this.browsingContext,
-        browsingContextId: this.browsingContext?.id ?? 0,
-        snapshotGen,
-        hostRef: null,
-        rootOffset: { x: 0, y: 0 },
-        parentFrameIndex: null,
-      });
-    }
-
-    const candidates = [{ frameIndex: 0, actor: this }];
-    const seenContexts = new Set([this.browsingContext]);
-    let nextFrameIndex = Math.max(1, ...Array.from(this._frames.keys()).map(k => Number(k) + 1));
-
-    const enqueueChildren = async (bc, parentIdx, parentActor) => {
-      for (const child of Array.from(bc?.children ?? [])) {
-        if (!child || seenContexts.has(child)) {
-          continue;
-        }
-        seenContexts.add(child);
-        let childActor = null;
-        try {
-          childActor = child.currentWindowGlobal?.getActor?.("BrandAgent") ?? null;
-        } catch {}
-        if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
-          continue;
-        }
-        let existingIdx = null;
-        for (const [idx, info] of this._frames.entries()) {
-          if (info.browsingContext === child && info.actor === childActor && info.hostRef) {
-            existingIdx = idx;
-            break;
-          }
-        }
-        let idx = existingIdx;
-        if (idx == null) {
-          const parentInfo = this._frames.get(parentIdx);
-          const bound = await parentActor._query("BindFrameElement", {
-            browsingContextId: child.id ?? 0,
-            frameIndex: parentIdx,
-            expectedSnapshotGen: parentInfo?.snapshotGen ?? snapshotGen,
-            firstElementIndex: 1,
-            leaseEpoch,
-          });
-          if (bound?.outcome !== "ready" || !bound.hostRef) {
-            continue;
-          }
-          idx = nextFrameIndex++;
-          const parentOffset = parentInfo?.rootOffset ?? { x: 0, y: 0 };
-          this._frames.set(idx, {
-            frameIndex: idx,
-            actor: childActor,
-            browsingContext: child,
-            browsingContextId: child.id ?? 0,
-            parentFrameIndex: parentIdx,
-            snapshotGen,
-            hostRef: bound.hostRef,
-            rootOffset: {
-              x: parentOffset.x + numberOrZero(bound.box?.x ?? bound.box?.left),
-              y: parentOffset.y + numberOrZero(bound.box?.y ?? bound.box?.top),
-            },
-            innerWindowId: numberOrZero(child.currentWindowGlobal?.innerWindowId),
-            principalOrigin: String(child.currentWindowGlobal?.documentPrincipal?.origin ?? ""),
-          });
-        }
-        childActor._frames = this._frames;
-        candidates.push({ frameIndex: idx, actor: childActor });
-        await enqueueChildren(child, idx, childActor);
-      }
-    };
-    await enqueueChildren(this.browsingContext, 0, this);
+    const discovered = await this.discoverChildFrames(this.browsingContext, {
+      snapshotGen,
+      leaseEpoch,
+    });
+    this._adoptDiscoveredFrames(discovered);
+    const candidates = Array.from(discovered.values()).filter(info => info?.actor);
 
     const allMatches = [];
     for (const candidate of candidates) {
@@ -1125,6 +1198,8 @@ export class BrandAgentParent extends JSWindowActorParent {
       world: params.world ?? "isolated",
       timeout_ms: params.timeout_ms ?? 5000,
       max_result_bytes: params.max_result_bytes ?? 20000,
+      allowSensitiveReads: Boolean(params.allowSensitiveReads ?? params.allow_sensitive_reads),
+      allow_sensitive_reads: Boolean(params.allowSensitiveReads ?? params.allow_sensitive_reads),
       expectedSnapshotGen: context.snapshotGen ?? 0,
       leaseEpoch: context.leaseEpoch ?? 0,
     });
