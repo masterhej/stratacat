@@ -1,12 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,9 +33,9 @@ type session struct {
 	// Protects session maps, active handle, seen tokens, event buffer, and connection pointers.
 	mu sync.Mutex
 
-	target     client.Target
-	active     browser.SessionHandle
-	sessions   map[string]browser.SessionHandle
+	target      client.Target
+	active      browser.SessionHandle
+	sessions    map[string]browser.SessionHandle
 	byBrand     map[string]string
 	seenTokens  []string
 	seenSecrets []string
@@ -47,10 +49,17 @@ type session struct {
 	bootConn *client.Client
 	// sessionConn is authenticated with pinnedSessionToken when MCP starts pre-scoped.
 	sessionConn *client.Client
+	stopping    bool
+	closed      bool
 
-	events   []bufferedNotification
-	eventSeq uint64
-	onNotify func(method string, params json.RawMessage)
+	eventsBySession   map[string][]bufferedNotification
+	eventSeqBySession map[string]uint64
+	onNotify          func(method string, params json.RawMessage)
+}
+
+func isMissingJSONArg(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
 }
 
 func (s *session) ensureMapsLocked() {
@@ -65,6 +74,12 @@ func (s *session) ensureMapsLocked() {
 	}
 	if s.byBrand == nil {
 		s.byBrand = make(map[string]string)
+	}
+	if s.eventsBySession == nil {
+		s.eventsBySession = make(map[string][]bufferedNotification)
+	}
+	if s.eventSeqBySession == nil {
+		s.eventSeqBySession = make(map[string]uint64)
 	}
 	if s.active.ID != "" {
 		if _, exists := s.sessions[s.active.ID]; !exists {
@@ -92,6 +107,8 @@ func (s *session) removeSessionLocked(id string) {
 	}
 	removed := s.sessions[id]
 	delete(s.sessions, id)
+	delete(s.eventsBySession, id)
+	delete(s.eventSeqBySession, id)
 	for k, v := range s.byBrand {
 		if v == id {
 			delete(s.byBrand, k)
@@ -160,13 +177,32 @@ func (s *session) knownTokens() []string {
 	return out
 }
 
-func (s *session) handleNotification(method string, params json.RawMessage) {
+func (s *session) handleNotificationForSession(boundSessionID, method string, params json.RawMessage) {
+	var envelope struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(params, &envelope)
+
 	s.mu.Lock()
-	s.eventSeq++
-	ev := bufferedNotification{Seq: s.eventSeq, Method: method, Params: append(json.RawMessage(nil), params...)}
-	s.events = append(s.events, ev)
-	if len(s.events) > 200 {
-		s.events = s.events[len(s.events)-200:]
+	s.ensureMapsLocked()
+	sid := strings.TrimSpace(envelope.SessionID)
+	if sid == "" {
+		sid = boundSessionID
+	}
+	if sid == "" && len(s.sessions) == 1 {
+		for onlyID := range s.sessions {
+			sid = onlyID
+		}
+	}
+	if sid != "" {
+		s.eventSeqBySession[sid]++
+		seq := s.eventSeqBySession[sid]
+		ev := bufferedNotification{Seq: seq, Method: method, Params: append(json.RawMessage(nil), params...)}
+		list := append(s.eventsBySession[sid], ev)
+		if len(list) > 200 {
+			list = list[len(list)-200:]
+		}
+		s.eventsBySession[sid] = list
 	}
 	notify := s.onNotify
 	s.mu.Unlock()
@@ -175,22 +211,90 @@ func (s *session) handleNotification(method string, params json.RawMessage) {
 	}
 }
 
-func (s *session) pollBufferedEvents(sinceSeq uint64, limit int) []bufferedNotification {
+func (s *session) pollBufferedEvents(sessionID string, sinceSeq uint64, limit int) ([]bufferedNotification, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
 		limit = 50
 	}
-	out := make([]bufferedNotification, 0)
-	for _, ev := range s.events {
-		if ev.Seq > sinceSeq {
-			out = append(out, ev)
+	if limit > 200 {
+		limit = 200
+	}
+	list := s.eventsBySession[sessionID]
+	out := make([]bufferedNotification, 0, min(limit, len(list)))
+	nextSeq := s.eventSeqBySession[sessionID]
+	for _, ev := range list {
+		if ev.Seq <= sinceSeq {
+			continue
+		}
+		out = append(out, ev)
+		if len(out) == limit {
+			nextSeq = ev.Seq
+			break
 		}
 	}
-	if len(out) > limit {
-		out = out[len(out)-limit:]
+	return out, nextSeq
+}
+
+func uint64Argument(args map[string]json.RawMessage, canonical, alias string) (uint64, error) {
+	raw := args[canonical]
+	if isMissingJSONArg(raw) {
+		raw = args[alias]
 	}
-	return out
+	if isMissingJSONArg(raw) {
+		return 0, nil
+	}
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return 0, fmt.Errorf("%s must be a non-negative integer", canonical)
+	}
+	value, err := strconv.ParseUint(number.String(), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a non-negative integer", canonical)
+	}
+	return value, nil
+}
+
+func optionalPositiveIntArgument(args map[string]json.RawMessage, canonical, alias string, defaultVal int) (int, error) {
+	raw := args[canonical]
+	if isMissingJSONArg(raw) {
+		raw = args[alias]
+	}
+	if isMissingJSONArg(raw) {
+		return defaultVal, nil
+	}
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return 0, fmt.Errorf("%s must be a positive integer", canonical)
+	}
+	value, err := strconv.ParseInt(number.String(), 10, 64)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", canonical)
+	}
+	return int(value), nil
+}
+
+func (s *session) localEventsPoll(sessionID string, args map[string]json.RawMessage) (json.RawMessage, error) {
+	since, err := uint64Argument(args, "since", "since_seq")
+	if err != nil {
+		return nil, &secrets.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	limit, err := optionalPositiveIntArgument(args, "max_events", "limit", 50)
+	if err != nil {
+		return nil, &secrets.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	events, nextSeq := s.pollBufferedEvents(sessionID, since, limit)
+	if events == nil {
+		events = []bufferedNotification{}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"events":   events,
+		"next_seq": nextSeq,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
 }
 
 func sessionRejected(err error) bool {
@@ -221,12 +325,20 @@ func connAlive(c *client.Client) bool {
 // bootstrap-authenticated (requiring per-request session_token proof on session
 // RPCs). Never holds s.mu across network dials or closes an unrelated live socket.
 func (s *session) connect(ctx context.Context, requireBootstrap bool, preferredSessionToken string) (*client.Client, bool, error) {
+	return s.connectInternal(ctx, requireBootstrap, preferredSessionToken, false)
+}
+
+func (s *session) connectInternal(ctx context.Context, requireBootstrap bool, preferredSessionToken string, allowDuringShutdown bool) (*client.Client, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 
 	// Fast path under s.mu: return an existing live connection without acquiring dialMu.
 	s.mu.Lock()
+	if s.closed || (s.stopping && !allowDuringShutdown) {
+		s.mu.Unlock()
+		return nil, false, errors.New("MCP session is shut down")
+	}
 	s.ensureMapsLocked()
 	if !requireBootstrap && s.pinnedSessionToken != "" && preferredSessionToken == s.pinnedSessionToken {
 		if connAlive(s.sessionConn) {
@@ -247,6 +359,10 @@ func (s *session) connect(ctx context.Context, requireBootstrap bool, preferredS
 	defer s.dialMu.Unlock()
 
 	s.mu.Lock()
+	if s.closed || (s.stopping && !allowDuringShutdown) {
+		s.mu.Unlock()
+		return nil, false, errors.New("MCP session is shut down")
+	}
 	s.ensureMapsLocked()
 	usePinned := !requireBootstrap && s.pinnedSessionToken != "" && preferredSessionToken == s.pinnedSessionToken
 	if usePinned && connAlive(s.sessionConn) {
@@ -261,9 +377,16 @@ func (s *session) connect(ctx context.Context, requireBootstrap bool, preferredS
 	}
 	target := s.target
 	authToken := ""
+	boundSessionID := ""
 	if usePinned {
 		authToken = s.pinnedSessionToken
 		s.rememberTokenLocked(authToken)
+		for id, h := range s.sessions {
+			if h.Token == authToken {
+				boundSessionID = id
+				break
+			}
+		}
 	}
 	s.mu.Unlock()
 
@@ -282,9 +405,16 @@ func (s *session) connect(ctx context.Context, requireBootstrap bool, preferredS
 		}
 		return nil, false, err
 	}
-	conn.SetNotificationHandler(s.handleNotification)
+	conn.SetNotificationHandler(func(method string, params json.RawMessage) {
+		s.handleNotificationForSession(boundSessionID, method, params)
+	})
 
 	s.mu.Lock()
+	if s.closed || (s.stopping && !allowDuringShutdown) {
+		s.mu.Unlock()
+		conn.Close()
+		return nil, false, errors.New("MCP session is shut down")
+	}
 	if usePinned {
 		s.sessionConn = conn
 	} else {
@@ -320,7 +450,7 @@ func (s *session) resolveTargetSession(tool browser.Tool, args map[string]json.R
 	defer s.mu.Unlock()
 	s.ensureMapsLocked()
 
-	if raw, exists := args["session_id"]; exists && len(raw) > 0 && string(raw) != "null" {
+	if raw, exists := args["session_id"]; exists && !isMissingJSONArg(raw) {
 		var id string
 		if err := json.Unmarshal(raw, &id); err != nil || id == "" {
 			return browser.SessionHandle{}, errors.New("session_id must be a non-empty string")
@@ -331,7 +461,7 @@ func (s *session) resolveTargetSession(tool browser.Tool, args map[string]json.R
 		return browser.SessionHandle{ID: id}, nil
 	}
 
-	if raw, exists := args["brand"]; exists && len(raw) > 0 && string(raw) != "null" {
+	if raw, exists := args["brand"]; exists && !isMissingJSONArg(raw) {
 		var brand string
 		if err := json.Unmarshal(raw, &brand); err != nil || strings.TrimSpace(brand) == "" {
 			return browser.SessionHandle{}, errors.New("brand must be a non-empty string")
@@ -367,6 +497,32 @@ func (s *session) resolveTargetSession(tool browser.Tool, args map[string]json.R
 	return browser.SessionHandle{}, errors.New("start a session or supply session_id")
 }
 
+func (s *session) secretBrokerFor(handle browser.SessionHandle) *secrets.Broker {
+	brands := make([]string, 0, 4)
+	seen := make(map[string]bool)
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		key := strings.ToLower(value)
+		if !seen[key] {
+			seen[key] = true
+			brands = append(brands, value)
+		}
+	}
+	s.mu.Lock()
+	add(handle.BrandName)
+	add(handle.BrandUUID)
+	for alias, sessionID := range s.byBrand {
+		if sessionID == handle.ID {
+			add(alias)
+		}
+	}
+	s.mu.Unlock()
+	return secrets.DefaultBroker().WithBrandContext(brands...)
+}
+
 func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]json.RawMessage) (json.RawMessage, error) {
 	if tool.Method == "session.start" || tool.Method == "session.stop" || tool.Method == "session.attach" {
 		s.lifecycle.Lock()
@@ -387,14 +543,19 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		if raw := args["brand"]; len(raw) > 0 {
 			_ = json.Unmarshal(raw, &requestedBrand)
 		}
-		if args["client_name"] == nil {
+		if isMissingJSONArg(args["client_name"]) {
 			if name := os.Getenv("STRATACAT_CLIENT_NAME"); name != "" {
 				args["client_name"], _ = json.Marshal(name)
 			}
 		}
-		if args["client_id"] == nil {
+		if isMissingJSONArg(args["client_id"]) {
 			if cid := os.Getenv("STRATACAT_CLIENT_ID"); cid != "" {
 				args["client_id"], _ = json.Marshal(cid)
+			}
+		}
+		if isMissingJSONArg(args["purpose"]) {
+			if purpose := os.Getenv("STRATACAT_CLIENT_PURPOSE"); purpose != "" {
+				args["purpose"], _ = json.Marshal(purpose)
 			}
 		}
 	}
@@ -408,6 +569,11 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		}
 		args["session_id"], _ = json.Marshal(targetHandle.ID)
 	}
+	// Selector parameters are MCP-local session selectors generated into the
+	// public tool schema. They are never part of Gecko's RPC contract.
+	for _, selectorParam := range tool.SelectorParams {
+		delete(args, selectorParam)
+	}
 
 	needBootstrap := !tool.Session
 	conn, usingBootstrap, err := s.connect(ctx, needBootstrap, targetHandle.Token)
@@ -415,7 +581,11 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		return nil, err
 	}
 
-	if tool.Session && usingBootstrap && targetHandle.Token != "" && args["session_token"] == nil {
+	if tool.Method == "events.poll" {
+		return s.localEventsPoll(targetHandle.ID, args)
+	}
+
+	if tool.Session && usingBootstrap && targetHandle.Token != "" && isMissingJSONArg(args["session_token"]) {
 		args["session_token"], _ = json.Marshal(targetHandle.Token)
 	}
 
@@ -437,9 +607,9 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 	}
 	switch tool.Method {
 	case "input.fill_secret":
-		result, err = secrets.ExecuteFillSecret(ctx, secrets.DefaultBroker(), rpcCall, recordSecret, args)
+		result, err = secrets.ExecuteFillSecret(ctx, s.secretBrokerFor(targetHandle), rpcCall, recordSecret, args)
 	case "input.fill_http_auth":
-		result, err = secrets.ExecuteFillHTTPAuth(ctx, secrets.DefaultBroker(), rpcCall, recordSecret, args)
+		result, err = secrets.ExecuteFillHTTPAuth(ctx, s.secretBrokerFor(targetHandle), rpcCall, recordSecret, args)
 	default:
 		err = conn.Call(ctx, tool.Method, args, &result)
 	}
@@ -506,6 +676,7 @@ func (s *session) shutdown() error {
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
 	s.mu.Lock()
+	s.stopping = true
 	s.ensureMapsLocked()
 	handles := make([]browser.SessionHandle, 0, len(s.sessions))
 	for _, h := range s.sessions {
@@ -515,6 +686,7 @@ func (s *session) shutdown() error {
 
 	defer func() {
 		s.mu.Lock()
+		s.closed = true
 		if s.bootConn != nil {
 			s.bootConn.Close()
 			s.bootConn = nil
@@ -534,7 +706,7 @@ func (s *session) shutdown() error {
 
 	var errs []error
 	for _, h := range handles {
-		conn, usingBootstrap, err := s.connect(ctx, false, h.Token)
+		conn, usingBootstrap, err := s.connectInternal(ctx, false, h.Token, true)
 		if err != nil {
 			errs = append(errs, err)
 			continue

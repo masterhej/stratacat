@@ -9,10 +9,19 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
+
+	"brandbrowser-agent/internal/browser"
+)
+
+const (
+	maxCommandOutputBytes = 1 << 20
+	maxSecretFileBytes    = 1 << 20 // 1 MiB
 )
 
 // Error represents a structured secret-broker error with a canonical Stratacat error code.
@@ -37,10 +46,11 @@ type Config struct {
 }
 
 // AliasEntry defines a single operator-configured credential alias.
-// Arbitrary shell commands are intentionally unsupported; only fixed sources
-// (env, file, keepassxc, totp) are allowed.
+// Arbitrary shell commands are intentionally unsupported; command sources use
+// an exact argv vector without a shell and remain disabled unless the operator
+// configures STRATACAT_SECRET_COMMAND_ALLOW.
 type AliasEntry struct {
-	Source         string            `json:"source"` // env | file | keepassxc | totp
+	Source         string            `json:"source"` // env | file | keepassxc | totp | command
 	AllowedOrigins []string          `json:"allowed_origins"`
 	Env            string            `json:"env,omitempty"`
 	UsernameEnv    string            `json:"username_env,omitempty"`
@@ -51,6 +61,8 @@ type AliasEntry struct {
 	Database       string            `json:"database,omitempty"`
 	Entry          string            `json:"entry,omitempty"`
 	Keyfile        string            `json:"keyfile,omitempty"`
+	KeyfileEnv     string            `json:"keyfile_env,omitempty"`
+	Argv           []string          `json:"argv,omitempty"`
 	TOTPSecret     string            `json:"totp_secret,omitempty"`
 	TOTPSecretEnv  string            `json:"totp_secret_env,omitempty"`
 	TOTPPeriod     int               `json:"totp_period,omitempty"`
@@ -58,13 +70,42 @@ type AliasEntry struct {
 	TOTPAlgorithm  string            `json:"totp_algorithm,omitempty"`
 }
 
+// InlineSecret is the caller-supplied local source descriptor accepted by
+// fill_secret and fill_http_auth. Unlike secrets.json aliases, inline sources
+// are not trusted merely because they were supplied by the MCP caller: env and
+// command resolution require explicit operator allowlists, files are confined
+// to STRATACAT_SECRET_DIRS, and origins are mandatory.
+type InlineSecret struct {
+	Source      string   `json:"source"`
+	Name        string   `json:"name,omitempty"`
+	Env         string   `json:"env,omitempty"`
+	UsernameEnv string   `json:"username_env,omitempty"`
+	Path        string   `json:"path,omitempty"`
+	Field       string   `json:"field,omitempty"`
+	Entry       string   `json:"entry,omitempty"`
+	Database    string   `json:"database,omitempty"`
+	Keyfile     string   `json:"keyfile,omitempty"`
+	KeyfileEnv  string   `json:"keyfile_env,omitempty"`
+	PasswordEnv string   `json:"password_env,omitempty"`
+	SeedEnv     string   `json:"seed_env,omitempty"`
+	Argv        []string `json:"argv,omitempty"`
+	Origins     []string `json:"origins,omitempty"`
+}
+
 // Broker resolves credentials from operator-configured local sources without
-// ever exposing secret values to the LLM or allowing arbitrary command execution.
+// exposing secret values to the LLM. Command execution is exact-argv only and
+// never involves a shell.
 type Broker struct {
-	ConfigPath   string
-	SecretDirs   []string
-	KeePassXCBin string
-	Now          func() time.Time
+	ConfigPath       string
+	SecretDirs       []string
+	KeePassXCBin     string
+	KeePassXCDB      string
+	EnvAllowlist     []string
+	CommandAllowlist []string
+	Now              func() time.Time
+
+	brandScopeRequired bool
+	brandContext       []string
 }
 
 // DefaultBroker creates a broker configured from standard Stratacat environment variables.
@@ -82,11 +123,41 @@ func DefaultBroker() *Broker {
 		bin = "keepassxc-cli"
 	}
 	return &Broker{
-		ConfigPath:   DefaultConfigPath(),
-		SecretDirs:   dirs,
-		KeePassXCBin: bin,
-		Now:          time.Now,
+		ConfigPath:       DefaultConfigPath(),
+		SecretDirs:       dirs,
+		KeePassXCBin:     bin,
+		KeePassXCDB:      strings.TrimSpace(os.Getenv("STRATACAT_KEEPASSXC_DB")),
+		EnvAllowlist:     commaList(os.Getenv("STRATACAT_SECRET_ENV_ALLOW")),
+		CommandAllowlist: commaList(os.Getenv("STRATACAT_SECRET_COMMAND_ALLOW")),
+		Now:              time.Now,
 	}
+}
+
+// WithBrandContext returns a copy of the broker that enforces KeePassXC's
+// Stratacat/<brand>/<site> entry layout against the active session brand name,
+// slug, and aliases. Brand enforcement is deliberately opt-in on the broker so
+// legacy direct alias resolution remains compatible, while MCP session calls
+// always enable it.
+func (b *Broker) WithBrandContext(brands ...string) *Broker {
+	if b == nil {
+		b = DefaultBroker()
+	}
+	clone := *b
+	clone.brandScopeRequired = true
+	clone.brandContext = make([]string, 0, len(brands))
+	seen := make(map[string]bool, len(brands))
+	for _, brand := range brands {
+		brand = strings.TrimSpace(brand)
+		if brand == "" {
+			continue
+		}
+		key := strings.ToLower(brand)
+		if !seen[key] {
+			seen[key] = true
+			clone.brandContext = append(clone.brandContext, brand)
+		}
+	}
+	return &clone
 }
 
 // DefaultConfigPath returns STRATACAT_SECRETS_FILE or ~/.config/stratacat/secrets.json.
@@ -103,27 +174,144 @@ func DefaultConfigPath() string {
 	return ""
 }
 
+func commaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if value := strings.TrimSpace(part); value != "" {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
 func checkPrivateRegularFile(path, label string) error {
+	return checkPrivateRegularFileWithEcho(path, label, true)
+}
+
+func checkPrivateRegularFileWithEcho(path, label string, echoPath bool) error {
+	formatPath := func(prefix, detail string) string {
+		if echoPath {
+			if detail != "" {
+				return fmt.Sprintf("%s %s %s", prefix, path, detail)
+			}
+			return fmt.Sprintf("%s: %s", prefix, path)
+		}
+		if detail != "" {
+			return fmt.Sprintf("%s %s", prefix, detail)
+		}
+		return prefix
+	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return &Error{Code: "secret_not_found", Message: fmt.Sprintf("%s not found: %s", label, path)}
+			return &Error{Code: "secret_not_found", Message: formatPath(label+" not found", "")}
 		}
-		return &Error{Code: "secret_not_found", Message: fmt.Sprintf("unable to stat %s: %v", label, err)}
+		if echoPath {
+			return &Error{Code: "secret_not_found", Message: fmt.Sprintf("unable to stat %s: %v", label, err)}
+		}
+		return &Error{Code: "secret_not_found", Message: fmt.Sprintf("unable to access %s", label)}
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return &Error{Code: "symlink_rejected", Message: fmt.Sprintf("refusing symlink %s: %s", label, path)}
+		return &Error{Code: "symlink_rejected", Message: formatPath("refusing symlink "+label, "")}
 	}
 	if !info.Mode().IsRegular() {
-		return &Error{Code: "secret_target_invalid", Message: fmt.Sprintf("%s must be a regular file: %s", label, path)}
+		return &Error{Code: "secret_target_invalid", Message: formatPath(label+" must be a regular file", "")}
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return &Error{
 			Code:    "secret_target_invalid",
-			Message: fmt.Sprintf("%s %s has insecure permissions %04o (must be 0600)", label, path, info.Mode().Perm()),
+			Message: formatPath(label, fmt.Sprintf("has insecure permissions %04o (must be 0600)", info.Mode().Perm())),
 		}
 	}
 	return nil
+}
+
+func relInsideDir(base, target string) (string, bool) {
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "" || rel == "." || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+// confinePathToDirs checks lexical containment under operator-configured
+// STRATACAT_SECRET_DIRS before touching rawPath on the filesystem, eliminating
+// existence/mode/symlink probing outside allowed directories.
+func confinePathToDirs(rawPath string, dirs []string, label string) (string, string, error) {
+	if len(dirs) == 0 {
+		return "", "", &Error{
+			Code:    "secret_source_denied",
+			Message: fmt.Sprintf("%s requires STRATACAT_SECRET_DIRS to confine readable secret directories", label),
+		}
+	}
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil {
+		return "", "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("invalid %s path", label)}
+	}
+	for _, dir := range dirs {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+		realDir, err := filepath.EvalSymlinks(absDir)
+		if err != nil {
+			continue
+		}
+		if rel, ok := relInsideDir(absDir, absPath); ok {
+			return realDir, rel, nil
+		}
+		if rel, ok := relInsideDir(realDir, absPath); ok {
+			return realDir, rel, nil
+		}
+	}
+	return "", "", &Error{Code: "secret_source_denied", Message: fmt.Sprintf("%s is outside STRATACAT_SECRET_DIRS", label)}
+}
+
+func verifyNoIntermediateSymlinks(rootDir, relPath, label string) error {
+	parts := strings.Split(filepath.ToSlash(relPath), "/")
+	cur := rootDir
+	for i := 0; i < len(parts)-1; i++ {
+		if parts[i] == "" || parts[i] == "." || parts[i] == ".." {
+			return &Error{Code: "secret_source_denied", Message: fmt.Sprintf("%s path escapes confined directory", label)}
+		}
+		cur = filepath.Join(cur, parts[i])
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return &Error{Code: "secret_not_found", Message: fmt.Sprintf("%s not found", label)}
+			}
+			return &Error{Code: "secret_not_found", Message: fmt.Sprintf("unable to access %s", label)}
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return &Error{Code: "symlink_rejected", Message: fmt.Sprintf("refusing symlink directory component in %s", label)}
+		}
+	}
+	return nil
+}
+
+func matchesOperatorPath(rawPath, operatorPath string) bool {
+	if strings.TrimSpace(operatorPath) == "" {
+		return false
+	}
+	absCandidate, err := filepath.Abs(rawPath)
+	if err != nil {
+		return false
+	}
+	absOp, err := filepath.Abs(operatorPath)
+	if err != nil {
+		return false
+	}
+	if absCandidate == absOp {
+		return true
+	}
+	if realOp, err := filepath.EvalSymlinks(absOp); err == nil && absCandidate == realOp {
+		return true
+	}
+	return false
 }
 
 // LoadConfig loads and validates the operator's 0600 secrets.json alias table.
@@ -169,7 +357,8 @@ func (b *Broker) Resolve(ctx context.Context, alias, field, targetOrigin string)
 		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("unknown secret_ref alias %q", alias)}
 	}
 	// CRITICAL (#12): verify targetOrigin against allowed_origins BEFORE touching
-	// env vars, files, or KeePassXC so mismatched origins never trigger secret reads.
+	// env vars, files, commands, or KeePassXC so mismatched origins never trigger
+	// secret reads.
 	if !MatchOrigin(targetOrigin, entry.AllowedOrigins) {
 		return "", &Error{
 			Code:    "secret_origin_mismatch",
@@ -183,14 +372,85 @@ func (b *Broker) Resolve(ctx context.Context, alias, field, targetOrigin string)
 	case "file":
 		return b.resolveFile(entry, field)
 	case "keepassxc":
-		return b.resolveKeePassXC(ctx, entry, field)
+		return b.resolveKeePassXC(ctx, entry, field, false)
 	case "totp":
 		return b.resolveTOTP(entry, field)
+	case "command":
+		return b.resolveCommand(ctx, entry.Argv, field)
 	default:
 		return "", &Error{
 			Code:    "secret_target_invalid",
 			Message: fmt.Sprintf("unsupported secret source %q for alias %q", entry.Source, alias),
 		}
+	}
+}
+
+// ParseInlineSecret decodes and minimally validates an inline secret descriptor.
+func ParseInlineSecret(raw json.RawMessage) (InlineSecret, error) {
+	var secret InlineSecret
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return secret, &Error{Code: "invalid_params", Message: "inline secret must be an object"}
+	}
+	if err := json.Unmarshal(trimmed, &secret); err != nil {
+		return secret, &Error{Code: "invalid_params", Message: "invalid inline secret descriptor"}
+	}
+	if strings.TrimSpace(secret.Source) == "" {
+		return secret, &Error{Code: "invalid_params", Message: "inline secret requires source"}
+	}
+	return secret, nil
+}
+
+// ResolveInline resolves a caller-supplied inline source after enforcing its
+// mandatory origins and the operator policy appropriate to the source backend.
+// Origin policy is checked before any environment variable, file, command, or
+// KeePassXC database is touched.
+func (b *Broker) ResolveInline(ctx context.Context, secret InlineSecret, field, targetOrigin string) (string, error) {
+	requestedField := normalizeField(field)
+	if requestedField == "" {
+		return "", &Error{Code: "invalid_params", Message: "field must be password, username, or totp"}
+	}
+	if strings.TrimSpace(field) == "" && strings.TrimSpace(secret.Field) != "" {
+		requestedField = normalizeField(secret.Field)
+		if requestedField == "" {
+			return "", &Error{Code: "invalid_params", Message: "inline secret field must be password, username, or totp"}
+		}
+	}
+	// Inline origins are fail-closed: absent or mismatched origins are always
+	// secret_origin_mismatch, and this check precedes all secret backend access.
+	if len(secret.Origins) == 0 || !MatchOrigin(targetOrigin, secret.Origins) {
+		return "", &Error{
+			Code:    "secret_origin_mismatch",
+			Message: "inline secret origins are missing or do not permit the target origin",
+		}
+	}
+
+	entry := AliasEntry{
+		Source:        secret.Source,
+		Env:           firstNonEmpty(secret.Name, secret.Env),
+		UsernameEnv:   secret.UsernameEnv,
+		PasswordEnv:   secret.PasswordEnv,
+		File:          secret.Path,
+		Database:      secret.Database,
+		Entry:         secret.Entry,
+		Keyfile:       secret.Keyfile,
+		KeyfileEnv:    secret.KeyfileEnv,
+		Argv:          append([]string(nil), secret.Argv...),
+		TOTPSecretEnv: secret.SeedEnv,
+	}
+	switch strings.ToLower(strings.TrimSpace(secret.Source)) {
+	case "env":
+		return b.resolveInlineEnv(secret, requestedField)
+	case "file":
+		return b.resolveFile(entry, requestedField)
+	case "keepassxc":
+		return b.resolveKeePassXC(ctx, entry, requestedField, true)
+	case "totp":
+		return b.resolveInlineTOTP(secret, requestedField)
+	case "command":
+		return b.resolveCommand(ctx, secret.Argv, requestedField)
+	default:
+		return "", &Error{Code: "secret_target_invalid", Message: fmt.Sprintf("unsupported inline secret source %q", secret.Source)}
 	}
 }
 
@@ -214,6 +474,63 @@ func (b *Broker) nowTime() time.Time {
 	return time.Now()
 }
 
+func (b *Broker) envAllowlist() []string {
+	if len(b.EnvAllowlist) != 0 {
+		return b.EnvAllowlist
+	}
+	return commaList(os.Getenv("STRATACAT_SECRET_ENV_ALLOW"))
+}
+
+func (b *Broker) commandAllowlist() []string {
+	if len(b.CommandAllowlist) != 0 {
+		return b.CommandAllowlist
+	}
+	return commaList(os.Getenv("STRATACAT_SECRET_COMMAND_ALLOW"))
+}
+
+func (b *Broker) secretDirs() []string {
+	if len(b.SecretDirs) != 0 {
+		return b.SecretDirs
+	}
+	raw := os.Getenv("STRATACAT_SECRET_DIRS")
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var dirs []string
+	for _, part := range filepath.SplitList(raw) {
+		if dir := strings.TrimSpace(part); dir != "" {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+func (b *Broker) envNameAllowed(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	for _, pattern := range b.envAllowlist() {
+		if pattern == name {
+			return true
+		}
+		if strings.ContainsAny(pattern, "*?[") {
+			if matched, err := path.Match(pattern, name); err == nil && matched {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func lookupSecretEnv(name string) (string, error) {
+	val, exists := os.LookupEnv(name)
+	if !exists || val == "" {
+		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("environment variable %s is unset or empty", name)}
+	}
+	return val, nil
+}
+
 func (b *Broker) resolveEnv(entry AliasEntry, field string) (string, error) {
 	var varName string
 	switch field {
@@ -227,9 +544,9 @@ func (b *Broker) resolveEnv(entry AliasEntry, field string) (string, error) {
 	if strings.TrimSpace(varName) == "" {
 		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("env source has no variable configured for field %q", field)}
 	}
-	val, exists := os.LookupEnv(varName)
-	if !exists || val == "" {
-		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("environment variable %s is unset or empty", varName)}
+	val, err := lookupSecretEnv(varName)
+	if err != nil {
+		return "", err
 	}
 	if field == "totp" {
 		code, err := GenerateTOTP(val, b.nowTime(), TOTPParams{
@@ -245,48 +562,52 @@ func (b *Broker) resolveEnv(entry AliasEntry, field string) (string, error) {
 	return val, nil
 }
 
+func inlineEnvVarName(secret InlineSecret, field string) string {
+	switch field {
+	case "password":
+		return firstNonEmpty(secret.Name, secret.Env, secret.PasswordEnv)
+	case "username":
+		return firstNonEmpty(secret.UsernameEnv, secret.Name, secret.Env)
+	case "totp":
+		return firstNonEmpty(secret.SeedEnv, secret.Name, secret.Env)
+	}
+	return ""
+}
+
+func (b *Broker) resolveInlineEnv(secret InlineSecret, field string) (string, error) {
+	varName := strings.TrimSpace(inlineEnvVarName(secret, field))
+	if varName == "" {
+		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("inline env source has no variable configured for field %q", field)}
+	}
+	if !b.envNameAllowed(varName) {
+		return "", &Error{Code: "secret_source_denied", Message: fmt.Sprintf("environment variable %s is not allowed by STRATACAT_SECRET_ENV_ALLOW", varName)}
+	}
+	val, err := lookupSecretEnv(varName)
+	if err != nil {
+		return "", err
+	}
+	if field == "totp" {
+		code, err := GenerateTOTP(val, b.nowTime(), TOTPParams{})
+		if err != nil {
+			return "", &Error{Code: "secret_target_invalid", Message: "invalid TOTP seed in inline environment variable"}
+		}
+		return code, nil
+	}
+	return val, nil
+}
+
 func (b *Broker) resolveFile(entry AliasEntry, field string) (string, error) {
 	rawPath := strings.TrimSpace(entry.File)
 	if rawPath == "" {
 		return "", &Error{Code: "secret_not_found", Message: "file secret alias is missing file path"}
 	}
-	if len(b.SecretDirs) == 0 {
-		return "", &Error{
-			Code:    "secret_target_invalid",
-			Message: "file secret source requires STRATACAT_SECRET_DIRS to confine readable secret directories",
-		}
-	}
-	absPath, err := filepath.Abs(rawPath)
+	// Confine lexically BEFORE touching rawPath on disk to prevent filesystem
+	// existence/mode oracles outside STRATACAT_SECRET_DIRS.
+	rootDir, relPath, err := confinePathToDirs(rawPath, b.secretDirs(), "secret file")
 	if err != nil {
-		return "", &Error{Code: "secret_not_found", Message: "invalid secret file path"}
-	}
-	if err := checkPrivateRegularFile(absPath, "secret file"); err != nil {
 		return "", err
 	}
-	realFile, err := filepath.EvalSymlinks(absPath)
-	if err != nil {
-		return "", &Error{Code: "secret_not_found", Message: "cannot resolve secret file path"}
-	}
-	confined := false
-	for _, dir := range b.SecretDirs {
-		absDir, err := filepath.Abs(dir)
-		if err != nil {
-			continue
-		}
-		realDir, err := filepath.EvalSymlinks(absDir)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(realDir, realFile)
-		if err == nil && rel != "" && rel != "." && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			confined = true
-			break
-		}
-	}
-	if !confined {
-		return "", &Error{Code: "secret_target_invalid", Message: "secret file is outside STRATACAT_SECRET_DIRS"}
-	}
-	data, err := readPrivateFileNoFollow(realFile, "secret file")
+	data, err := readConfinedPrivateFile(rootDir, relPath, "secret file")
 	if err != nil {
 		return "", err
 	}
@@ -306,6 +627,40 @@ func (b *Broker) resolveFile(entry AliasEntry, field string) (string, error) {
 		return code, nil
 	}
 	return val, nil
+}
+
+func isSecretKVKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i, r := range k {
+		if i == 0 {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_') {
+				return false
+			}
+			continue
+		}
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func isKnownKVKey(k, targetKey string, fieldMap map[string]string) bool {
+	if strings.EqualFold(k, targetKey) {
+		return true
+	}
+	switch strings.ToLower(k) {
+	case "username", "password", "totp":
+		return true
+	}
+	for _, mapped := range fieldMap {
+		if mapped != "" && strings.EqualFold(k, strings.TrimSpace(mapped)) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractSecretFieldFromBytes(data []byte, field string, fieldMap map[string]string) (string, error) {
@@ -330,21 +685,37 @@ func extractSecretFieldFromBytes(data []byte, field string, fieldMap map[string]
 		}
 		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("field %q missing in secret file", field)}
 	}
-	// key=value lines support
-	lines := strings.Split(trimmed, "\n")
-	kvFound := false
-	for _, line := range lines {
+	// Collect non-empty, non-comment lines.
+	rawLines := strings.Split(trimmed, "\n")
+	activeLines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if eq := strings.IndexByte(line, '='); eq > 0 {
-			kvFound = true
-			k := strings.TrimSpace(line[:eq])
-			v := strings.TrimSpace(line[eq+1:])
-			if strings.EqualFold(k, targetKey) && v != "" {
-				return v, nil
-			}
+		activeLines = append(activeLines, line)
+	}
+	if len(activeLines) == 0 {
+		return "", &Error{Code: "secret_not_found", Message: "secret file is empty"}
+	}
+	// key=value lines support (ignoring padded Base32/Base64 plaintext such as GEZDGNBVGY3TQOJQ======)
+	kvFound := false
+	for _, line := range activeLines {
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:eq])
+		v := strings.TrimSpace(line[eq+1:])
+		if !isSecretKVKey(k) || v == "" || strings.Trim(v, "=") == "" {
+			continue
+		}
+		if len(activeLines) == 1 && !isKnownKVKey(k, targetKey, fieldMap) {
+			continue
+		}
+		kvFound = true
+		if strings.EqualFold(k, targetKey) {
+			return v, nil
 		}
 	}
 	if kvFound {
@@ -352,7 +723,7 @@ func extractSecretFieldFromBytes(data []byte, field string, fieldMap map[string]
 	}
 	// Single-line plaintext secret (password or totp seed)
 	if field == "password" || field == "totp" {
-		return lines[0], nil
+		return activeLines[0], nil
 	}
 	return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("plaintext secret file does not provide %q", field)}
 }
@@ -385,17 +756,177 @@ func (b *Broker) resolveTOTP(entry AliasEntry, field string) (string, error) {
 	return code, nil
 }
 
+func (b *Broker) resolveInlineTOTP(secret InlineSecret, field string) (string, error) {
+	if field != "totp" && field != "password" {
+		return "", &Error{Code: "secret_not_found", Message: "inline totp source only provides totp codes"}
+	}
+	varName := strings.TrimSpace(firstNonEmpty(secret.SeedEnv, secret.Name, secret.Env))
+	if varName == "" {
+		return "", &Error{Code: "secret_not_found", Message: "inline totp source requires seed_env"}
+	}
+	if !b.envNameAllowed(varName) {
+		return "", &Error{Code: "secret_source_denied", Message: fmt.Sprintf("environment variable %s is not allowed by STRATACAT_SECRET_ENV_ALLOW", varName)}
+	}
+	seed, err := lookupSecretEnv(varName)
+	if err != nil {
+		return "", err
+	}
+	code, err := GenerateTOTP(seed, b.nowTime(), TOTPParams{})
+	if err != nil {
+		return "", &Error{Code: "secret_target_invalid", Message: "invalid TOTP secret seed"}
+	}
+	return code, nil
+}
+
+type cappedBuffer struct {
+	limit    int
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	remaining := b.limit - b.buf.Len()
+	if remaining > 0 {
+		if len(p) <= remaining {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:remaining])
+			b.overflow = true
+		}
+	} else if len(p) != 0 {
+		b.overflow = true
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string { return b.buf.String() }
+
+// resolveCommand executes an exact argv vector without a shell. The backend is
+// disabled unless STRATACAT_SECRET_COMMAND_ALLOW explicitly permits argv[0]:
+// bare basename allowlist entries only permit bare basename argv[0] resolved
+// through trusted PATH, while path-qualified argv[0] must match a canonicalized
+// absolute path entry in STRATACAT_SECRET_COMMAND_ALLOW.
+func (b *Broker) resolveCommand(ctx context.Context, argv []string, field string) (string, error) {
+	allowlist := b.commandAllowlist()
+	if len(allowlist) == 0 {
+		return "", &Error{Code: "secret_command_disabled", Message: "command secret resolution is disabled; configure STRATACAT_SECRET_COMMAND_ALLOW"}
+	}
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return "", &Error{Code: "invalid_params", Message: "command secret source requires a non-empty argv vector"}
+	}
+	rawExe := strings.TrimSpace(argv[0])
+	exeHasSep := strings.ContainsAny(rawExe, `/\`)
+	resolvedExe := ""
+	for _, candidate := range allowlist {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" || candidate == "." || candidate == ".." {
+			continue
+		}
+		candHasSep := strings.ContainsAny(candidate, `/\`)
+		if !candHasSep {
+			if exeHasSep || rawExe != candidate {
+				continue
+			}
+			lookedUp, err := exec.LookPath(rawExe)
+			if err != nil {
+				return "", &Error{Code: "secret_not_found", Message: "allowed secret command executable was not found in PATH"}
+			}
+			resolvedExe = lookedUp
+			break
+		}
+		if !filepath.IsAbs(candidate) {
+			continue
+		}
+		canonCand, err := filepath.EvalSymlinks(filepath.Clean(candidate))
+		if err != nil {
+			continue
+		}
+		target := rawExe
+		if !exeHasSep {
+			lookedUp, err := exec.LookPath(rawExe)
+			if err != nil {
+				continue
+			}
+			target = lookedUp
+		} else if !filepath.IsAbs(target) {
+			continue
+		}
+		canonExe, err := filepath.EvalSymlinks(filepath.Clean(target))
+		if err != nil {
+			continue
+		}
+		if canonExe == canonCand {
+			resolvedExe = canonExe
+			break
+		}
+	}
+	if resolvedExe == "" {
+		return "", &Error{Code: "secret_source_denied", Message: "command executable is not allowed by STRATACAT_SECRET_COMMAND_ALLOW"}
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(callCtx, resolvedExe, argv[1:]...)
+	stdout := &cappedBuffer{limit: maxCommandOutputBytes}
+	stderr := &cappedBuffer{limit: 4096}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			return "", &Error{Code: "timeout", Message: fmt.Sprintf("secret command timed out for field %q", field)}
+		}
+		// Never echo stderr verbatim in case the command printed sensitive material.
+		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("secret command failed for field %q", field)}
+	}
+	if stdout.overflow {
+		return "", &Error{Code: "too_large", Message: "secret command output exceeds the secret size limit"}
+	}
+	val := strings.TrimRight(stdout.String(), "\r\n")
+	if val == "" {
+		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("secret command returned empty output for field %q", field)}
+	}
+	return val, nil
+}
+
+func (b *Broker) effectiveKeePassXCDB() string {
+	if strings.TrimSpace(b.KeePassXCDB) != "" {
+		return strings.TrimSpace(b.KeePassXCDB)
+	}
+	return strings.TrimSpace(os.Getenv("STRATACAT_KEEPASSXC_DB"))
+}
+
 // resolveKeePassXC invokes the fixed keepassxc-cli binary with argv array (zero shell),
-// passing master password over stdin from an env var (#50).
-func (b *Broker) resolveKeePassXC(ctx context.Context, entry AliasEntry, field string) (string, error) {
-	dbPath := strings.TrimSpace(entry.Database)
+// passing the master password over stdin from an env var (#50).
+// When inline is true, caller-supplied env var names must pass STRATACAT_SECRET_ENV_ALLOW,
+// and caller-supplied database/keyfile paths must be confined to STRATACAT_SECRET_DIRS
+// (or match STRATACAT_KEEPASSXC_DB for database).
+func (b *Broker) resolveKeePassXC(ctx context.Context, entry AliasEntry, field string, inline bool) (string, error) {
+	defaultDB := b.effectiveKeePassXCDB()
+	explicitDB := strings.TrimSpace(entry.Database)
+	dbPath := explicitDB
+	if dbPath == "" {
+		dbPath = defaultDB
+	}
 	entryPath := strings.TrimSpace(entry.Entry)
 	if dbPath == "" || entryPath == "" {
-		return "", &Error{Code: "secret_target_invalid", Message: "keepassxc alias requires database and entry"}
+		return "", &Error{Code: "secret_target_invalid", Message: "keepassxc secret requires database (or STRATACAT_KEEPASSXC_DB) and entry"}
 	}
 	// Reject argument injection via leading '-' on database, keyfile, or entry path.
 	if strings.HasPrefix(dbPath, "-") || strings.HasPrefix(entryPath, "-") {
 		return "", &Error{Code: "secret_target_invalid", Message: "keepassxc database and entry paths must not start with '-'"}
+	}
+	if err := b.validateKeePassXCEntry(entryPath); err != nil {
+		return "", err
+	}
+	if inline && explicitDB != "" && !matchesOperatorPath(explicitDB, defaultDB) {
+		rootDir, relPath, err := confinePathToDirs(explicitDB, b.secretDirs(), "keepassxc database")
+		if err != nil {
+			return "", err
+		}
+		if err := verifyNoIntermediateSymlinks(rootDir, relPath, "keepassxc database"); err != nil {
+			return "", err
+		}
+		dbPath = filepath.Join(rootDir, filepath.FromSlash(relPath))
 	}
 	if err := checkPrivateRegularFile(dbPath, "keepassxc database"); err != nil {
 		return "", err
@@ -410,20 +941,48 @@ func (b *Broker) resolveKeePassXC(ctx context.Context, entry AliasEntry, field s
 		}
 		args = append(args, "-s", "-a", attr)
 	}
-	if keyfile := strings.TrimSpace(entry.Keyfile); keyfile != "" {
+	keyfile := strings.TrimSpace(entry.Keyfile)
+	keyfileFromEnv := false
+	if keyfile == "" && strings.TrimSpace(entry.KeyfileEnv) != "" {
+		keyfileEnv := strings.TrimSpace(entry.KeyfileEnv)
+		if inline && !b.envNameAllowed(keyfileEnv) {
+			return "", &Error{Code: "secret_source_denied", Message: fmt.Sprintf("environment variable %s is not allowed by STRATACAT_SECRET_ENV_ALLOW", keyfileEnv)}
+		}
+		value, ok := os.LookupEnv(keyfileEnv)
+		if !ok || strings.TrimSpace(value) == "" {
+			return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("keepassxc keyfile_env %s is unset", keyfileEnv)}
+		}
+		keyfile = strings.TrimSpace(value)
+		keyfileFromEnv = true
+	}
+	if keyfile != "" {
 		if strings.HasPrefix(keyfile, "-") {
 			return "", &Error{Code: "secret_target_invalid", Message: "keepassxc keyfile path must not start with '-'"}
 		}
-		if err := checkPrivateRegularFile(keyfile, "keepassxc keyfile"); err != nil {
+		if inline {
+			rootDir, relPath, err := confinePathToDirs(keyfile, b.secretDirs(), "keepassxc keyfile")
+			if err != nil {
+				return "", err
+			}
+			if err := verifyNoIntermediateSymlinks(rootDir, relPath, "keepassxc keyfile"); err != nil {
+				return "", err
+			}
+			keyfile = filepath.Join(rootDir, filepath.FromSlash(relPath))
+		}
+		// Never echo keyfile_env-derived values in error messages.
+		if err := checkPrivateRegularFileWithEcho(keyfile, "keepassxc keyfile", !keyfileFromEnv); err != nil {
 			return "", err
 		}
 		args = append(args, "-k", keyfile)
 	}
 	var stdinRaw []byte
-	if entry.PasswordEnv != "" {
-		pw, ok := os.LookupEnv(entry.PasswordEnv)
+	if pwEnv := strings.TrimSpace(entry.PasswordEnv); pwEnv != "" {
+		if inline && !b.envNameAllowed(pwEnv) {
+			return "", &Error{Code: "secret_source_denied", Message: fmt.Sprintf("environment variable %s is not allowed by STRATACAT_SECRET_ENV_ALLOW", pwEnv)}
+		}
+		pw, ok := os.LookupEnv(pwEnv)
 		if !ok || pw == "" {
-			return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("keepassxc password_env %s is unset", entry.PasswordEnv)}
+			return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("keepassxc password_env %s is unset", pwEnv)}
 		}
 		stdinRaw = append([]byte(pw), '\n')
 		defer func() {
@@ -458,6 +1017,68 @@ func (b *Broker) resolveKeePassXC(ctx context.Context, entry AliasEntry, field s
 	return val, nil
 }
 
+func (b *Broker) validateKeePassXCEntry(entryPath string) error {
+	trimmed := strings.TrimSpace(entryPath)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\\\x00\r\n") {
+		return &Error{Code: "secret_target_invalid", Message: "keepassxc entries must use the Stratacat/<brand>/<site> layout"}
+	}
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) < 3 || parts[0] != "Stratacat" {
+		return &Error{Code: "secret_target_invalid", Message: "keepassxc entries must use the Stratacat/<brand>/<site> layout"}
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.TrimSpace(part) != part {
+			return &Error{Code: "secret_target_invalid", Message: "keepassxc entries must not contain empty, '.', or '..' path segments"}
+		}
+	}
+	if !b.brandScopeRequired {
+		return nil
+	}
+	if len(b.brandContext) == 0 {
+		return &Error{Code: "secret_source_denied", Message: "active session brand is unknown; refusing KeePassXC resolution"}
+	}
+	if !brandScopeMatches(parts[1], b.brandContext) {
+		return &Error{Code: "secret_source_denied", Message: "keepassxc entry brand does not match the active session brand"}
+	}
+	return nil
+}
+
+func brandScopeMatches(entryBrand string, candidates []string) bool {
+	entryKey := normalizedBrandKey(entryBrand)
+	for _, candidate := range candidates {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			continue
+		}
+		if strings.EqualFold(entryBrand, candidate) {
+			return true
+		}
+		candidateKey := normalizedBrandKey(candidate)
+		if entryKey != "" && entryKey == candidateKey {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizedBrandKey(value string) string {
+	var out strings.Builder
+	separatorPending := false
+	for _, r := range strings.ToLower(strings.TrimSpace(value)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if separatorPending && out.Len() > 0 {
+				out.WriteByte('-')
+			}
+			separatorPending = false
+			out.WriteRune(r)
+		} else {
+			separatorPending = true
+		}
+	}
+	return out.String()
+}
+
 // MatchOrigin validates targetOrigin against operator-configured allowed_origins.
 // Empty allowed_origins fails closed (returns false).
 func MatchOrigin(targetOrigin string, allowed []string) bool {
@@ -488,6 +1109,9 @@ func MatchOrigin(targetOrigin string, allowed []string) bool {
 			}
 			rest := pat[idx+len("://*."):]
 			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				if rest[slash:] != "/" {
+					continue
+				}
 				rest = rest[:slash]
 			}
 			if strings.ContainsAny(rest, "@?#/\\ \t\r\n") {
@@ -495,7 +1119,7 @@ func MatchOrigin(targetOrigin string, allowed []string) bool {
 			}
 			pHost, pPort := splitHostPortSafe(rest, pScheme)
 			pHost = strings.TrimSuffix(strings.ToLower(pHost), ".")
-			if !isSafeWildcardBase(pHost) {
+			if pHost == "" || !isSafeWildcardBase(pHost) {
 				continue
 			}
 			if pPort != tPort {
@@ -508,7 +1132,8 @@ func MatchOrigin(targetOrigin string, allowed []string) bool {
 			continue
 		}
 		pu, err := url.Parse(pat)
-		if err != nil || pu.Hostname() == "" || pu.User != nil {
+		if err != nil || pu.Hostname() == "" || pu.User != nil ||
+			(pu.Path != "" && pu.Path != "/") || pu.RawQuery != "" || pu.Fragment != "" {
 			continue
 		}
 		pScheme := strings.ToLower(pu.Scheme)
@@ -544,7 +1169,8 @@ func splitHostPortSafe(hostport, scheme string) (string, string) {
 	return u.Hostname(), canonicalPort(scheme, u.Port())
 }
 
-// isSafeWildcardBase blocks single-label TLDs (*.com) and well-known public/multi-tenant suffixes.
+// isSafeWildcardBase blocks single-label TLDs (*.com) and the generated shared
+// multi-label/public-suffix table used by the JavaScript enforcement layer.
 func isSafeWildcardBase(host string) bool {
 	if host == "" || strings.Contains(host, "*") {
 		return false
@@ -558,24 +1184,8 @@ func isSafeWildcardBase(host string) bool {
 			return false
 		}
 	}
-	if len(parts) == 2 {
-		publicSuffixes := map[string]bool{
-			"co.uk": true, "org.uk": true, "ac.uk": true, "gov.uk": true,
-			"com.au": true, "net.au": true, "org.au": true, "gov.au": true, "edu.au": true,
-			"co.jp": true, "or.jp": true, "ne.jp": true,
-			"co.nz": true, "com.br": true, "com.mx": true, "com.cn": true,
-			"com.sg": true, "com.hk": true, "com.tw": true, "com.ar": true,
-			"co.in": true, "com.in": true, "co.za": true, "co.kr": true,
-			"co.id": true, "co.il": true, "co.th": true,
-			"github.io": true, "gitlab.io": true, "pages.dev": true,
-			"vercel.app": true, "netlify.app": true, "herokuapp.com": true,
-			"appspot.com": true, "amazonaws.com": true, "cloudfront.net": true,
-			"azurewebsites.net": true, "firebaseapp.com": true, "web.app": true,
-			"workers.dev": true, "fly.dev": true, "onrender.com": true,
-		}
-		if publicSuffixes[host] {
-			return false
-		}
+	if _, publicSuffix := browser.MultiLabelPublicSuffixes[host]; publicSuffix {
+		return false
 	}
 	return true
 }

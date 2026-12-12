@@ -24,17 +24,32 @@ type reply struct {
 	Error   *protocol.Error `json:"error"`
 }
 
+type notification struct {
+	method string
+	params json.RawMessage
+}
+
 type Client struct {
 	conn net.Conn
 	// One writer owns the socket's write deadline for the duration of a frame.
 	writer chan struct{}
 	done   chan struct{}
 
-	mu       sync.Mutex
-	nextID   uint64
-	pending  map[uint64]chan reply
-	onNotify func(method string, params json.RawMessage)
-	err      error
+	// Notifications are funneled through one bounded, FIFO channel into one
+	// dispatcher goroutine. The reader is the only sender and closes
+	// notificationsReadDone when it exits so the dispatcher can drain queued
+	// frames exactly once, in socket order, without per-frame goroutine races.
+	notifications          chan notification
+	notificationsReadDone  chan struct{}
+	notificationsDrainDone chan struct{}
+	handlerReady           chan struct{}
+
+	mu         sync.Mutex
+	nextID     uint64
+	pending    map[uint64]chan reply
+	onNotify   func(method string, params json.RawMessage)
+	handlerSet bool
+	err        error
 }
 
 func Connect(ctx context.Context, target Target, sessionToken string) (*Client, error) {
@@ -86,8 +101,13 @@ func (d Discovery) dial(ctx context.Context) (net.Conn, error) {
 func authenticate(ctx context.Context, conn net.Conn, token string) (*Client, error) {
 	c := &Client{
 		conn: conn, writer: make(chan struct{}, 1), done: make(chan struct{}),
-		pending: make(map[uint64]chan reply),
+		pending:                make(map[uint64]chan reply),
+		notifications:          make(chan notification, 64),
+		notificationsReadDone:  make(chan struct{}),
+		notificationsDrainDone: make(chan struct{}),
+		handlerReady:           make(chan struct{}),
 	}
+	go c.dispatchNotifications()
 	go c.read()
 	authParams := map[string]string{"token": token}
 	if name := os.Getenv("STRATACAT_CLIENT_NAME"); name != "" {
@@ -110,14 +130,54 @@ func authenticate(ctx context.Context, conn net.Conn, token string) (*Client, er
 }
 
 // SetNotificationHandler registers a callback invoked on incoming browser
-// JSON-RPC notifications (such as agent.event).
+// JSON-RPC notifications (such as agent.event). Early notifications arriving
+// right after auth remain queued in FIFO order until a handler is installed.
 func (c *Client) SetNotificationHandler(fn func(method string, params json.RawMessage)) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.onNotify = fn
+	if !c.handlerSet {
+		c.handlerSet = true
+		close(c.handlerReady)
+	}
+	c.mu.Unlock()
 }
 
 func (c *Client) Done() <-chan struct{} { return c.done }
+
+// dispatchNotifications is the sole notification consumer. It preserves the
+// exact order in which frames were read from the socket and, once the reader
+// terminates, drains every queued notification before exiting.
+func (c *Client) dispatchNotifications() {
+	defer close(c.notificationsDrainDone)
+	select {
+	case <-c.handlerReady:
+	case <-c.done:
+	}
+	for {
+		select {
+		case note := <-c.notifications:
+			c.invokeNotification(note)
+		case <-c.notificationsReadDone:
+			for {
+				select {
+				case note := <-c.notifications:
+					c.invokeNotification(note)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (c *Client) invokeNotification(note notification) {
+	c.mu.Lock()
+	handler := c.onNotify
+	c.mu.Unlock()
+	if handler != nil {
+		handler(note.method, note.params)
+	}
+}
 
 func (c *Client) SocketPath() string { return c.conn.RemoteAddr().String() }
 
@@ -136,6 +196,7 @@ func (c *Client) finish(err error) {
 }
 
 func (c *Client) read() {
+	defer close(c.notificationsReadDone)
 	scanner := protocol.Scanner(c.conn)
 	for scanner.Scan() {
 		var response reply
@@ -144,12 +205,11 @@ func (c *Client) read() {
 			return
 		}
 		if response.Method != "" && response.ID == 0 {
-			c.mu.Lock()
-			handler := c.onNotify
-			c.mu.Unlock()
-			if handler != nil {
-				paramsCopy := append(json.RawMessage(nil), response.Params...)
-				go handler(response.Method, paramsCopy)
+			paramsCopy := append(json.RawMessage(nil), response.Params...)
+			select {
+			case c.notifications <- notification{method: response.Method, params: paramsCopy}:
+			case <-c.done:
+				return
 			}
 			continue
 		}

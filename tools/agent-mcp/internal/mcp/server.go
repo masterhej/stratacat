@@ -2,6 +2,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,10 +70,13 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err 
 		target: opts.Target,
 		active: opts.Session,
 		onNotify: func(method string, params json.RawMessage) {
-			scrubbed := browser.ScrubSensitiveText(string(browser.RedactTokenFieldsJSON(params)), s.knownTokens()...)
+			tokens := s.knownTokens()
+			cleaned := browser.ScrubSensitiveJSON(browser.RedactTokenFieldsJSON(params), tokens...)
+			dec := json.NewDecoder(bytes.NewReader(cleaned))
+			dec.UseNumber()
 			var data any
-			if json.Unmarshal([]byte(scrubbed), &data) != nil {
-				data = scrubbed
+			if err := dec.Decode(&data); err != nil {
+				data = browser.ScrubSensitiveText(string(cleaned), tokens...)
 			}
 			frame := map[string]any{
 				"jsonrpc": "2.0",
@@ -255,7 +259,8 @@ func callTool(ctx context.Context, s *session, req request) response {
 		return failure(req.ID, -32602, "Unknown tool")
 	}
 	for _, key := range tool.InputSchema.Required {
-		if value := params.Args[key]; value == nil || string(value) == "null" {
+		value := bytes.TrimSpace(params.Args[key])
+		if len(value) == 0 || bytes.Equal(value, []byte("null")) {
 			return failure(req.ID, -32602, "Missing required argument: "+key)
 		}
 	}
@@ -274,22 +279,14 @@ func callTool(ctx context.Context, s *session, req request) response {
 			return success(req.ID, toolErrorResult(s, errors.New("browser returned an invalid screenshot")))
 		}
 		if image.Path != "" && image.Base64 == "" {
-			return success(req.ID, textResult(scrubbedResultText(s, tool.Method, result), false))
+			return success(req.ID, textResult(scrubbedResultText(s, result), false))
 		}
 		if image.Base64 == "" || !browser.IsSupportedImageMIME(image.MIMEType) {
 			return success(req.ID, toolErrorResult(s, errors.New("browser returned an invalid screenshot")))
 		}
 		return success(req.ID, toolResult{Content: []content{{Type: "image", Data: image.Base64, MIMEType: image.MIMEType}}})
 	}
-	return success(req.ID, textResult(scrubbedResultText(s, tool.Method, result), false))
-}
-
-func shouldStripTokenKeys(method string) bool {
-	switch method {
-	case "session.start", "session.attach", "session.status", "session.heartbeat", "session.renew", "agent.info", "agent.health":
-		return true
-	}
-	return false
+	return success(req.ID, textResult(scrubbedResultText(s, result), false))
 }
 
 func toolErrorResult(s *session, err error) toolResult {
@@ -302,7 +299,7 @@ func toolErrorResult(s *session, err error) toolResult {
 	structured.Hint = browser.ScrubSensitiveText(structured.Hint, tokens...)
 	if len(structured.Data) != 0 {
 		redacted := browser.RedactTokenFieldsJSON(structured.Data)
-		structured.Data = json.RawMessage(browser.ScrubSensitiveText(string(redacted), tokens...))
+		structured.Data = browser.ScrubSensitiveJSON(redacted, tokens...)
 	}
 	text := "[" + structured.Code + "] " + structured.Message
 	return toolResult{
@@ -312,13 +309,10 @@ func toolErrorResult(s *session, err error) toolResult {
 	}
 }
 
-func scrubbedResultText(s *session, method string, result json.RawMessage) string {
-	payload := result
-	if shouldStripTokenKeys(method) {
-		payload = browser.RedactTokenFieldsJSON(payload)
-	}
+func scrubbedResultText(s *session, result json.RawMessage) string {
+	payload := browser.RedactTokenFieldsJSON(result)
 	if s == nil {
 		return string(payload)
 	}
-	return browser.ScrubSensitiveText(string(payload), s.knownTokens()...)
+	return string(browser.ScrubSensitiveJSON(payload, s.knownTokens()...))
 }

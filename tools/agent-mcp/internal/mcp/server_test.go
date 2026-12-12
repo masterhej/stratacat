@@ -735,9 +735,9 @@ func TestMCPStructuredErrorsAndTokenScrubbing(t *testing.T) {
 			t.Fatalf("error result leaked session token: %s", reply.Result)
 		}
 		var res struct {
-			IsError           bool                     `json:"isError"`
+			IsError           bool                          `json:"isError"`
 			Content           []struct{ Type, Text string } `json:"content"`
-			StructuredContent *browser.StructuredError `json:"structuredContent"`
+			StructuredContent *browser.StructuredError      `json:"structuredContent"`
 		}
 		if err := json.Unmarshal(reply.Result, &res); err != nil {
 			t.Fatal(err)
@@ -753,8 +753,8 @@ func TestMCPStructuredErrorsAndTokenScrubbing(t *testing.T) {
 	}
 
 	extractRaw := h.exchange(t, "extract", "tools/call", tool("extract", map[string]any{"tab_id": "tab-1"}))
-	if !strings.Contains(string(extractRaw), "token_count") {
-		t.Fatalf("extract stripped legitimate data field token_count: %s", extractRaw)
+	if strings.Contains(string(extractRaw), "token_count") {
+		t.Fatalf("extract failed universal token-key stripping: %s", extractRaw)
 	}
 	if strings.Contains(string(extractRaw), secretToken) {
 		t.Fatalf("extract leaked session token value: %s", extractRaw)
@@ -1121,5 +1121,92 @@ func TestMCPFillSecretTwoPhaseZeroLeak(t *testing.T) {
 	input.Close()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMCPEventsPollBrandIsolationValidationAndNumericTOTPNoCrash(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	// Secret value is numeric (like a 6-digit TOTP) AND another secret contains quotes/angle brackets.
+	t.Setenv("TEST_TOTP_NUM", "123456")
+	t.Setenv("STRATACAT_SECRET_ENV_ALLOW", "TEST_TOTP_NUM")
+	t.Setenv("STRATACAT_CLIENT_NAME", "audit-agent")
+
+	var mu sync.Mutex
+	var gotClientName string
+	socket := testserver.Start(t, runtimeDir, "abababab", "evtest", func(req testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case "auth":
+			return map[string]any{"ok": true}, nil
+		case "session.start":
+			if req.String("brand") == "BrandA" {
+				gotClientName = req.String("client_name")
+				return map[string]any{"session_id": "sess-a", "session_token": "tok-a", "brand_name": "BrandA"}, nil
+			}
+			return map[string]any{"session_id": "sess-b", "session_token": "tok-b", "brand_name": "BrandB"}, nil
+		case "input.inspect_secret_target":
+			return map[string]any{"origin": "https://acme.example", "input_type": "password", "is_sensitive": true, "target_nonce": "nonce-1"}, nil
+		case "input.fill_secret":
+			// Return an error whose Data contains numeric 123456 and boolean true — must NOT corrupt JSON or crash Serve()!
+			errData, _ := json.Marshal(map[string]any{
+				"agent_code": "action_failed",
+				"elapsed_ms": 123456,
+				"ok":         false,
+				"echo":       "leaked 123456",
+			})
+			return nil, &protocol.Error{Code: -32040, Message: "failed 123456", Data: errData}
+		case "session.stop":
+			return map[string]any{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected " + req.Method}
+	})
+
+	h := startMCP(t)
+	t.Setenv("STRATACAT_AGENT_SOCK", socket)
+	h.run(t)
+
+	// Explicitly pass JSON null for client_name — STRATACAT_CLIENT_NAME env MUST still be injected (#9).
+	h.exchange(t, "s1", "tools/call", tool("session_start", map[string]any{"brand": "BrandA", "client_name": nil}))
+	h.exchange(t, "s2", "tools/call", tool("session_start", map[string]any{"brand": "BrandB"}))
+	mu.Lock()
+	if gotClientName != "audit-agent" {
+		mu.Unlock()
+		t.Fatalf("client_name = %q, want audit-agent when explicit JSON null supplied", gotClientName)
+	}
+	mu.Unlock()
+
+	// Numeric secret in error Data must scrub string occurrences WITHOUT breaking JSON encoding or aborting Serve() (#3).
+	h.send(t, "fs", "tools/call", tool("fill_secret", map[string]any{
+		"session_id": "sess-a",
+		"tab_id":     "t1",
+		"ref":        "@e1",
+		"secret": map[string]any{
+			"source":  "env",
+			"name":    "TEST_TOTP_NUM",
+			"origins": []string{"https://acme.example"},
+		},
+	}))
+	reply := <-h.replies
+	if reply.ID != "fs" || reply.Error != nil {
+		t.Fatalf("numeric secret error aborted or failed MCP frame: %+v", reply)
+	}
+	if strings.Contains(string(reply.Result), `"leaked 123456"`) {
+		t.Fatalf("numeric secret leaked in string field: %s", reply.Result)
+	}
+	if !strings.Contains(string(reply.Result), `"elapsed_ms":123456`) {
+		t.Fatalf("numeric field was corrupted by secret scrubber: %s", reply.Result)
+	}
+
+	// Negative max_events must return invalid_params (#6).
+	h.send(t, "bad-ev", "tools/call", tool("events_poll", map[string]any{"session_id": "sess-a", "max_events": -5}))
+	reply = <-h.replies
+	if !strings.Contains(string(reply.Result), "invalid_params") {
+		t.Fatalf("negative max_events = %s, want invalid_params", reply.Result)
+	}
+
+	h.input.Close()
+	if err := <-h.done; err != nil {
+		t.Fatalf("Serve returned error after numeric secret error response: %v", err)
 	}
 }

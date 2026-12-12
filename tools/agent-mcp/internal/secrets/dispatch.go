@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -45,10 +46,45 @@ func marshalParam(v any) json.RawMessage {
 	return b
 }
 
+func inlineSecretArgument(args map[string]json.RawMessage) (*InlineSecret, bool, error) {
+	raw, ok := args["secret"]
+	trimmed := bytes.TrimSpace(raw)
+	if !ok || len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, false, nil
+	}
+	secret, err := ParseInlineSecret(raw)
+	if err != nil {
+		return nil, true, err
+	}
+	return &secret, true, nil
+}
+
+func credentialSource(args map[string]json.RawMessage) (string, *InlineSecret, error) {
+	secretRef := strings.TrimSpace(jsonString(args["secret_ref"]))
+	inline, hasInline, err := inlineSecretArgument(args)
+	if err != nil {
+		return "", nil, err
+	}
+	if secretRef != "" && hasInline {
+		return "", nil, &Error{Code: "invalid_params", Message: "supply either secret_ref or inline secret, not both"}
+	}
+	if secretRef == "" && !hasInline {
+		return "", nil, &Error{Code: "secret_not_found", Message: "a secret_ref alias or inline secret descriptor is required"}
+	}
+	return secretRef, inline, nil
+}
+
+func resolveCredential(ctx context.Context, broker *Broker, secretRef string, inline *InlineSecret, field, origin string) (string, error) {
+	if inline != nil {
+		return broker.ResolveInline(ctx, *inline, field, origin)
+	}
+	return broker.Resolve(ctx, secretRef, field, origin)
+}
+
 // ExecuteFillSecret runs the atomic two-phase fill_secret flow (#12, #50):
 //  1. Reject any caller-supplied secret_value, target_nonce, or expected_origin.
 //  2. Call input.inspect_secret_target to obtain the current origin and a one-shot target_nonce.
-//  3. Verify allowed_origins & resolve the secret locally via Broker (NEVER from arbitrary commands).
+//  3. Verify allowed_origins/origins & resolve the secret locally via Broker.
 //  4. Register the resolved secret with the scrubber immediately.
 //  5. Call input.fill_secret with target_nonce, expected_origin, and secret_value.
 func ExecuteFillSecret(
@@ -71,18 +107,30 @@ func ExecuteFillSecret(
 	}
 	tabID := strings.TrimSpace(jsonString(args["tab_id"]))
 	ref := strings.TrimSpace(jsonString(args["ref"]))
-	secretRef := strings.TrimSpace(jsonString(args["secret_ref"]))
-	field := normalizeField(jsonString(args["field"]))
+	secretRef, inline, err := credentialSource(args)
+	if err != nil {
+		return nil, err
+	}
+	outerField := strings.TrimSpace(jsonString(args["field"]))
+	field := normalizeField(outerField)
 	submit := jsonBool(args["submit"])
 
 	if tabID == "" || ref == "" {
 		return nil, &Error{Code: "invalid_params", Message: "fill_secret requires tab_id and ref"}
 	}
-	if secretRef == "" {
-		return nil, &Error{Code: "secret_not_found", Message: "fill_secret requires secret_ref"}
-	}
 	if field == "" {
 		return nil, &Error{Code: "invalid_params", Message: "fill_secret field must be password, username, or totp"}
+	}
+	if inline != nil && strings.TrimSpace(inline.Field) != "" {
+		inlineField := normalizeField(inline.Field)
+		if inlineField == "" {
+			return nil, &Error{Code: "invalid_params", Message: "inline secret field must be password, username, or totp"}
+		}
+		if outerField == "" {
+			field = inlineField
+		} else if field != inlineField {
+			return nil, &Error{Code: "invalid_params", Message: "fill_secret field and inline secret field disagree"}
+		}
 	}
 
 	// Phase 1: inspect target element and mint single-use 128-bit target_nonce.
@@ -107,8 +155,9 @@ func ExecuteFillSecret(
 		}
 	}
 
-	// Verify allowed_origins BEFORE resolving secret value (#12).
-	secretVal, err := broker.Resolve(ctx, secretRef, field, inspected.Origin)
+	// Verify origin policy BEFORE resolving secret value (#12). Inline secrets
+	// additionally fail closed when origins are absent.
+	secretVal, err := resolveCredential(ctx, broker, secretRef, inline, field, inspected.Origin)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +167,9 @@ func ExecuteFillSecret(
 
 	// Phase 2: inject secret atomically using the one-shot target_nonce + expected_origin.
 	fillParams := cloneParams(args, "session_id", "session_token", "tab_id", "ref")
-	fillParams["secret_ref"] = marshalParam(secretRef)
+	if secretRef != "" {
+		fillParams["secret_ref"] = marshalParam(secretRef)
+	}
 	fillParams["field"] = marshalParam(field)
 	fillParams["submit"] = marshalParam(submit)
 	fillParams["target_nonce"] = marshalParam(inspected.TargetNonce)
@@ -128,9 +179,10 @@ func ExecuteFillSecret(
 	return call(ctx, "input.fill_secret", fillParams)
 }
 
-// ExecuteFillHTTPAuth intercepts input.fill_http_auth when secret_ref is provided,
-// verifies the pending HTTP auth prompt origin against allowed_origins, resolves
-// username & password locally, records both for scrubbing, and forwards them atomically.
+// ExecuteFillHTTPAuth intercepts input.fill_http_auth when a secret_ref or
+// inline secret is provided, verifies the pending HTTP auth prompt origin,
+// resolves username & password locally, records both for scrubbing, and
+// forwards them atomically. cancel:true is passed directly without resolution.
 func ExecuteFillHTTPAuth(
 	ctx context.Context,
 	broker *Broker,
@@ -138,21 +190,25 @@ func ExecuteFillHTTPAuth(
 	record SecretRecorder,
 	args map[string]json.RawMessage,
 ) (json.RawMessage, error) {
-	secretRef := strings.TrimSpace(jsonString(args["secret_ref"]))
-	cancel := jsonBool(args["cancel"])
-	if cancel || secretRef == "" {
-		return call(ctx, "input.fill_http_auth", args)
-	}
 	if broker == nil {
 		broker = DefaultBroker()
 	}
 	for _, forbidden := range []string{"username", "password", "expected_origin"} {
-		if raw, ok := args[forbidden]; ok && len(raw) > 0 && string(raw) != "null" && string(raw) != `""` {
+		if raw, ok := args[forbidden]; ok && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" && string(bytes.TrimSpace(raw)) != `""` {
 			return nil, &Error{
 				Code:    "secret_target_invalid",
-				Message: forbidden + " must not be supplied alongside secret_ref",
+				Message: forbidden + " is managed internally by the Stratacat HTTP auth broker and must not be passed by callers",
 			}
 		}
+	}
+	if jsonBool(args["cancel"]) {
+		cancelParams := cloneParams(args, "session_id", "session_token", "tab_id")
+		cancelParams["cancel"] = marshalParam(true)
+		return call(ctx, "input.fill_http_auth", cancelParams)
+	}
+	secretRef, inline, err := credentialSource(args)
+	if err != nil {
+		return nil, err
 	}
 	tabID := strings.TrimSpace(jsonString(args["tab_id"]))
 	if tabID == "" {
@@ -167,9 +223,10 @@ func ExecuteFillHTTPAuth(
 	}
 	var status struct {
 		BlockedPrompts []struct {
-			Type   string `json:"type"`
-			TabID  string `json:"tab_id"`
-			Origin string `json:"origin"`
+			Type           string `json:"type"`
+			TabID          string `json:"tab_id"`
+			Origin         string `json:"origin"`
+			ExpectedOrigin string `json:"expected_origin"`
 		} `json:"blocked_prompts"`
 	}
 	if err := json.Unmarshal(statusRaw, &status); err != nil {
@@ -178,8 +235,9 @@ func ExecuteFillHTTPAuth(
 	authOrigin := ""
 	for i := len(status.BlockedPrompts) - 1; i >= 0; i-- {
 		p := status.BlockedPrompts[i]
-		if p.Type == "http_auth" && p.TabID == tabID && p.Origin != "" {
-			authOrigin = p.Origin
+		origin := firstNonEmpty(p.Origin, p.ExpectedOrigin)
+		if p.Type == "http_auth" && p.TabID == tabID && origin != "" {
+			authOrigin = origin
 			break
 		}
 	}
@@ -187,14 +245,14 @@ func ExecuteFillHTTPAuth(
 		return nil, &Error{Code: "auth_prompt_not_found", Message: "no pending HTTP auth prompt with a valid origin on this tab"}
 	}
 
-	username, err := broker.Resolve(ctx, secretRef, "username", authOrigin)
+	username, err := resolveCredential(ctx, broker, secretRef, inline, "username", authOrigin)
 	if err != nil {
 		return nil, err
 	}
 	if record != nil && username != "" {
 		record(username)
 	}
-	password, err := broker.Resolve(ctx, secretRef, "password", authOrigin)
+	password, err := resolveCredential(ctx, broker, secretRef, inline, "password", authOrigin)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +261,9 @@ func ExecuteFillHTTPAuth(
 	}
 
 	fillParams := cloneParams(args, "session_id", "session_token", "tab_id")
-	fillParams["secret_ref"] = marshalParam(secretRef)
+	if secretRef != "" {
+		fillParams["secret_ref"] = marshalParam(secretRef)
+	}
 	fillParams["expected_origin"] = marshalParam(authOrigin)
 	fillParams["username"] = marshalParam(username)
 	fillParams["password"] = marshalParam(password)

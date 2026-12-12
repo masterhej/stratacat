@@ -3,6 +3,7 @@ package client_test
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -192,5 +193,80 @@ func TestDiscoveryDirsIncludesExplicitAndXDGState(t *testing.T) {
 	}
 	if !foundState {
 		t.Fatalf("DiscoveryDirs missing XDG_STATE_HOME dir %q: %v", wantState, dirs)
+	}
+}
+
+func TestEarlyNotificationDeliveredAfterSetNotificationHandler(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix test socket")
+	}
+	dir := testserver.Runtime(t)
+	sockDir := filepath.Join(dir, "bb")
+	if err := os.MkdirAll(sockDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(sockDir, "early-notify.sock")
+	// Start a custom raw JSON-RPC server that sends a notification immediately after auth reply.
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sockPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				scanner := protocol.Scanner(c)
+				if !scanner.Scan() {
+					return
+				}
+				var req struct {
+					ID uint64 `json:"id"`
+				}
+				_ = json.Unmarshal(scanner.Bytes(), &req)
+				reply, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"ok": true},
+				})
+				_, _ = c.Write(append(reply, '\n'))
+				note := []byte(`{"jsonrpc":"2.0","method":"agent.event","params":{"event":"immediate_after_auth","seq":1}}` + "\n")
+				_, _ = c.Write(note)
+				for scanner.Scan() {
+				}
+			}(conn)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := client.Connect(ctx, client.Target{Socket: sockPath}, "tok-early")
+	if err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer c.Close()
+
+	// Sleep briefly to ensure the reader goroutine has already queued the notification
+	// before SetNotificationHandler is installed (#8).
+	time.Sleep(30 * time.Millisecond)
+
+	got := make(chan string, 1)
+	c.SetNotificationHandler(func(method string, params json.RawMessage) {
+		got <- method + ":" + string(params)
+	})
+	select {
+	case msg := <-got:
+		if !strings.Contains(msg, "immediate_after_auth") {
+			t.Fatalf("unexpected early notification: %s", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("early post-auth notification was dropped before SetNotificationHandler")
 	}
 }
