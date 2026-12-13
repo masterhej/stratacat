@@ -29,7 +29,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
   const archDir = join(root, 'packaging/arch');
   const fields = {
     pkgdesc: ['Multi-profile privacy browser with per-profile fail-closed VPN and background AI agent'],
-    pkgver: ['1.1.0'],
+    pkgver: ['1.2.0'],
     pkgrel: ['1'],
     url: ['https://cyberfracture.com'],
     arch: ['x86_64'],
@@ -39,7 +39,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
     provides: ['stratacat'],
     conflicts: ['stratacat-bin'],
     options: ['!strip', '!debug'],
-    source: ['https://github.com/Alex9001/stratacat/releases/download/v1.1.0/stratacat-1.1.0-linux-x86_64.tar.xz'],
+    source: ['https://github.com/Alex9001/stratacat/releases/download/v1.2.0/stratacat-1.2.0-linux-x86_64.tar.xz'],
     sha256sums: null,
     pkgname: ['stratacat'],
   };

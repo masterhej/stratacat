@@ -32,8 +32,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Native ZIP action traces:** `stratacat-agent trace view` and `trace replay` read `<session>.zip` archives through Go `archive/zip`, including `trace.jsonl`, frame metadata, and safely embedded local failure screenshots while retaining `.jsonl` and directory support.
 - **systemd watchdog integration:** `stratacat-agent watchdog` probes `agent.health` and emits `READY=1`, `STATUS`, and `WATCHDOG=1` sd_notify datagrams, with `WatchdogSec=30` wired in the bundled service unit.
 - **Packaging and operator tooling:** Version-locked `stratacat-agent` bundling, `packaging/apt/publish-apt-repo.sh`, `packaging/install.sh`, `packaging/systemd/stratacat-agentd.service`, and complete `docs/agent/` documentation suite.
+- **Automatic session restore by default:** Enabled `browser.startup.page = 3` (unlocked and configurable in Settings -> Startup -> "Open previous windows and tabs") so restarting Stratacat automatically restores open brand windows and tabs.
+
+### Changed
+- Optimized browser startup, brand profile switching, idle observers, and Stealth Dark Mode responsiveness.
+- Improved `./stratacat.sh` to prefer fresher local builds over stale packaged tarballs and recognize Alpine `linux-musl` tarballs.
 
 ### Fixed
+- Fixed session restore startup race conditions, crash recovery, manual session restore, and `Ctrl+Shift+T` tab restoration across brand workspaces.
+- Fixed tab and file drag-and-drop interactions and detached download save-dialog prompts (such as web app blob/file downloads).
 - Eliminated eager `/tmp` upload staging directory creation at startup (lazy creation on first `file.stage`).
 - Fixed `page.extract` and `page.snapshot` on non-HTML `application/json` and `text/plain` documents.
 - Dropped obsolete `libdbus-glib-1-2` / `dbus-glib` dependency from Linux packaging manifests.
