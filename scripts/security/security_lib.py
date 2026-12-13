@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-USER_AGENT = "Stratacat-Security-Automation/1.2 (+https://github.com/Alex9001/stratacat)"
+USER_AGENT = "Stratacat-Security-Automation/1.2 (+https://github.com/masterhej/stratacat)"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MFSA_NUM_RE = re.compile(r"mfsa(\d{4})-(\d+)\.yml$")
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?(?:esr)?$")

@@ -10,7 +10,7 @@ optdepends=('openvpn: per-profile OpenVPN namespace routing' 'keepassxc: native 
 provides=('stratacat')
 conflicts=('stratacat-bin')
 options=('!strip' '!debug')
-source=("https://github.com/Alex9001/stratacat/releases/download/v${pkgver}/stratacat-${pkgver}-linux-x86_64.tar.xz")
+source=("https://github.com/masterhej/stratacat/releases/download/v${pkgver}/stratacat-${pkgver}-linux-x86_64.tar.xz")
 sha256sums=('fe4bdfe2a2062a7ffceea975f77fb19286810fc25670012d9b80bb70b6437866')
 
 package() {

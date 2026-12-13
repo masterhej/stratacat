@@ -8,20 +8,20 @@
 
 <p align="center">
   <a href="docs/stratacat-promo.mp4"><img src="https://img.shields.io/badge/Promo_Video-Watch_45s_Demo-7c3aed?logo=vlcmediaplayer&amp;logoColor=white" alt="Watch 45s Stratacat Promo Video"></a>
-  <a href="https://deepwiki.com/Alex9001/stratacat"><img src="https://img.shields.io/badge/DeepWiki-Ask%20DeepWiki-2563eb?logo=bookstack&amp;logoColor=white" alt="Ask DeepWiki"></a>
-  <a href="https://github.com/Alex9001/stratacat/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/Alex9001/stratacat/ci.yml?branch=main&amp;label=CI" alt="CI status on main"></a>
-  <a href="https://github.com/Alex9001/stratacat/releases/latest"><img src="https://img.shields.io/github/v/release/Alex9001/stratacat?label=Latest%20Release" alt="Latest release"></a>
-  <a href="https://github.com/Alex9001/stratacat/releases"><img src="https://img.shields.io/github/downloads/Alex9001/stratacat/total?label=Total%20Downloads" alt="Total downloads"></a>
-  <a href="https://github.com/Alex9001/stratacat/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-8b5cf6" alt="License MPL-2.0"></a>
-  <a href="https://github.com/Alex9001/stratacat/blob/main/upstream.lock"><img src="https://img.shields.io/badge/base-Firefox%20ESR%20153.9.0-ff7139" alt="Base Firefox ESR 153.9.0"></a>
+  <a href="https://deepwiki.com/masterhej/stratacat"><img src="https://img.shields.io/badge/DeepWiki-Ask%20DeepWiki-2563eb?logo=bookstack&amp;logoColor=white" alt="Ask DeepWiki"></a>
+  <a href="https://github.com/masterhej/stratacat/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/masterhej/stratacat/ci.yml?branch=main&amp;label=CI" alt="CI status on main"></a>
+  <a href="https://github.com/masterhej/stratacat/releases/latest"><img src="https://img.shields.io/github/v/release/masterhej/stratacat?label=Latest%20Release" alt="Latest release"></a>
+  <a href="https://github.com/masterhej/stratacat/releases"><img src="https://img.shields.io/github/downloads/masterhej/stratacat/total?label=Total%20Downloads" alt="Total downloads"></a>
+  <a href="https://github.com/masterhej/stratacat/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-8b5cf6" alt="License MPL-2.0"></a>
+  <a href="https://github.com/masterhej/stratacat/blob/main/upstream.lock"><img src="https://img.shields.io/badge/base-Firefox%20ESR%20153.9.0-ff7139" alt="Base Firefox ESR 153.9.0"></a>
   <a href="#install"><img src="https://img.shields.io/static/v1?label=platforms&amp;message=Linux%20.deb%20%2F%20Arch%20%2F%20Alpine%20.apk%20%7C%20macOS%20.dmg%20%7C%20Windows%20.zip&amp;color=06b6d4" alt="Platforms: Linux deb, Arch, Alpine apk, macOS dmg, Windows zip"></a>
 </p>
 
 <p align="center">
   <a href="docs/stratacat-promo.mp4">Promo Video</a> ·
   <a href="https://cyberfracture.com">Website</a> ·
-  <a href="https://deepwiki.com/Alex9001/stratacat">DeepWiki</a> ·
-  <a href="https://github.com/Alex9001/stratacat/releases">Releases</a> ·
+  <a href="https://deepwiki.com/masterhej/stratacat">DeepWiki</a> ·
+  <a href="https://github.com/masterhej/stratacat/releases">Releases</a> ·
   <a href="#why-stratacat">Compare</a> ·
   <a href="#features">Features</a> ·
   <a href="#separate-network-routes--fail-closed-vpn">Per-Identity VPN</a> ·
@@ -172,12 +172,12 @@ flowchart LR
 
 ## Install
 
-Download verified **Stratacat v1.2.0** release packages and `SHA256SUMS` from the [Stratacat v1.2.0 release](https://github.com/Alex9001/stratacat/releases/tag/v1.2.0).
+Download verified **Stratacat v1.2.0** release packages and `SHA256SUMS` from the [Stratacat v1.2.0 release](https://github.com/masterhej/stratacat/releases/tag/v1.2.0).
 
 ### Debian / Ubuntu (`.deb`)
 
 ```bash
-curl -fLO https://github.com/Alex9001/stratacat/releases/download/v1.2.0/stratacat_1.2.0_amd64.deb
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat_1.2.0_amd64.deb
 sudo apt install ./stratacat_1.2.0_amd64.deb
 ```
 
@@ -186,33 +186,33 @@ sudo apt install ./stratacat_1.2.0_amd64.deb
 Install the prebuilt x86-64 package directly from the release, or build locally from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD):
 
 ```bash
-curl -fLO https://github.com/Alex9001/stratacat/releases/download/v1.2.0/stratacat-1.2.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-1-x86_64.pkg.tar.zst
 sudo pacman -U ./stratacat-1.2.0-1-x86_64.pkg.tar.zst
 ```
 
 ### Alpine Linux x86-64 (`musl` `.apk`)
 
 ```bash
-curl -fLO https://github.com/Alex9001/stratacat/releases/download/v1.2.0/stratacat-1.2.0-r0.apk
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-r0.apk
 sudo apk add --allow-untrusted ./stratacat-1.2.0-r0.apk
 ```
 
 ### macOS Apple Silicon (`.dmg`)
 
 ```bash
-curl -fLO https://github.com/Alex9001/stratacat/releases/download/v1.2.0/stratacat-1.2.0-macos-arm64.dmg
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-macos-arm64.dmg
 open stratacat-1.2.0-macos-arm64.dmg
 ```
 
 ### Windows x86-64 (`.zip`)
 
-Download [`stratacat-1.2.0-windows-x86_64.zip`](https://github.com/Alex9001/stratacat/releases/download/v1.2.0/stratacat-1.2.0-windows-x86_64.zip), verify its SHA-256 digest against `SHA256SUMS`, extract, and launch `stratacat.exe`.
+Download [`stratacat-1.2.0-windows-x86_64.zip`](https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-windows-x86_64.zip), verify its SHA-256 digest against `SHA256SUMS`, extract, and launch `stratacat.exe`.
 
 ### Portable Linux x86-64 (`.tar.xz`)
 
 ```bash
-curl -fLO https://github.com/Alex9001/stratacat/releases/download/v1.2.0/stratacat-1.2.0-linux-x86_64.tar.xz
-curl -fLO https://github.com/Alex9001/stratacat/releases/download/v1.2.0/SHA256SUMS
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-linux-x86_64.tar.xz
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing && tar -xJf stratacat-1.2.0-linux-x86_64.tar.xz
 ./stratacat/stratacat
 ```
@@ -268,7 +268,7 @@ For multi-OS builds (`deb`, `arch`, `alpine`, `macos`, `windows`, and cross-comp
 - **Browser boundary.** Brand profiles separate browser-managed state (`UserContextId` cookies/storage, bookmarks, downloads, file-picker roots) within one desktop account. Host files, desktop services, and native helpers still run with your OS account's permissions; file-picker roots and path checks are browser-level guardrails, not an OS filesystem sandbox.
 - **Network boundary.** VPN-required profiles fail closed at startup, disconnect, and config-tamper detection until their assigned tunnel is verified ready. Explicit Direct profiles and acknowledged unprotected states follow the host routing table.
 - **Agent boundary.** Browser control is restricted to local authenticated IPC (UNIX socket on Linux/macOS, IPv4 loopback TCP on Windows), explicitly permitted profiles, and agent-owned or user-shared tabs. Upload staging enforces the profile's upload root using `openat2` on Linux amd64/arm64 and native root-confined staging on macOS and Windows.
-- **Reporting.** Follow the [security policy](.github/SECURITY.md) for vulnerabilities, or open [GitHub Issues](https://github.com/Alex9001/stratacat/issues) for bugs and feature requests.
+- **Reporting.** Follow the [security policy](.github/SECURITY.md) for vulnerabilities, or open [GitHub Issues](https://github.com/masterhej/stratacat/issues) for bugs and feature requests.
 
 ## License & Credits
 

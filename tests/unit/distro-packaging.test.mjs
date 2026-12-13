@@ -39,7 +39,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
     provides: ['stratacat'],
     conflicts: ['stratacat-bin'],
     options: ['!strip', '!debug'],
-    source: ['https://github.com/Alex9001/stratacat/releases/download/v1.2.0/stratacat-1.2.0-linux-x86_64.tar.xz'],
+    source: ['https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-linux-x86_64.tar.xz'],
     sha256sums: null,
     pkgname: ['stratacat'],
   };

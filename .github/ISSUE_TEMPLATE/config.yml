@@ -4,5 +4,5 @@ contact_links:
     url: https://cyberfracture.com
     about: Visit the project website for general inquiries.
   - name: GitHub Security Advisories
-    url: https://github.com/Alex9001/stratacat/security/advisories/new
+    url: https://github.com/masterhej/stratacat/security/advisories/new
     about: Report a Stratacat vulnerability privately.

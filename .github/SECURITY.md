@@ -22,7 +22,7 @@ Stratacat tracks upstream browser vulnerabilities continuously through a tiered 
 
 Report suspected vulnerabilities in Stratacat privately. Examples include VPN fail-closed leaks, isolation escapes between profiles or contexts, and permission enforcement bugs in the agent MCP server.
 
-Submit your report through Stratacat’s private GitHub advisory form. [Report a vulnerability privately](https://github.com/Alex9001/stratacat/security/advisories/new)
+Submit your report through Stratacat’s private GitHub advisory form. [Report a vulnerability privately](https://github.com/masterhej/stratacat/security/advisories/new)
 
 If the form is unavailable, use the project contact to request a private reporting channel and share details after that channel is established. [CYBER FRACTURE](https://cyberfracture.com)
 

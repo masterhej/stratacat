@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        For suspected security vulnerabilities (including VPN leak, isolation escape, or agent permission issues), please report privately via [GitHub Security Advisories](https://github.com/Alex9001/stratacat/security/advisories/new). Redact personal data and credentials from public reports.
+        For suspected security vulnerabilities (including VPN leak, isolation escape, or agent permission issues), please report privately via [GitHub Security Advisories](https://github.com/masterhej/stratacat/security/advisories/new). Redact personal data and credentials from public reports.
   - type: input
     id: version
     attributes:
