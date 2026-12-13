@@ -50,18 +50,18 @@ refresh_desktop_caches() {
 desktop_icons_need_refresh() {
     command -v cmp >/dev/null 2>&1 || return 1
     local icons_root="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
-    local bundled_icons="$app_root/stratacat/icons/hicolor"
+    local bundled_icons="${app_root:+$app_root/stratacat/icons/hicolor}"
     local size source target
     for size in "${desktop_icon_sizes[@]}"; do
-        source="$bundled_icons/${size}x${size}/apps/stratacat.png"
-        [[ -f "$source" ]] || source="$overlay_branding/default${size}.png"
+        source="${bundled_icons:+$bundled_icons/${size}x${size}/apps/stratacat.png}"
+        [[ -n "$source" && -f "$source" ]] || source="$overlay_branding/default${size}.png"
         target="$icons_root/${size}x${size}/apps/stratacat.png"
         if [[ -f "$source" ]] && ! cmp -s -- "$source" "$target"; then
             return 0
         fi
     done
-    source="$bundled_icons/scalable/apps/stratacat.svg"
-    [[ -f "$source" ]] || source="$overlay_branding/content/about-logo.svg"
+    source="${bundled_icons:+$bundled_icons/scalable/apps/stratacat.svg}"
+    [[ -n "$source" && -f "$source" ]] || source="$overlay_branding/content/about-logo.svg"
     target="$icons_root/scalable/apps/stratacat.svg"
     if [[ -f "$source" ]] && ! cmp -s -- "$source" "$target"; then
         return 0
@@ -86,7 +86,7 @@ install_desktop_integration() {
     local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
     local icons_root="$data_home/icons/hicolor"
     local applications_dir="$data_home/applications"
-    local bundled_icons="$app_root/stratacat/icons/hicolor"
+    local bundled_icons="${app_root:+$app_root/stratacat/icons/hicolor}"
     local desktop_file="$applications_dir/stratacat.desktop"
     local size source target tmp
 
@@ -100,15 +100,15 @@ install_desktop_integration() {
     rm -f -- "$applications_dir/brand-browser.desktop" >/dev/null 2>&1 || true
 
     for size in "${desktop_icon_sizes[@]}"; do
-        source="$bundled_icons/${size}x${size}/apps/stratacat.png"
-        [[ -f "$source" ]] || source="$overlay_branding/default${size}.png"
+        source="${bundled_icons:+$bundled_icons/${size}x${size}/apps/stratacat.png}"
+        [[ -n "$source" && -f "$source" ]] || source="$overlay_branding/default${size}.png"
         [[ -f "$source" ]] || continue
         target="$icons_root/${size}x${size}/apps/stratacat.png"
         install -Dm644 -- "$source" "$target" >/dev/null 2>&1 || true
     done
 
-    source="$bundled_icons/scalable/apps/stratacat.svg"
-    [[ -f "$source" ]] || source="$overlay_branding/content/about-logo.svg"
+    source="${bundled_icons:+$bundled_icons/scalable/apps/stratacat.svg}"
+    [[ -n "$source" && -f "$source" ]] || source="$overlay_branding/content/about-logo.svg"
     if [[ -f "$source" ]]; then
         install -Dm644 -- "$source" "$icons_root/scalable/apps/stratacat.svg" >/dev/null 2>&1 || true
     fi
@@ -503,13 +503,13 @@ find_build_browser() {
     if [[ -n "$obj" ]]; then
         candidates=("$obj")
     else
-        pointer=$(latest_build_pointer)
-        if [[ -f "$pointer" ]] && IFS= read -r latest < "$pointer" && [[ "$latest" == /* ]]; then
-            candidates+=("$latest")
-        fi
         local src=${STRATACAT_SRC_DIR:-${BRANDBROWSER_SRC_DIR:-}}
         if [[ -n "$src" ]]; then
             candidates+=("$src/obj-brand-browser")
+        fi
+        pointer=$(latest_build_pointer)
+        if [[ -f "$pointer" ]] && IFS= read -r latest < "$pointer" && [[ "$latest" == /* ]]; then
+            candidates+=("$latest")
         fi
         candidates+=("$repo_dir"/build/obj-{stratacat,brandbrowser,brand-browser}
                      "$repo_dir"/obj-{brandbrowser,brand-browser})
@@ -523,6 +523,29 @@ find_build_browser() {
     return 1
 }
 
+build_is_newer_than_tarball() {
+    local build_bin=$1 tarball=$2 bin_dir obj_dir pointer latest marker
+    bin_dir=${build_bin%/*}
+    obj_dir=${bin_dir%/dist/bin}
+    for marker in "$build_bin" \
+                  "$bin_dir/libxul.so" \
+                  "$bin_dir/platform.ini" \
+                  "$bin_dir/application.ini" \
+                  "$bin_dir/greprefs.js" \
+                  "$bin_dir/browser/.purgecaches" \
+                  "$bin_dir/browser"; do
+        if [[ -e "$marker" && "$marker" -nt "$tarball" ]]; then
+            return 0
+        fi
+    done
+    pointer=$(latest_build_pointer)
+    if [[ -f "$pointer" ]] && IFS= read -r latest < "$pointer" &&
+        [[ -n "$latest" && "$latest" -ef "$obj_dir" && "$pointer" -nt "$tarball" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 if [[ "${1:-}" == "--install-desktop" ]]; then
     install_desktop_integration
     exit 0
@@ -532,26 +555,60 @@ if [[ "${1:-}" == "--migrate-legacy" ]]; then
     exit 0
 fi
 
-arch=$(uname -m)
-tarball="$dist_dir/stratacat-${stratacat_version:-1.1.0}-linux-$arch.tar.xz"
-browser_bin=
-if [[ -d "$dist_dir" ]]; then
-    if command -v flock >/dev/null 2>&1; then
-        # scripts/package.sh holds the same directory lock during publication.
-        exec 8< "$dist_dir"
-        flock -x 8
-        if [[ -f "$tarball" ]]; then
-            app_root=$(extract_packaged_browser "$tarball")
-            browser_bin="$app_root/stratacat/stratacat"
-        fi
-        exec 8<&-
-    elif [[ -f "$tarball" ]]; then
-        browser_bin=$(find_build_browser) || die "Install flock to launch the packaged browser."
-        printf 'Warning: launching the local build. Install flock to use the packaged browser.\n' >&2
-    fi
+if [[ "${STRATACAT_USE_PACKAGED:-}" == 1 && -n "${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-}}" ]]; then
+    die "Cannot combine STRATACAT_USE_PACKAGED=1 with STRATACAT_OBJ_DIR or BRANDBROWSER_OBJ_DIR."
 fi
-if [[ -z "$browser_bin" ]]; then
+
+platform=linux
+if [[ $(linux_platform) == alpine ]]; then
+    platform=linux-musl
+fi
+arch=$(uname -m)
+tarball="$dist_dir/stratacat-${stratacat_version:-1.2.0}-$platform-$arch.tar.xz"
+browser_bin=
+local_build=
+if [[ -n "${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-}}" ]]; then
     browser_bin=$(find_build_browser) || die "Browser executable not found. Run scripts/build.sh or scripts/package.sh."
+    app_root=
+else
+    local_build=$(find_build_browser) || local_build=
+    if [[ -d "$dist_dir" ]]; then
+        if command -v flock >/dev/null 2>&1; then
+            # scripts/package.sh holds the same directory lock during publication.
+            exec 8< "$dist_dir"
+            flock -x 8
+            if [[ -f "$tarball" ]] && {
+                [[ "${STRATACAT_USE_PACKAGED:-}" == 1 ]] ||
+                [[ -z "$local_build" ]] ||
+                ! build_is_newer_than_tarball "$local_build" "$tarball"
+            }; then
+                app_root=$(extract_packaged_browser "$tarball")
+                browser_bin="$app_root/stratacat/stratacat"
+            fi
+            exec 8<&-
+        elif [[ -f "$tarball" ]]; then
+            if [[ "${STRATACAT_USE_PACKAGED:-}" == 1 ]]; then
+                die "Install flock to launch the packaged browser."
+            elif [[ -n "$local_build" ]] && build_is_newer_than_tarball "$local_build" "$tarball"; then
+                browser_bin=$local_build
+                app_root=
+            elif [[ -n "$local_build" ]]; then
+                browser_bin=$local_build
+                app_root=
+                printf 'Warning: launching the local build. Install flock to use the packaged browser.\n' >&2
+            else
+                die "Install flock to launch the packaged browser."
+            fi
+        fi
+    fi
+    if [[ -z "$browser_bin" ]]; then
+        if [[ "${STRATACAT_USE_PACKAGED:-}" == 1 ]]; then
+            die "Packaged browser not found at $tarball. Run scripts/package.sh."
+        fi
+        browser_bin=$local_build
+        [[ -n "$browser_bin" ]] || die "Browser executable not found. Run scripts/build.sh or scripts/package.sh."
+        app_root=
+    fi
 fi
 
 if [[ -n "${XDG_DATA_HOME:-${HOME:-}}" && -f "$desktop_template" ]]; then

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, copyFileSync, cpSync, writeFileSync, readFileSync, existsSync, readlinkSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, cpSync, writeFileSync, readFileSync, existsSync, readlinkSync, readdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
@@ -423,4 +423,129 @@ test('stratacat.sh exports MOZ_LEGACY_PROFILES=1 and promotes populated dedicate
   assert.equal(second.status, 0, second.stderr);
   assert.equal(second.stdout.trim(), 'MOZ_LEGACY_PROFILES=1');
   assert.match(readFileSync(join(dest, 'profiles.ini'), 'utf8'), /Path=bbbb\.default-default\nDefault=1/);
+});
+
+test('stratacat.sh prefers newer local builds over stale tarballs and honors explicit overrides', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'stratacat-precedence-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const bin = join(root, 'bin');
+  const payload = join(root, 'payload');
+  const dist = join(repo, 'dist');
+  const objDir = join(repo, 'build/obj-stratacat');
+  const localBinDir = join(objDir, 'dist/bin');
+  const localBrowserDir = join(localBinDir, 'browser');
+  const altObjDir = join(root, 'alt-obj');
+  const altBinDir = join(altObjDir, 'dist/bin');
+  for (const dir of [
+    bin,
+    dist,
+    join(payload, 'stratacat/browser'),
+    join(payload, 'stratacat/icons/hicolor/48x48/apps'),
+    localBrowserDir,
+    altBinDir,
+    join(repo, 'packaging'),
+    join(repo, 'overlay/browser/branding'),
+    join(root, 'home'),
+    join(root, 'data'),
+    join(root, 'cache'),
+    join(root, 'config'),
+  ]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  copyLauncher(repo);
+  copyFileSync(join(repository, 'packaging/stratacat.desktop'), join(repo, 'packaging/stratacat.desktop'));
+  const overlay = join(repo, 'overlay/browser/branding/stratacat');
+  seedBranding(overlay);
+  linkCommands(bin, ['bash', 'chmod', 'cmp', 'cp', 'dirname', 'flock', 'install', 'ln', 'mkdir', 'mktemp', 'mv', 'rm', 'touch', 'uname', 'tar', 'xz', 'sha256sum']);
+
+  const env = launchEnv(root, bin);
+  const arch = execFileSync(join(bin, 'uname'), ['-m'], { env, encoding: 'utf8' }).trim();
+  const tarball = join(dist, `stratacat-1.2.0-linux-${arch}.tar.xz`);
+  const sums = join(dist, 'SHA256SUMS');
+  const pointer = join(repo, 'build/latest-obj-dir');
+  const localExe = join(localBinDir, 'stratacat');
+  const localPlatform = join(localBinDir, 'platform.ini');
+  const altExe = join(altBinDir, 'stratacat');
+
+  writeFileSync(localExe, "#!/bin/bash\nprintf 'local\\n'\n", { mode: 0o755 });
+  writeFileSync(localPlatform, '[Build]\nBuildID=20261212073200\n');
+  writeFileSync(pointer, `${objDir}\n`);
+  writeFileSync(altExe, "#!/bin/bash\nprintf 'override\\n'\n", { mode: 0o755 });
+
+  writeFileSync(join(payload, 'stratacat/stratacat'), "#!/bin/bash\nprintf 'packaged\\n'\n", { mode: 0o755 });
+  writeFileSync(join(payload, 'stratacat/icons/hicolor/48x48/apps/stratacat.png'), 'stale-packaged-icon');
+  execFileSync(join(bin, 'tar'), ['-cJf', tarball, '-C', payload, 'stratacat'], { env });
+  const digest = createHash('sha256').update(readFileSync(tarball)).digest('hex');
+  const validSums = `${digest}  ${tarball.split('/').at(-1)}\n`;
+  writeFileSync(sums, validSums);
+
+  const setTime = (path, seconds) => utimesSync(path, seconds, seconds);
+  const setLocalTimes = (seconds) => {
+    for (const p of [localExe, localPlatform, localBrowserDir, pointer]) setTime(p, seconds);
+  };
+  const launch = (extraEnv = {}) => spawnSync(join(bin, 'bash'), [join(repo, 'stratacat.sh')], {
+    env: { ...env, ...extraEnv },
+    encoding: 'utf8',
+  });
+
+  // 1. Packaged tarball newer than local build -> launches verified packaged tarball.
+  setLocalTimes(1_700_000_000);
+  setTime(tarball, 1_700_000_100);
+  let res = launch();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'packaged');
+  assert.equal(res.stderr, '');
+  const installedIcon = join(root, 'data/icons/hicolor/48x48/apps/stratacat.png');
+  assert.equal(readFileSync(installedIcon, 'utf8'), 'stale-packaged-icon');
+
+  // 2. Local --faster build updates platform.ini / latest-obj-dir (while stratacat binary stays older) ->
+  //    prefers local build, does not extract stale tarball, and refreshes icons from overlay branding.
+  writeFileSync(sums, `${'0'.repeat(64)}  ${tarball.split('/').at(-1)}\n`);
+  setTime(localPlatform, 1_700_000_200);
+  setTime(pointer, 1_700_000_200);
+  res = launch();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'local');
+  assert.equal(res.stderr, '');
+  assert.deepEqual(readFileSync(installedIcon), readFileSync(join(overlay, 'default48.png')));
+
+  // 3. Explicit STRATACAT_USE_PACKAGED=1 forces packaged tarball even when local build is newer.
+  writeFileSync(sums, validSums);
+  res = launch({ STRATACAT_USE_PACKAGED: '1' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'packaged');
+
+  // 4. Explicit STRATACAT_OBJ_DIR forces that local build even when packaged tarball is newer.
+  setTime(altExe, 1_700_000_000);
+  setTime(tarball, 1_700_000_300);
+  res = launch({ STRATACAT_OBJ_DIR: altObjDir });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'override');
+
+  // 5. Combining conflicting overrides fails fast.
+  res = launch({ STRATACAT_OBJ_DIR: altObjDir, STRATACAT_USE_PACKAGED: '1' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /Cannot combine STRATACAT_USE_PACKAGED=1/);
+
+  // 6. Without flock: newer local build launches cleanly without warning; older local build warns.
+  rmSync(join(bin, 'flock'));
+  setLocalTimes(1_700_000_400);
+  res = launch();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'local');
+  assert.equal(res.stderr, '');
+
+  setLocalTimes(1_700_000_000);
+  res = launch();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'local');
+  assert.match(res.stderr, /Install flock to use the packaged browser/);
+
+  // 7. STRATACAT_USE_PACKAGED=1 fails clearly when the packaged tarball is absent.
+  linkCommands(bin, ['flock']);
+  rmSync(tarball);
+  res = launch({ STRATACAT_USE_PACKAGED: '1' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /Packaged browser not found/);
 });

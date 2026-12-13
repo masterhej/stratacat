@@ -5,7 +5,15 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 test_xdg_dir=$(mktemp -d)
-trap 'rm -rf -- "$test_xdg_dir"' EXIT
+purge_marker=
+restore_purge_marker=0
+cleanup() {
+    if (( restore_purge_marker )) && [[ -n "$purge_marker" && -d "${purge_marker%/*}" ]]; then
+        touch -- "$purge_marker"
+    fi
+    rm -rf -- "$test_xdg_dir"
+}
+trap cleanup EXIT
 export XDG_CONFIG_HOME="$test_xdg_dir/config"
 export XDG_CACHE_HOME="$test_xdg_dir/cache"
 mkdir -- "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
@@ -20,6 +28,10 @@ fi
 
 enter_source
 require_build
+purge_marker="$obj_dir/dist/bin/browser/.purgecaches"
+if [[ -e "$purge_marker" ]]; then
+    restore_purge_marker=1
+fi
 if (( $# > 0 )); then
     run_mach test "$@"
 else
