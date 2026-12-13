@@ -579,10 +579,18 @@ printf 'BRAND_SCOPED_SECRET_123!\n'
 		t.Fatal(err)
 	}
 	argsText := string(argsRaw)
-	if !strings.Contains(argsText, "-k\n"+keyfile+"\n") {
+	wantKeyfile := keyfile
+	if resolved, err := filepath.EvalSymlinks(keyfile); err == nil {
+		wantKeyfile = resolved
+	}
+	wantDB := db
+	if resolved, err := filepath.EvalSymlinks(db); err == nil {
+		wantDB = resolved
+	}
+	if !strings.Contains(argsText, "-k\n"+keyfile+"\n") && !strings.Contains(argsText, "-k\n"+wantKeyfile+"\n") {
 		t.Fatalf("keyfile_env path was not passed with -k: %q", argsText)
 	}
-	if !strings.Contains(argsText, "--\n"+db+"\nStratacat/acme-client/login\n") {
+	if !strings.Contains(argsText, "--\n"+db+"\nStratacat/acme-client/login\n") && !strings.Contains(argsText, "--\n"+wantDB+"\nStratacat/acme-client/login\n") {
 		t.Fatalf("default database/entry argv mismatch: %q", argsText)
 	}
 

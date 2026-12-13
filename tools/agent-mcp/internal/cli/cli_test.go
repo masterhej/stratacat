@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"brandbrowser-agent/internal/browser"
+	"brandbrowser-agent/internal/client"
 	"brandbrowser-agent/internal/protocol"
 	"brandbrowser-agent/internal/testserver"
 )
@@ -1120,14 +1121,23 @@ func TestDoctorReportsStaleDiscoveryAndCacheParseErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stateDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "stratacat", "agent")
+	discoveryDirs := client.DiscoveryDirs("")
+	if len(discoveryDirs) == 0 {
+		t.Fatal("expected at least one discovery directory")
+	}
+	stateDir := discoveryDirs[0]
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	missingSocket := filepath.Join(runtimeDir, "bb", "definitely-missing.sock")
 	stale := map[string]any{
 		"version": 1, "pid": os.Getpid(), "profile_hash": "stalehash", "profile_name": "Stale Profile",
-		"socket_path": missingSocket, "auth_token": "stale-token", "started_at": "2026-12-12T00:00:00Z",
+		"auth_token": "stale-token", "started_at": "2026-12-12T00:00:00Z",
+	}
+	if runtime.GOOS == "windows" {
+		stale["transport"] = "tcp"
+		stale["endpoint"] = "127.0.0.1:1"
+	} else {
+		stale["socket_path"] = filepath.Join(runtimeDir, "bb", "definitely-missing.sock")
 	}
 	raw, _ := json.Marshal(stale)
 	if err := os.WriteFile(filepath.Join(stateDir, "stale.json"), raw, 0600); err != nil {
@@ -1178,6 +1188,9 @@ func TestDoctorReportsStaleDiscoveryAndCacheParseErrors(t *testing.T) {
 }
 
 func TestWatchdogSDNotifyOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd sd_notify unixgram sockets are not supported on Windows")
+	}
 	runtimeDir := testserver.Runtime(t)
 	socket := testserver.Start(t, runtimeDir, "watchdog1", "watchprof", func(r testserver.Request) (any, *protocol.Error) {
 		if r.Method == "auth" {
@@ -1189,7 +1202,12 @@ func TestWatchdogSDNotifyOnce(t *testing.T) {
 		return nil, &protocol.Error{Code: -32601, Message: "unexpected"}
 	})
 
-	notifyPath := filepath.Join(t.TempDir(), "notify.sock")
+	notifyDir, err := os.MkdirTemp("/tmp", "sc-sdn-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(notifyDir) })
+	notifyPath := filepath.Join(notifyDir, "notify.sock")
 	notifyConn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: notifyPath, Net: "unixgram"})
 	if err != nil {
 		t.Fatal(err)
@@ -1443,6 +1461,9 @@ func TestStageFileErrorClassificationCrossPlatform(t *testing.T) {
 }
 
 func TestWatchdogSanitizesSDNotifyStatusNewlines(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd sd_notify unixgram sockets are not supported on Windows")
+	}
 	runtimeDir := testserver.Runtime(t)
 	socket := testserver.Start(t, runtimeDir, "watchdog-nl", "watchnl", func(r testserver.Request) (any, *protocol.Error) {
 		if r.Method == "auth" {
@@ -1453,7 +1474,12 @@ func TestWatchdogSanitizesSDNotifyStatusNewlines(t *testing.T) {
 		}
 		return nil, &protocol.Error{Code: -32601, Message: "unexpected"}
 	})
-	notifyPath := filepath.Join(t.TempDir(), "notify.sock")
+	notifyDir, err := os.MkdirTemp("/tmp", "sc-sdn-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(notifyDir) })
+	notifyPath := filepath.Join(notifyDir, "notify.sock")
 	notifyConn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: notifyPath, Net: "unixgram"})
 	if err != nil {
 		t.Fatal(err)

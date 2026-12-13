@@ -3,8 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -109,9 +111,13 @@ func TestTraceViewGeneratesEscapedHTML(t *testing.T) {
 	if err := os.WriteFile(shotPath, []byte{0xff, 0xd8}, 0600); err != nil {
 		t.Fatal(err)
 	}
+	shotPathJSON, err := json.Marshal(shotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	lines := strings.Join([]string{
 		`{"ts":"2026-12-12T00:00:00Z","method":"tab.open","tab_id":"t1","url":"https://acme.example","outcome":"done","ms":120}`,
-		`{"ts":"2026-12-12T00:00:01Z","method":"input.click","tab_id":"t1","ref":"@e1","outcome":"occluded","detail":"<script>alert(1)</script>","error_screenshot":"` + shotPath + `","ms":15}`,
+		`{"ts":"2026-12-12T00:00:01Z","method":"input.click","tab_id":"t1","ref":"@e1","outcome":"occluded","detail":"<script>alert(1)</script>","error_screenshot":` + string(shotPathJSON) + `,"ms":15}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(tracePath, []byte(lines), 0600); err != nil {
 		t.Fatal(err)
@@ -141,7 +147,7 @@ func TestTraceViewGeneratesEscapedHTML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0600 {
 		t.Fatalf("trace.html perms = %04o, want 0600", st.Mode().Perm())
 	}
 	if !strings.Contains(content, "Content-Security-Policy") {
@@ -222,17 +228,19 @@ func TestManagementTokenValidationAndScrubbing(t *testing.T) {
 		t.Fatalf("expected fail-fast before dialing socket, saw methods: %v", sawMethods)
 	}
 
-	// 2. World-readable STRATACAT_MANAGEMENT_TOKEN_FILE must be rejected
+	// 2. World-readable STRATACAT_MANAGEMENT_TOKEN_FILE must be rejected on POSIX systems
 	tmp := t.TempDir()
-	insecureFile := filepath.Join(tmp, "tok-insecure")
-	os.WriteFile(insecureFile, []byte(mgmtTok+"\n"), 0644)
-	os.Chmod(insecureFile, 0644)
-	t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", insecureFile)
-	out.Reset()
-	errOut.Reset()
-	code = Run(context.Background(), []string{"--socket", socket, "--json", "catalog", "backup"}, strings.NewReader(""), &out, &errOut)
-	if code == 0 {
-		t.Fatal("expected rejection of 0644 STRATACAT_MANAGEMENT_TOKEN_FILE")
+	if runtime.GOOS != "windows" {
+		insecureFile := filepath.Join(tmp, "tok-insecure")
+		os.WriteFile(insecureFile, []byte(mgmtTok+"\n"), 0644)
+		os.Chmod(insecureFile, 0644)
+		t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", insecureFile)
+		out.Reset()
+		errOut.Reset()
+		code = Run(context.Background(), []string{"--socket", socket, "--json", "catalog", "backup"}, strings.NewReader(""), &out, &errOut)
+		if code == 0 {
+			t.Fatal("expected rejection of 0644 STRATACAT_MANAGEMENT_TOKEN_FILE")
+		}
 	}
 
 	// 3. Symlink STRATACAT_MANAGEMENT_TOKEN_FILE must be rejected
