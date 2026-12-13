@@ -1210,3 +1210,140 @@ func TestMCPEventsPollBrandIsolationValidationAndNumericTOTPNoCrash(t *testing.T
 		t.Fatalf("Serve returned error after numeric secret error response: %v", err)
 	}
 }
+
+func TestMCPStructuredContentForSuccessTools(t *testing.T) {
+	runtime := testserver.Runtime(t)
+	secretToken := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	socket := testserver.Start(t, runtime, "12121212", "structtest", func(req testserver.Request) (any, *protocol.Error) {
+		switch req.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "brands.list":
+			return map[string]any{
+				"brands": []map[string]any{{"uuid": "b-1", "name": "Acme"}},
+			}, nil
+		case "session.start":
+			return map[string]any{
+				"session_id":    "sess-struct",
+				"session_token": secretToken,
+				"brand_uuid":    "b-1",
+				"brand_name":    "Acme",
+				"nested":        map[string]any{"csrf_token": "strip-me", "ok": true},
+			}, nil
+		case "page.extract":
+			return map[string]any{
+				"url":         "https://example.com",
+				"text":        "hello " + secretToken,
+				"token_count": 99,
+			}, nil
+		case "page.screenshot":
+			if req.String("save_to") == "download_root" {
+				return map[string]any{
+					"mime_type": "image/png",
+					"width":     800,
+					"height":    600,
+					"bytes":     4096,
+					"path":      "/tmp/shot.png",
+				}, nil
+			}
+			return map[string]any{
+				"mime_type":   "image/png",
+				"width":       320,
+				"height":      240,
+				"bytes":       3,
+				"data_base64": "cG5n",
+			}, nil
+		case "session.stop":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected " + req.Method}
+	})
+
+	h := startMCP(t)
+	t.Setenv("STRATACAT_AGENT_SOCK", socket)
+	h.run(t)
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	h.send(t, "", "notifications/initialized", nil)
+
+	type callPayload struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MIMEType string `json:"mimeType"`
+		} `json:"content"`
+		StructuredContent map[string]any `json:"structuredContent"`
+	}
+
+	decode := func(name string, raw json.RawMessage) callPayload {
+		t.Helper()
+		var p callPayload
+		if err := json.Unmarshal(raw, &p); err != nil {
+			t.Fatalf("%s unmarshal failed: %v (%s)", name, err, raw)
+		}
+		if p.IsError {
+			t.Fatalf("%s returned unexpected error: %s", name, raw)
+		}
+		if p.StructuredContent == nil {
+			t.Fatalf("%s missing structuredContent: %s", name, raw)
+		}
+		return p
+	}
+
+	// 1. list_brands
+	brands := decode("list_brands", h.exchange(t, "b", "tools/call", tool("list_brands", nil)))
+	if len(brands.Content) != 1 || brands.Content[0].Type != "text" {
+		t.Fatalf("list_brands content = %+v", brands.Content)
+	}
+	var brandsFromText map[string]any
+	if err := json.Unmarshal([]byte(brands.Content[0].Text), &brandsFromText); err != nil || !reflect.DeepEqual(brands.StructuredContent, brandsFromText) {
+		t.Fatalf("list_brands structuredContent = %#v, text = %s", brands.StructuredContent, brands.Content[0].Text)
+	}
+
+	// 2. session_start: structuredContent populated and scrubbed of token fields.
+	startRaw := h.exchange(t, "s", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+	if strings.Contains(string(startRaw), secretToken) || strings.Contains(string(startRaw), "session_token") || strings.Contains(string(startRaw), "csrf_token") {
+		t.Fatalf("session_start leaked sensitive token in content or structuredContent: %s", startRaw)
+	}
+	started := decode("session_start", startRaw)
+	if started.StructuredContent["session_id"] != "sess-struct" || started.StructuredContent["brand_name"] != "Acme" {
+		t.Fatalf("session_start structuredContent = %#v", started.StructuredContent)
+	}
+
+	// 3. extract: structuredContent scrubbed of session token value and *_token keys.
+	extractRaw := h.exchange(t, "e", "tools/call", tool("extract", map[string]any{"tab_id": "t-1"}))
+	if strings.Contains(string(extractRaw), secretToken) || strings.Contains(string(extractRaw), "token_count") {
+		t.Fatalf("extract leaked secret or token key: %s", extractRaw)
+	}
+	extracted := decode("extract", extractRaw)
+	if extracted.StructuredContent["url"] != "https://example.com" {
+		t.Fatalf("extract structuredContent = %#v", extracted.StructuredContent)
+	}
+	if !strings.Contains(extracted.StructuredContent["text"].(string), "[redacted]") {
+		t.Fatalf("extract structuredContent text not redacted: %#v", extracted.StructuredContent["text"])
+	}
+
+	// 4. inline screenshot: image content + structuredContent matching outputSchema.
+	inlineShot := decode("screenshot-inline", h.exchange(t, "si", "tools/call", tool("screenshot", map[string]any{"tab_id": "t-1"})))
+	if len(inlineShot.Content) != 1 || inlineShot.Content[0].Type != "image" || inlineShot.Content[0].Data != "cG5n" {
+		t.Fatalf("inline screenshot content = %+v", inlineShot.Content)
+	}
+	if inlineShot.StructuredContent["mime_type"] != "image/png" || inlineShot.StructuredContent["data_base64"] != "cG5n" || inlineShot.StructuredContent["width"] != float64(320) {
+		t.Fatalf("inline screenshot structuredContent = %#v", inlineShot.StructuredContent)
+	}
+
+	// 5. path-mode screenshot: text content + structuredContent with path.
+	pathShot := decode("screenshot-path", h.exchange(t, "sp", "tools/call", tool("screenshot", map[string]any{"tab_id": "t-1", "save_to": "download_root"})))
+	if len(pathShot.Content) != 1 || pathShot.Content[0].Type != "text" {
+		t.Fatalf("path screenshot content = %+v", pathShot.Content)
+	}
+	if pathShot.StructuredContent["path"] != "/tmp/shot.png" || pathShot.StructuredContent["bytes"] != float64(4096) {
+		t.Fatalf("path screenshot structuredContent = %#v", pathShot.StructuredContent)
+	}
+
+	h.input.Close()
+	if err := <-h.done; err != nil {
+		t.Fatal(err)
+	}
+}

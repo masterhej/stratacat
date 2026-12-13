@@ -11,6 +11,9 @@ export class AgentConsoleObserver {
     this.actor = actor;
     this.active = false;
     this.consoleObserver = null;
+    this.consoleStorage = null;
+    this._usingStorageListener = false;
+    this.seenEvents = new WeakSet();
     this.onWindowError = null;
     this.onUnhandledRejection = null;
     this.boundWindow = null;
@@ -45,7 +48,75 @@ export class AgentConsoleObserver {
     this.boundWindow = win;
     this.boundInnerWindowId = innerId;
 
+    const sanitizeValue = (value, depth, seen) => {
+      try {
+        value = value?.wrappedJSObject ?? value;
+      } catch {
+        return "[object]";
+      }
+      if (value === null || value === undefined) {
+        return value;
+      }
+      const kind = typeof value;
+      if (kind === "string" || kind === "number" || kind === "boolean") {
+        return value;
+      }
+      if (kind !== "object") {
+        return String(value);
+      }
+      if (typeof Cu !== "undefined" && typeof Cu?.isProxy === "function") {
+        try {
+          if (Cu.isProxy(value)) {
+            return "[Proxy]";
+          }
+        } catch {
+          return "[object]";
+        }
+      }
+      if (depth >= 2) {
+        return "[object]";
+      }
+      if (seen.has(value)) {
+        return "[Circular]";
+      }
+      seen.add(value);
+      try {
+        if (Array.isArray(value)) {
+          const out = [];
+          const limit = Math.min(value.length, 32);
+          for (let i = 0; i < limit; i++) {
+            const desc = Object.getOwnPropertyDescriptor(value, i);
+            out.push(desc && "value" in desc ? sanitizeValue(desc.value, depth + 1, seen) : null);
+          }
+          return out;
+        }
+        const out = {};
+        let count = 0;
+        for (const key of Object.getOwnPropertyNames(value)) {
+          if (count >= 32) {
+            break;
+          }
+          const desc = Object.getOwnPropertyDescriptor(value, key);
+          if (!desc || !desc.enumerable || !("value" in desc)) {
+            continue;
+          }
+          out[key] = sanitizeValue(desc.value, depth + 1, seen);
+          count++;
+        }
+        return out;
+      } catch {
+        return "[object]";
+      } finally {
+        seen.delete(value);
+      }
+    };
+
     const formatArg = arg => {
+      try {
+        arg = arg?.wrappedJSObject ?? arg;
+      } catch {
+        return "[object]";
+      }
       if (typeof arg === "string") {
         return arg;
       }
@@ -53,27 +124,26 @@ export class AgentConsoleObserver {
         return String(arg);
       }
       try {
-        return JSON.stringify(arg);
+        const safe = sanitizeValue(arg, 0, new Set());
+        return typeof safe === "string" ? safe : JSON.stringify(safe);
       } catch {
-        try {
-          return String(arg);
-        } catch {
-          return "[object]";
-        }
+        return "[object]";
       }
     };
 
-    this.consoleObserver = subject => {
+    this.consoleObserver = raw => {
       try {
         // During handoff there may temporarily be no active job. Drop events
         // but keep the observer registered; didDestroy() owns teardown (#46).
-        if (!this._hasActiveSession()) {
+        if (!this.active || !this._hasActiveSession() || this.seenEvents.has(raw)) {
           return;
         }
-        const msg = subject?.wrappedJSObject ?? subject;
-        if (!msg || numberOrZero(msg.innerID) !== this.actor.innerWindowId) {
+        const msg = raw?.wrappedJSObject ?? raw;
+        if (!msg || numberOrZero(msg.innerID) !== this.actor.innerWindowId || this.seenEvents.has(msg)) {
           return;
         }
+        this.seenEvents.add(raw);
+        this.seenEvents.add(msg);
         const args = Array.isArray(msg.arguments)
           ? msg.arguments
           : msg.arguments
@@ -90,8 +160,39 @@ export class AgentConsoleObserver {
       } catch {}
     };
     try {
-      Services.obs.addObserver(this.consoleObserver, "console-api-log-event");
+      this.consoleStorage = Cc["@mozilla.org/consoleAPI-storage;1"].getService(Ci.nsIConsoleAPIStorage);
     } catch {}
+    const storage = this.consoleStorage;
+    this._usingStorageListener = false;
+    if (storage && typeof storage.addLogEventListener === "function") {
+      // Subscribe first so entries added during backfill cannot be missed.
+      try {
+        const securityManager = typeof Services !== "undefined" ? Services?.scriptSecurityManager : null;
+        const systemPrincipal = securityManager?.getSystemPrincipal?.() ??
+          Cc["@mozilla.org/systemprincipal;1"].createInstance(Ci.nsIPrincipal);
+        storage.addLogEventListener(this.consoleObserver, systemPrincipal);
+        this._usingStorageListener = true;
+      } catch {}
+      if (this._usingStorageListener && typeof storage.getEvents === "function") {
+        for (const id of [String(innerId), innerId]) {
+          try {
+            const events = storage.getEvents(id);
+            if (events?.length) {
+              for (const event of events) {
+                this.consoleObserver(event);
+              }
+              break;
+            }
+          } catch {}
+        }
+      }
+    }
+    if (!this._usingStorageListener) {
+      this.consoleStorage = null;
+      try {
+        Services.obs.addObserver(this.consoleObserver, "console-api-log-event");
+      } catch {}
+    }
 
     this.onWindowError = event => {
       try {
@@ -143,8 +244,14 @@ export class AgentConsoleObserver {
     this.active = false;
     if (this.consoleObserver) {
       try {
-        Services.obs.removeObserver(this.consoleObserver, "console-api-log-event");
+        if (this._usingStorageListener && this.consoleStorage) {
+          this.consoleStorage.removeLogEventListener(this.consoleObserver);
+        } else {
+          Services.obs.removeObserver(this.consoleObserver, "console-api-log-event");
+        }
       } catch {}
+      this._usingStorageListener = false;
+      this.consoleStorage = null;
       this.consoleObserver = null;
     }
     try {

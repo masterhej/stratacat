@@ -28,6 +28,7 @@
 0028-audit-security-hardening.patch
 0029-windows-nspr-clang-pointer-types.patch
 0030-startup-session-restore.patch
+0031-sigterm-graceful-shutdown.patch
 
 # --- Upstream Mozilla Security Backports (auto-pruned on ESR bump) ---
 backports/bug2045809-orb-cache-reuse.patch

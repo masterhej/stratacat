@@ -7,6 +7,9 @@
 const { BrandCatalog, BRAND_COLOR_PALETTE, nextBrandPaletteAccent } = ChromeUtils.importESModule(
   "resource:///modules/brandbrowser/BrandCatalog.sys.mjs",
 );
+const { validateOriginPatterns } = ChromeUtils.importESModule(
+  "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs",
+);
 const SWATCH_LABELS = [
   "color-violet", "color-cyan", "color-pink", "color-emerald",
   "color-orange", "color-blue", "color-rose", "color-yellow",
@@ -286,8 +289,17 @@ var BrandDialogs = class {
     allowedOrigins.value = (brand?.allowedOrigins ?? []).join("\n");
     allowedOrigins.rows = 4;
     allowedOrigins.spellcheck = false;
+    const originError = controller.element("p", "brandbrowser-error");
+    originError.setAttribute("role", "alert");
+    originError.hidden = true;
+    allowedOrigins.addEventListener("input", () => {
+      originError.hidden = true;
+    });
     const updateAllowedOrigins = () => {
       allowedOrigins.disabled = !agentEnabled.checked;
+      if (allowedOrigins.disabled) {
+        originError.hidden = true;
+      }
     };
     agentEnabled.addEventListener("change", updateAllowedOrigins);
     updateAllowedOrigins();
@@ -308,6 +320,7 @@ var BrandDialogs = class {
     agent.append(
       agentEnabledField,
       this.field("agent-allowed-origins", allowedOrigins),
+      originError,
       agentGlobalHint,
       openGlobalSettings,
     );
@@ -328,6 +341,19 @@ var BrandDialogs = class {
         });
         return;
       }
+      let origins = brand?.allowedOrigins ?? [];
+      if (agentEnabled.checked) {
+        origins = allowedOrigins.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        const validation = validateOriginPatterns(origins);
+        if (!validation.ok) {
+          originError.textContent = validation.invalid.map(({ pattern, reason }) =>
+            `"${pattern}". ${reason}`
+          ).join(" ");
+          originError.hidden = false;
+          allowedOrigins.focus();
+          return;
+        }
+      }
       const routeValue = route.getValue();
       if (!routeValue) {
         this.showError("route-file-required");
@@ -343,8 +369,7 @@ var BrandDialogs = class {
         route: routeValue,
         ...(routeValue.type !== "direct" && { privacy: route.getPrivacy() }),
         agentAllowed: agentEnabled.checked,
-        allowedOrigins: allowedOrigins.value.split(/\r?\n/)
-          .map(origin => origin.trim()).filter(Boolean),
+        allowedOrigins: origins,
       };
       // Let the catalog choose the default at save time across all windows.
       if (brand || colorEdited) {

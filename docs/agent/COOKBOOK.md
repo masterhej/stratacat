@@ -191,7 +191,7 @@ The watchdog probes `agent.health`, reports readiness only after a successful pr
 stratacat-agent watchdog --interval 5s --probe-timeout 2s --max-failures 3
 ```
 
-The bundled `packaging/systemd/stratacat-agentd.service` uses `Type=notify` with `WatchdogSec=30`. Its shell wrapper starts headless Stratacat inside the service cgroup and then execs `stratacat-agent watchdog` as the main PID, so a dead browser or dead watchdog causes the whole unit to restart.
+The bundled systemd user unit is installed to `/usr/lib/systemd/user/stratacat-agentd.service` (source file: `packaging/systemd/stratacat-agentd.service`; agent documentation is installed to `/usr/share/doc/stratacat/agent/`). Enable and start it with `systemctl --user enable --now stratacat-agentd.service`. It uses `Type=notify` with `WatchdogSec=30`. Its shell wrapper starts headless Stratacat inside the service cgroup and then execs `stratacat-agent watchdog` as the main PID, so a dead browser or dead watchdog causes the whole unit to restart.
 
 Useful diagnostics:
 

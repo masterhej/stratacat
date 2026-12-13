@@ -11,6 +11,7 @@ import {
   MAX_TAB_CAPTURE_BYTES,
   classifyResourceType,
   formatBlockAttribution,
+  httpAuthTarget,
   nsResultName,
   parseWwwAuthenticate,
 } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
@@ -113,6 +114,7 @@ export class BrandAgentNetworkObserver {
     this.policyEnforcer = policyEnforcer ?? new BrandAgentPolicyEnforcer({ registry: this.registry });
     this._notifyStatus = typeof notifyStatus === "function" ? notifyStatus : () => {};
     this._captureMetaByRecord = new WeakMap();
+    this._docChannelTracker = new Map();
     this._registeredWith = null;
     if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function") {
       this.QueryInterface = ChromeUtils.generateQI(["nsIObserver"]);
@@ -251,6 +253,14 @@ export class BrandAgentNetworkObserver {
       type: classifyResourceType(policyType),
       requestHeaders: collectChannelHeaders(httpChan, "request"),
     });
+    if (policyType === TYPE_DOCUMENT && key) {
+      found.record._lastDocChannelKey = key;
+      this._docChannelTracker.set(key, found.record.activeNavigation ?? null);
+      if (this._docChannelTracker.size > 500) {
+        const oldestKey = this._docChannelTracker.keys().next().value;
+        this._docChannelTracker.delete(oldestKey);
+      }
+    }
   }
 
   _captureMeta(record) {
@@ -478,7 +488,9 @@ export class BrandAgentNetworkObserver {
       bytes,
     });
     const isDoc = numberOrZero(info?.externalContentPolicyType) === TYPE_DOCUMENT;
-    if (isDoc && status > 0) {
+    const hasTrackedNav = this._docChannelTracker.has(key);
+    const trackedNav = hasTrackedNav ? this._docChannelTracker.get(key) : undefined;
+    if (isDoc && status > 0 && (!hasTrackedNav || trackedNav === record.activeNavigation)) {
       record.activeNavigation?.noteResponseStatus(status);
     }
     if (isDoc && status === 401) {
@@ -491,15 +503,20 @@ export class BrandAgentNetworkObserver {
       }
       const parsed = parseWwwAuthenticate(wwwAuth);
       const urlStr = httpChan.URI?.spec ?? "";
+      // Necko keys the auth cache by the network partition of this channel.
+      const outReg = {};
+      const outPart = {};
       try {
-        const parsedUrl = new URL(urlStr);
+        Services.scriptSecurityManager.getChannelResultPrincipals(httpChan, outReg, outPart);
+      } catch {}
+      const partitionedPrincipal = outPart.value ?? null;
+      try {
         record.pendingAuthChallenge = {
-          url: urlStr,
-          origin: parsedUrl.origin,
-          scheme: parsedUrl.protocol.replace(/:$/u, ""),
-          host: parsedUrl.hostname,
-          port: parsedUrl.port ? Number(parsedUrl.port) : parsedUrl.protocol === "https:" ? 443 : 80,
-          path: parsedUrl.pathname || "/",
+          ...httpAuthTarget(urlStr, httpChan.URI?.port, httpChan.URI?.asciiHost),
+          channelKey: key,
+          partitionedPrincipal,
+          originAttributes: partitionedPrincipal?.originAttributes ?? info?.originAttributes,
+          isPrivate: Boolean(info?.originAttributes?.privateBrowsingId),
           authType: parsed.authType,
           realm: parsed.realm,
           proxy: false,
@@ -561,9 +578,15 @@ export class BrandAgentNetworkObserver {
     const nsStatus = channel.status ?? 0;
     const netError = !isSuccessNsResult(nsStatus) ? nsResultName(nsStatus) : null;
     record.network?.recordFinished({ key, status, bytes, netError });
+    const hasTrackedNav = this._docChannelTracker.has(key);
+    const trackedNav = hasTrackedNav ? this._docChannelTracker.get(key) : undefined;
+    if (hasTrackedNav) {
+      this._docChannelTracker.delete(key);
+    }
     if (numberOrZero(info?.externalContentPolicyType) === TYPE_DOCUMENT && netError &&
         netError !== "NS_BINDING_ABORTED" && netError !== "NS_ERROR_ABORT" &&
-        !record.activeNavigation?.blocked) {
+        !record.activeNavigation?.blocked &&
+        (!hasTrackedNav || trackedNav === record.activeNavigation)) {
       record.activeNavigation?.noteNetError(netError);
     }
   }

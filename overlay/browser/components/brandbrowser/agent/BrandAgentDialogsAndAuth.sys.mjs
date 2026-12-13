@@ -9,6 +9,8 @@ import { BrandAgentRegistry } from "resource:///modules/brandbrowser/agent/Brand
 import { BrandAgentPolicyEnforcer } from "resource:///modules/brandbrowser/agent/BrandAgentPolicyEnforcer.sys.mjs";
 import {
   extractUrlOrigin,
+  httpAuthTarget,
+  normalizeDialogType,
   resolveDialogPolicyDecision,
 } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 
@@ -55,6 +57,26 @@ function readPropertyBagBool(subject, name, fallback = false) {
   } catch {}
   const unwrapped = subject?.wrappedJSObject ?? subject;
   return unwrapped && name in unwrapped ? Boolean(unwrapped[name]) : fallback;
+}
+
+function authPrincipal(challenge, userContextId) {
+  if (challenge.partitionedPrincipal) {
+    return challenge.partitionedPrincipal;
+  }
+  const attrs = { ...challenge.originAttributes, userContextId };
+  if (!attrs.partitionKey && Services.prefs?.getBoolPref?.("privacy.partition.network_state", true)) {
+    let site = challenge.host;
+    try {
+      site = Services.eTLD.getBaseDomainFromHost(challenge.host);
+    } catch {
+      // IP addresses and single-label hosts are their own top-level sites.
+    }
+    if (site.includes(":") && !site.startsWith("[")) {
+      site = `[${site}]`;
+    }
+    attrs.partitionKey = `(${challenge.scheme},${site})`;
+  }
+  return Services.scriptSecurityManager.createContentPrincipal(Services.io.newURI(challenge.url), attrs);
 }
 
 export class BrandAgentDialogsAndAuth {
@@ -168,7 +190,7 @@ export class BrandAgentDialogsAndAuth {
     if (!(session.pendingDialogs instanceof Map)) {
       session.pendingDialogs = new Map();
     }
-    const type = String(input.type ?? input.promptType ?? "alert").toLowerCase();
+    const type = normalizeDialogType(input.type ?? input.promptType);
     const message = String(input.message ?? input.text ?? "");
     const defaultValue = String(input.defaultValue ?? input.default_value ?? "");
     const url = String(input.url ?? record.browser?.currentURI?.spec ?? "");
@@ -230,7 +252,7 @@ export class BrandAgentDialogsAndAuth {
       const isBeforeUnload = Boolean(promptArgs.inPermitUnload);
       const queued = this.queueIncomingDialog({
         browsingContext: input,
-        type: isBeforeUnload ? "beforeunload" : promptArgs.promptType ?? "alert",
+        type: isBeforeUnload ? "beforeunload" : normalizeDialogType(promptArgs.promptType),
         message: promptArgs.text ?? promptArgs.message ?? "",
         defaultValue: promptArgs.value ?? promptArgs.defaultValue ?? "",
       });
@@ -469,14 +491,11 @@ export class BrandAgentDialogsAndAuth {
       const proxy = readPropertyBagBool(subject, "proxy", false);
       if (!proxy && !record.pendingAuthChallenge && /^https?:\/\//iu.test(currentUrl)) {
         try {
-          const parsedUrl = new URL(currentUrl);
+          const originAttributes = bc?.originAttributes;
           record.pendingAuthChallenge = {
-            url: currentUrl,
-            origin: parsedUrl.origin,
-            scheme: parsedUrl.protocol.replace(/:$/u, ""),
-            host: parsedUrl.hostname,
-            port: parsedUrl.port ? Number(parsedUrl.port) : parsedUrl.protocol === "https:" ? 443 : 80,
-            path: parsedUrl.pathname || "/",
+            ...httpAuthTarget(currentUrl),
+            originAttributes,
+            isPrivate: Boolean(originAttributes?.privateBrowsingId),
             authType: "basic",
             realm: "",
             proxy: false,
@@ -718,21 +737,19 @@ export class BrandAgentDialogsAndAuth {
     if (cancel) {
       return { ok: true, outcome: "cancelled" };
     }
-    const uri = Services.io.newURI(challenge.url);
-    const principal = Services.scriptSecurityManager.createContentPrincipal(uri, {
-      userContextId: session.userContextId,
-    });
+    const principal = authPrincipal(challenge, session.userContextId);
+    const defaultPort = challenge.scheme === "https" ? 443 : 80;
     authManager.setAuthIdentity(
       challenge.scheme,
       challenge.host,
-      challenge.port,
+      challenge.port === defaultPort ? -1 : challenge.port,
       challenge.authType || "basic",
       challenge.realm || "",
       challenge.path || "/",
       "",
       String(username ?? ""),
       passwordValue,
-      false,
+      Boolean(challenge.isPrivate),
       principal,
     );
     if (!this._navigateTab) {
@@ -742,12 +759,15 @@ export class BrandAgentDialogsAndAuth {
       tab_id: record.id,
       url: challenge.url,
       action: "goto",
+      bypass_cache: true,
       wait_until: "load",
       timeout_ms: 15000,
     });
+    const ok = nav?.outcome === "loaded" && nav.http_status !== 401 && nav.http_status !== 407;
+    const isAuthFailure = nav?.http_status === 401 || nav?.http_status === 407;
     return {
-      ok: nav?.outcome === "loaded",
-      outcome: nav?.outcome === "loaded" ? "done" : nav?.outcome,
+      ok,
+      outcome: ok ? "done" : (isAuthFailure ? "auth_failed" : nav?.outcome),
       url: nav?.url ?? challenge.url,
       http_status: nav?.http_status ?? null,
     };

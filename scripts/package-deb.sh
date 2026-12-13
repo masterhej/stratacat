@@ -87,6 +87,14 @@ install -Dm644 -- "$app/$icon" "$share/$icon"
 for doc in LICENSE THIRD_PARTY_NOTICES.md; do
     install -Dm644 -- "$app/$doc" "$share/doc/stratacat/$doc"
 done
+systemd_unit="$app/systemd/stratacat-agentd.service"
+[[ -f "$systemd_unit" ]] || die "Missing systemd unit: $systemd_unit"
+install -Dm644 -- "$systemd_unit" "$payload/usr/lib/systemd/user/stratacat-agentd.service"
+agent_docs=("$app/docs/agent"/*.md)
+(( ${#agent_docs[@]} > 0 )) || die "Missing agent documentation in $app/docs/agent"
+for doc in "${agent_docs[@]}"; do
+    install -Dm644 -- "$doc" "$share/doc/stratacat/agent/${doc##*/}"
+done
 
 # Debian rounds each installed file and link up to a KiB and counts directories as one KiB.
 installed_size=$(find "$payload/opt" "$payload/usr" -printf '%y %s\n' | awk '

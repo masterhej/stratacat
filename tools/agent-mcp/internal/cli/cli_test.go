@@ -31,7 +31,7 @@ func TestUploadArguments(t *testing.T) {
 	fs := flag.NewFlagSet("upload", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	args := []string{"--tab", "tab", "e8", "--path", `["literal-file"]`, "--paths", `["another,file"]`}
-	params, _, err := commandArgs(fs, args, commands["upload"], tool, nil)
+	params, _, err := commandArgs(fs, args, commands["upload"], tool, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func parseCommandArgs(name string, args ...string) (map[string]json.RawMessage, 
 	}
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	params, _, err := commandArgs(fs, args, cmd, tool, nil)
+	params, _, err := commandArgs(fs, args, cmd, tool, nil, nil)
 	return params, err
 }
 
@@ -1582,5 +1582,135 @@ func TestCLIHelpOutputForAuditTraceCatalogAndUsage(t *testing.T) {
 		if argv[0] == "help" && !strings.Contains(out.String(), "fill-secret") {
 			t.Fatalf("top-level help missing fill-secret: %s", out.String())
 		}
+	}
+}
+
+func TestSessionAttachArgumentsHelpAndRoundTrip(t *testing.T) {
+	// 1. --help exposes both --session-id and --session-token.
+	var helpOut, helpErr bytes.Buffer
+	if code := Run(context.Background(), []string{"session", "attach", "--help"}, strings.NewReader(""), &helpOut, &helpErr); code != 0 {
+		t.Fatalf("session attach --help exit = %d, stderr = %s", code, helpErr.String())
+	}
+	for _, flagName := range []string{"--session-id", "--session-token"} {
+		if !strings.Contains(helpOut.String(), flagName) && !strings.Contains(helpOut.String(), strings.TrimPrefix(flagName, "-")) {
+			t.Fatalf("session attach --help missing %s:\n%s", flagName, helpOut.String())
+		}
+	}
+
+	// 2. Explicit flags and positional arguments both bind session_id and session_token.
+	byFlags := parseCommand(t, "session attach", "--session-id", "sess-flag", "--session-token", "tok-flag")
+	assertJSONEqual(t, byFlags["session_id"], `"sess-flag"`)
+	assertJSONEqual(t, byFlags["session_token"], `"tok-flag"`)
+
+	byPos := parseCommand(t, "session attach", "sess-pos", "tok-pos")
+	assertJSONEqual(t, byPos["session_id"], `"sess-pos"`)
+	assertJSONEqual(t, byPos["session_token"], `"tok-pos"`)
+
+	// 3. Global --session / --token fallback populates session_id and session_token when flags are omitted.
+	tool, ok := browser.Lookup("session_attach")
+	if !ok {
+		t.Fatal("missing session_attach tool")
+	}
+	fs := flag.NewFlagSet("session attach", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	global := browser.SessionHandle{ID: "sess-global", Token: "tok-global"}
+	byGlobal, _, err := commandArgs(fs, nil, commands["session attach"], tool, nil, &global)
+	if err != nil {
+		t.Fatalf("session attach global fallback failed: %v", err)
+	}
+	assertJSONEqual(t, byGlobal["session_id"], `"sess-global"`)
+	assertJSONEqual(t, byGlobal["session_token"], `"tok-global"`)
+
+	// 4. Missing required args fails cleanly with exit code 2.
+	var missOut, missErr bytes.Buffer
+	if code := Run(context.Background(), []string{"--no-cache", "session", "attach"}, strings.NewReader(""), &missOut, &missErr); code != 2 {
+		t.Fatalf("missing args exit = %d, want 2; stderr = %s", code, missErr.String())
+	}
+	if !strings.Contains(missErr.String(), "missing --session-id") {
+		t.Fatalf("missing args stderr = %q, want missing --session-id", missErr.String())
+	}
+
+	// 5. Full round-trip: authenticates at bootstrap tier, caches attached session, scrubs echoed token.
+	runtimeDir := testserver.Runtime(t)
+	cache := t.TempDir()
+	if runtime.GOOS == "windows" {
+		cache = runtimeDir
+	}
+	setIsolatedCacheDir(t, cache)
+	t.Setenv("BRANDBROWSER_SESSION", "")
+	t.Setenv("BRANDBROWSER_SESSION_TOKEN", "")
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+
+	attachToken := "attach-secret-token-abcdef0123456789"
+	var mu sync.Mutex
+	var authTokens []string
+	var methods []string
+	var gotAttachID, gotAttachToken string
+	socket := testserver.Start(t, runtimeDir, "eeeeeeee", "attachprof", func(r testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		methods = append(methods, r.Method)
+		switch r.Method {
+		case "auth":
+			authTokens = append(authTokens, r.String("token"))
+			return map[string]bool{"ok": true}, nil
+		case "session.attach":
+			gotAttachID = r.String("session_id")
+			gotAttachToken = r.String("session_token")
+			return map[string]any{
+				"ok":            true,
+				"session_id":    gotAttachID,
+				"brand_uuid":    "brand-uuid-attach",
+				"brand_name":    "AttachedBrand",
+				"recovered":     true,
+				"echo_secret":   attachToken,
+				"session_token": attachToken,
+			}, nil
+		case "input.click":
+			if r.String("session_id") == "sess-reattach" && r.String("tab_id") == "tab-9" {
+				return map[string]string{"outcome": "clicked"}, nil
+			}
+			return nil, &protocol.Error{Code: -32602, Message: "wrong session on click"}
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected " + r.Method}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Even with a stale STRATACAT_SESSION_TOKEN in env, session attach must connect with bootstrap token.
+	t.Setenv("STRATACAT_SESSION_TOKEN", "stale-env-token")
+	var attachOut, attachErr bytes.Buffer
+	attachArgs := []string{"--socket", socket, "--json", "session", "attach", "--session-id", "sess-reattach", "--session-token", attachToken}
+	if code := Run(ctx, attachArgs, strings.NewReader(""), &attachOut, &attachErr); code != 0 || attachErr.Len() != 0 {
+		t.Fatalf("session attach exit = %d, stdout = %s, stderr = %s", code, attachOut.String(), attachErr.String())
+	}
+	if strings.Contains(attachOut.String(), attachToken) || strings.Contains(attachOut.String(), `"session_token"`) {
+		t.Fatalf("session attach leaked token in stdout: %s", attachOut.String())
+	}
+
+	// Subsequent command without explicit flags uses the newly cached attached session.
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+	var clickOut, clickErr bytes.Buffer
+	if code := Run(ctx, []string{"--json", "click", "tab-9", "@e1"}, strings.NewReader(""), &clickOut, &clickErr); code != 0 || clickErr.Len() != 0 {
+		t.Fatalf("click after attach exit = %d, stdout = %s, stderr = %s", code, clickOut.String(), clickErr.String())
+	}
+	if strings.TrimSpace(clickOut.String()) != `{"outcome":"clicked"}` {
+		t.Fatalf("click output = %q", clickOut.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotAttachID != "sess-reattach" || gotAttachToken != attachToken {
+		t.Fatalf("session.attach received (%q, %q)", gotAttachID, gotAttachToken)
+	}
+	wantAuth := []string{"bootstrap-token", attachToken}
+	if !reflect.DeepEqual(authTokens, wantAuth) {
+		t.Fatalf("auth tokens = %v, want %v", authTokens, wantAuth)
+	}
+	wantMethods := []string{"auth", "session.attach", "auth", "input.click"}
+	if !reflect.DeepEqual(methods, wantMethods) {
+		t.Fatalf("methods = %v, want %v", methods, wantMethods)
 	}
 }

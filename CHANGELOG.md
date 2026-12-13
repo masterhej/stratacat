@@ -10,6 +10,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Minor releases (`1.x.0`):** Backward-compatible additive RPC methods, optional parameters, and new response fields. Protocol version bumps minor (`1.1` to `1.2`). Clients negotiate capabilities via `agent.info`.
 - **Major releases (`x.0.0`):** Breaking RPC schema, authentication, or CLI contract changes. Protocol version bumps major.
 
+## [1.2.1] - 2026-12-13
+
+### Fixed
+- **Console capture (`console_log`):** Switched `AgentConsoleObserver` to Firefox 153's `nsIConsoleAPIStorage` listener with buffered-event backfill, deduplication, and getter-safe argument serialization so console entries are reliably returned.
+- **HTTP Basic Auth (`fill_http_auth`):** Seeded `nsHttpAuthCache` using the channel's partitioned principal, default port `-1`, unbracketed IPv6 host, and directory path; bypassed cache on retry; reported `401`/`407` retries as `auth_failed`; and correlated document channels to their owning navigation tracker so delayed stops from the initial 401 channel cannot abort immediate retries.
+- **CLI `session attach`:** Exposed `--session-id` and `--session-token` (plus positional and global fallback binding), authenticated `session.attach` at bootstrap tier, cached attached sessions, and scrubbed tokens from output.
+- **Linux packaging:** Bundled `stratacat-agentd.service` and `docs/agent/*.md` in the Linux tarball and installed them to `/usr/lib/systemd/user/stratacat-agentd.service` and `/usr/share/doc/stratacat/agent/` across `.deb`, Arch, and Alpine packages.
+- **Dialog normalization:** Normalized Firefox prompt variants (`confirmCheck`, `confirmEx`, `alertCheck`, `promptCheck`) before policy lookup and reporting, and preserved event `type` alongside `dialog_type`/`prompt_type` in `SessionEventRing`.
+- **Allowlist validation & brand lookup:** Returned explicit `invalid_params` errors (including Public Suffix List guidance for domains like `*.httpbin.org`) instead of silently dropping rejected patterns across admin APIs, catalog writes, policy edits, and the Brand Editor; added `BrandCatalog.getCachedBrandByName` so `brand.policy.add_origin` resolves brands by name or slug.
+- **Graceful `SIGTERM` shutdown:** Patched `widget/gtk/nsAppShell.cpp` (`0031-sigterm-graceful-shutdown.patch`) to defer `SIGTERM` handler installation until `nsAppShell::Init()`, and updated `BrandAgentServer` to unlink discovery JSON, socket, and management token files immediately before session teardown with synchronous shutdown fallbacks.
+- **MCP `structuredContent`:** Included scrubbed JSON-object `structuredContent` alongside `content` on all successful MCP `tools/call` responses (including inline-image and path-mode `screenshot`).
+
 ## [1.2.0] - 2026-12-12
 
 ### Added

@@ -197,6 +197,7 @@ export class BrandAgentNavigationAndWait {
     wait_until = "load",
     timeout_ms = 30000,
     beforeunload = null,
+    bypass_cache = false,
   } = {}) {
     const record = this._tab(session, tab_id);
     const browser = record.browser;
@@ -253,6 +254,12 @@ export class BrandAgentNavigationAndWait {
       action: operation,
       waitUntil: effectiveWaitUntil,
     });
+    if (record._lastDocChannelKey) {
+      tracker.ignoreChannelKey(record._lastDocChannelKey);
+    }
+    if (record.pendingAuthChallenge?.channelKey) {
+      tracker.ignoreChannelKey(record.pendingAuthChallenge.channelKey);
+    }
     record.activeNavigation = tracker;
     if (record.beforeUnloadOverrideTimer != null) {
       this._untrackTimer(record.beforeUnloadOverrideTimer);
@@ -270,7 +277,11 @@ export class BrandAgentNavigationAndWait {
           userContextId: session.userContextId,
         });
         const uri = Services?.io?.newURI?.(requestedUrl) ?? { spec: requestedUrl };
-        browser.loadURI(uri, { triggeringPrincipal: principal });
+        const options = { triggeringPrincipal: principal };
+        if (bypass_cache) {
+          options.loadFlags = (typeof Ci !== "undefined" && Ci.nsIWebNavigation?.LOAD_FLAGS_BYPASS_CACHE) || 0x100;
+        }
+        browser.loadURI(uri, options);
         if (requestedUrl === "about:blank") {
           record.url = "about:blank";
         }

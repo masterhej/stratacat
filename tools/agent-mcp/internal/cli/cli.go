@@ -412,7 +412,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if !ok {
 		return withErrorCode("internal_error", fmt.Errorf("tool %q is not registered", cmd.tool))
 	}
-	params, output, err := commandArgs(fs, args, cmd, tool, &o.brand)
+	params, output, err := commandArgs(fs, args, cmd, tool, &o.brand, &o.session)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printHelp()
@@ -689,9 +689,26 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 			}
 		}
 	}
+	var attachID, attachToken string
+	if tool.Method == "session.attach" {
+		if raw := params["session_id"]; len(raw) > 0 {
+			_ = json.Unmarshal(raw, &attachID)
+		}
+		if raw := params["session_token"]; len(raw) > 0 {
+			_ = json.Unmarshal(raw, &attachToken)
+		}
+		if attachToken != "" && seenTokens != nil {
+			*seenTokens = append(*seenTokens, attachToken)
+		}
+	}
 	ctx, cancel := browser.PrepareCall(ctx, tool.Method, params)
 	defer cancel()
-	conn, err := client.Connect(ctx, o.target, o.session.Token)
+	connectToken := o.session.Token
+	if tool.Method == "session.attach" {
+		// session.attach authenticates at bootstrap tier so live and crash-recovered sessions can both be reattached.
+		connectToken = ""
+	}
+	conn, err := client.Connect(ctx, o.target, connectToken)
 	if err != nil {
 		return err
 	}
@@ -772,6 +789,35 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 			redacted := browser.RedactTokenFieldsJSON(result)
 			printedResult = browser.ScrubSensitiveJSON(redacted, *seenTokens...)
 		}
+	case "session.attach":
+		var attached struct {
+			SessionID string `json:"session_id"`
+			BrandUUID string `json:"brand_uuid"`
+			BrandName string `json:"brand_name"`
+		}
+		_ = json.Unmarshal(result, &attached)
+		if attached.SessionID != "" {
+			attachID = attached.SessionID
+		}
+		if !o.noCache && attachID != "" && attachToken != "" {
+			brandLabel := attached.BrandName
+			if brandLabel == "" {
+				brandLabel = o.brand
+			}
+			if err := saveSession(o.cacheKey, cachedSession{
+				SessionHandle: browser.SessionHandle{
+					ID:        attachID,
+					Token:     attachToken,
+					BrandUUID: attached.BrandUUID,
+					BrandName: attached.BrandName,
+				},
+				Socket: conn.SocketPath(),
+				Brand:  brandLabel,
+			}); err != nil {
+				fmt.Fprintln(stderr, "could not save session handle:", err)
+			}
+		}
+		printedResult = browser.RedactTokenFieldsJSON(result)
 	case "session.stop":
 		if !o.noCache {
 			if err := clearSession(o.cacheKey, o.session.ID, conn.SocketPath()); err != nil {

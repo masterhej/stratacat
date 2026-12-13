@@ -204,7 +204,7 @@ func validateObject(object map[string]json.RawMessage, schema *browser.Property)
 	return nil
 }
 
-func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool, globalBrand *string) (map[string]json.RawMessage, string, error) {
+func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool, globalBrand *string, globalSession *browser.SessionHandle) (map[string]json.RawMessage, string, error) {
 	fields := make(map[string]*argument)
 	properties := make(map[string]browser.Property, len(tool.InputSchema.Properties))
 	for key, property := range tool.InputSchema.Properties {
@@ -212,7 +212,7 @@ func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool
 	}
 	_, hasPluralPaths := properties["paths"]
 	for key, property := range properties {
-		if key == "session_id" || (key == "path" && hasPluralPaths) {
+		if (key == "session_id" && tool.Session) || (key == "path" && hasPluralPaths) {
 			continue
 		}
 		name := strings.ReplaceAll(key, "_", "-")
@@ -279,6 +279,18 @@ func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool
 	}
 	if len(positional) != 0 {
 		return nil, "", fmt.Errorf("unexpected positional argument %q", positional[0])
+	}
+	if !tool.Session && globalSession != nil {
+		if arg := fields["session_id"]; arg != nil && arg.value == nil && globalSession.ID != "" {
+			if err := arg.Set(globalSession.ID); err != nil {
+				return nil, "", fmt.Errorf("session_id: %w", err)
+			}
+		}
+		if arg := fields["session_token"]; arg != nil && arg.value == nil && globalSession.Token != "" {
+			if err := arg.Set(globalSession.Token); err != nil {
+				return nil, "", fmt.Errorf("session_token: %w", err)
+			}
+		}
 	}
 	params := make(map[string]json.RawMessage)
 	for key, arg := range fields {

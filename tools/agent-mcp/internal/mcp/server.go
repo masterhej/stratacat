@@ -51,13 +51,24 @@ type content struct {
 }
 
 type toolResult struct {
-	Content           []content                `json:"content"`
-	IsError           bool                     `json:"isError,omitempty"`
-	StructuredContent *browser.StructuredError `json:"structuredContent,omitempty"`
+	Content           []content `json:"content"`
+	IsError           bool      `json:"isError,omitempty"`
+	StructuredContent any       `json:"structuredContent,omitempty"`
 }
 
-func textResult(text string, isError bool) toolResult {
-	return toolResult{Content: []content{{Type: "text", Text: text}}, IsError: isError}
+func structuredJSONObject(payload []byte) any {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return nil
+	}
+	return json.RawMessage(append([]byte(nil), trimmed...))
+}
+
+func structuredTextResult(payload []byte) toolResult {
+	return toolResult{
+		Content:           []content{{Type: "text", Text: string(payload)}},
+		StructuredContent: structuredJSONObject(payload),
+	}
 }
 
 // Serve processes incoming frames until EOF or cancellation and releases its
@@ -273,20 +284,24 @@ func callTool(ctx context.Context, s *session, req request) response {
 	if err != nil {
 		return success(req.ID, toolErrorResult(s, err))
 	}
+	scrubbed := scrubbedResultBytes(s, result)
 	if tool.Name == "screenshot" {
 		var image browser.Screenshot
 		if err := json.Unmarshal(result, &image); err != nil {
 			return success(req.ID, toolErrorResult(s, errors.New("browser returned an invalid screenshot")))
 		}
 		if image.Path != "" && image.Base64 == "" {
-			return success(req.ID, textResult(scrubbedResultText(s, result), false))
+			return success(req.ID, structuredTextResult(scrubbed))
 		}
 		if image.Base64 == "" || !browser.IsSupportedImageMIME(image.MIMEType) {
 			return success(req.ID, toolErrorResult(s, errors.New("browser returned an invalid screenshot")))
 		}
-		return success(req.ID, toolResult{Content: []content{{Type: "image", Data: image.Base64, MIMEType: image.MIMEType}}})
+		return success(req.ID, toolResult{
+			Content:           []content{{Type: "image", Data: image.Base64, MIMEType: image.MIMEType}},
+			StructuredContent: structuredJSONObject(scrubbed),
+		})
 	}
-	return success(req.ID, textResult(scrubbedResultText(s, result), false))
+	return success(req.ID, structuredTextResult(scrubbed))
 }
 
 func toolErrorResult(s *session, err error) toolResult {
@@ -309,10 +324,10 @@ func toolErrorResult(s *session, err error) toolResult {
 	}
 }
 
-func scrubbedResultText(s *session, result json.RawMessage) string {
+func scrubbedResultBytes(s *session, result json.RawMessage) []byte {
 	payload := browser.RedactTokenFieldsJSON(result)
 	if s == nil {
-		return string(payload)
+		return payload
 	}
-	return string(browser.ScrubSensitiveJSON(payload, s.knownTokens()...))
+	return browser.ScrubSensitiveJSON(payload, s.knownTokens()...)
 }

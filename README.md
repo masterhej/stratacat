@@ -59,7 +59,7 @@ Managing client accounts, separate brands, work vs. personal logins, dev/staging
 
 Focused on multi-identity workspaces, per-identity network routing, background agent automation, and the privacy/isolation stack where Stratacat goes beyond stock Firefox and mainstream forks *(competitor feature status checked against official documentation in December 2026; **❌ No** indicates no equivalent built-in feature documented)*:
 
-| Capability | Stratacat 1.2.0 | LibreWolf | Floorp | Waterfox | Firefox |
+| Capability | Stratacat 1.2.1 | LibreWolf | Floorp | Waterfox | Firefox |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | **Multiple identities &amp; brands in one window** *(isolated sign-ins, cookies/storage, per-brand bookmark folders &amp; toolbars, downloads, file-picker roots, studio chrome tinting, slim rail + Single Profile Mode)* | **✅ Built-in** | ⚠️ Separate OS profiles only | ⚠️ Workspaces + optional containers *(no per-workspace file roots/tinting)* | ⚠️ Separate OS profiles or basic containers | ⚠️ Separate OS profiles or basic containers |
 | **Separate network route per identity (fail-closed VPN)** *(BYO WireGuard userspace or Linux OpenVPN netns, per-brand proxy, remote SOCKS5 DNS, Gecko C++ proxy/socket/DNS/WebRTC/LAN guards, kill switch &amp; provenance lock)* | **✅ Built-in** | ❌ No | ⚠️ Firefox VPN only *(no BYO per-workspace tunnel)* | ❌ No *(Oblivious DNS only)* | ⚠️ Built-in VPN *(no BYO per-container tunnel/provenance lock)* |
@@ -172,13 +172,13 @@ flowchart LR
 
 ## Install
 
-Download verified **Stratacat v1.2.0** release packages and `SHA256SUMS` from the [Stratacat v1.2.0 release](https://github.com/masterhej/stratacat/releases/tag/v1.2.0).
+Download verified **Stratacat v1.2.1** release packages and `SHA256SUMS` from the [Stratacat v1.2.1 release](https://github.com/masterhej/stratacat/releases/tag/v1.2.1).
 
 ### Debian / Ubuntu (`.deb`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat_1.2.0_amd64.deb
-sudo apt install ./stratacat_1.2.0_amd64.deb
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.1/stratacat_1.2.1_amd64.deb
+sudo apt install ./stratacat_1.2.1_amd64.deb
 ```
 
 ### Arch Linux (`.pkg.tar.zst`)
@@ -186,34 +186,34 @@ sudo apt install ./stratacat_1.2.0_amd64.deb
 Install the prebuilt x86-64 package directly from the release, or build locally from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD):
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-1-x86_64.pkg.tar.zst
-sudo pacman -U ./stratacat-1.2.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.1/stratacat-1.2.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./stratacat-1.2.1-1-x86_64.pkg.tar.zst
 ```
 
 ### Alpine Linux x86-64 (`musl` `.apk`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-r0.apk
-sudo apk add --allow-untrusted ./stratacat-1.2.0-r0.apk
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.1/stratacat-1.2.1-r0.apk
+sudo apk add --allow-untrusted ./stratacat-1.2.1-r0.apk
 ```
 
 ### macOS Apple Silicon (`.dmg`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-macos-arm64.dmg
-open stratacat-1.2.0-macos-arm64.dmg
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.1/stratacat-1.2.1-macos-arm64.dmg
+open stratacat-1.2.1-macos-arm64.dmg
 ```
 
 ### Windows x86-64 (`.zip`)
 
-Download [`stratacat-1.2.0-windows-x86_64.zip`](https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-windows-x86_64.zip), verify its SHA-256 digest against `SHA256SUMS`, extract, and launch `stratacat.exe`.
+Download [`stratacat-1.2.1-windows-x86_64.zip`](https://github.com/masterhej/stratacat/releases/download/v1.2.1/stratacat-1.2.1-windows-x86_64.zip), verify its SHA-256 digest against `SHA256SUMS`, extract, and launch `stratacat.exe`.
 
 ### Portable Linux x86-64 (`.tar.xz`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-linux-x86_64.tar.xz
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.0/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing && tar -xJf stratacat-1.2.0-linux-x86_64.tar.xz
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.1/stratacat-1.2.1-linux-x86_64.tar.xz
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.2.1/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing && tar -xJf stratacat-1.2.1-linux-x86_64.tar.xz
 ./stratacat/stratacat
 ```
 

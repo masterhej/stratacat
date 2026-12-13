@@ -2,6 +2,7 @@ import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
   DEFAULT_VIEWPORT,
   agentError,
+  channelCorrelationKey,
   isSuccessNsResult,
   markAgentTabAttributes,
   normalizeViewport,
@@ -261,6 +262,12 @@ export class BrandAgentTabController {
         onStateChange(webProgress, request, stateFlags, status) {
           if (!webProgress?.isTopLevel) {
             return;
+          }
+          if (request && record.activeNavigation?.staleChannelKeys?.size) {
+            const reqKey = channelCorrelationKey(request);
+            if (reqKey && record.activeNavigation.staleChannelKeys.has(reqKey)) {
+              return;
+            }
           }
           const stateStart = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_START : 0x1;
           const stateStop = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_STOP : 0x10;

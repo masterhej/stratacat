@@ -564,7 +564,7 @@ if [[ $(linux_platform) == alpine ]]; then
     platform=linux-musl
 fi
 arch=$(uname -m)
-tarball="$dist_dir/stratacat-${stratacat_version:-1.2.0}-$platform-$arch.tar.xz"
+tarball="$dist_dir/stratacat-${stratacat_version:-1.2.1}-$platform-$arch.tar.xz"
 browser_bin=
 local_build=
 if [[ -n "${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-}}" ]]; then

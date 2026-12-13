@@ -19,6 +19,8 @@ import {
   normalizeOriginPattern,
   normalizeOriginPatterns,
   parseOriginPattern,
+  validateOriginPattern,
+  validateOriginPatterns,
 } from "./BrandAgentAllowlist.mjs";
 
 export {
@@ -31,6 +33,8 @@ export {
   normalizeOriginPattern,
   normalizeOriginPatterns,
   parseOriginPattern,
+  validateOriginPattern,
+  validateOriginPatterns,
 };
 
 export const AGENT_PROTOCOL_VERSION = CONTRACT_PROTOCOL_VERSION;
@@ -225,6 +229,27 @@ export function normalizeAllowedOrigin(pattern) {
 
 export function normalizeAllowedOrigins(patterns = []) {
   return normalizeOriginPatterns(patterns);
+}
+
+// Check every supplied alias before callers select the preferred spelling.
+export function validatePolicyOriginFields(policy = {}) {
+  const src = policy && typeof policy === "object" ? policy : {};
+  const fields = {};
+  for (const field of ["allowedOrigins", "navigate_allow", "frameOrigins", "frame_allow"]) {
+    if (src[field] === undefined) {
+      continue;
+    }
+    const result = validateOriginPatterns(src[field]);
+    if (!result.ok) {
+      const { invalid } = result;
+      const { pattern, reason } = invalid[0];
+      const entry = typeof pattern === "string" ? ` "${pattern}"` : "";
+      const message = `Invalid ${field} pattern${entry}. ${reason}`;
+      return { ok: false, field, invalid, message };
+    }
+    fields[field] = result.patterns;
+  }
+  return { ok: true, fields };
 }
 
 export function isOriginAllowed(value, allowedOrigins = []) {

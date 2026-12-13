@@ -192,11 +192,20 @@ export class SessionEventRing {
   }
 
   emit(type, payload = {}) {
+    const safePayload = payload && typeof payload === "object" ? { ...payload } : {};
+    if (Object.prototype.hasOwnProperty.call(safePayload, "type") && safePayload.type !== type) {
+      if (type.startsWith("dialog_") && !Object.prototype.hasOwnProperty.call(safePayload, "dialog_type")) {
+        safePayload.dialog_type = safePayload.type;
+      } else if (type === "prompt_blocked" && !Object.prototype.hasOwnProperty.call(safePayload, "prompt_type")) {
+        safePayload.prompt_type = safePayload.type;
+      }
+      delete safePayload.type;
+    }
     const entry = {
       seq: ++this._seq,
       ts: this._now(),
+      ...safePayload,
       type,
-      ...payload,
     };
     this._entries.push(entry);
     if (this._entries.length > this.maxEntries) {

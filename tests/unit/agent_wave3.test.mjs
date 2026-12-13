@@ -200,8 +200,9 @@ async function loadWave3ManagerHarness() {
       removeEventListener(type, fn) {
         eventListeners.get(type)?.delete(fn);
       },
-      loadURI(uri) {
+      loadURI(uri, options) {
         browser._lastLoadedUri = uri.spec;
+        browser._lastLoadFlags = options?.loadFlags;
         browser._onLoadUri?.(uri.spec);
       },
       reload() {
@@ -320,6 +321,7 @@ async function loadWave3ManagerHarness() {
         nsIIdentChannel: function() {},
         nsITraceableChannel: {},
         nsIPropertyBag2: {},
+        nsIWebNavigation: { LOAD_FLAGS_BYPASS_CACHE: 0x100 },
         nsIWebProgressListener: { STATE_START: 0x1, STATE_STOP: 0x10, STATE_IS_DOCUMENT: 0x20000, STATE_IS_WINDOW: 0x80000, STATE_IS_NETWORK: 0x40000 },
         nsIWebProgress: { NOTIFY_STATE_WINDOW: 1, NOTIFY_STATE_NETWORK: 2, NOTIFY_STATE_DOCUMENT: 8, NOTIFY_LOCATION: 4 },
         nsIHttpAuthManager: {},
@@ -697,7 +699,10 @@ test("Wave 3 (#26, #15): WebAuthn/permission/HTTP auth prompts + fill_http_auth 
     assert.equal(filledAuth.ok, true);
     assert.equal(filledAuth.outcome, "done");
     assert.equal(filledAuth.http_status, 200);
+    assert.equal(rec.browser._lastLoadFlags, 0x100);
     assert.equal(authIdentities.length, 1);
+    assert.equal(authIdentities[0].port, -1);
+    assert.equal(authIdentities[0].path, "/basic-auth/u/");
     assert.equal(authIdentities[0].realm, "Fake Realm");
     assert.equal(authIdentities[0].uci, 10);
 

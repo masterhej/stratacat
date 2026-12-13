@@ -12,7 +12,7 @@ import {
   isNavigationAllowed,
   isSubframeAllowed,
   normalizeAllowedOrigins,
-  parseOriginPattern,
+  validateOriginPattern,
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 import {
   formatBlockAttribution,
@@ -66,21 +66,29 @@ export function computeEffectiveSessionOrigins(brandPatterns = [], requestedOrig
   return intersectOriginPolicies(brand, requested);
 }
 
+function requireOriginPattern(pattern) {
+  const result = validateOriginPattern(pattern);
+  if (!result.ok) {
+    const { reason, code } = result;
+    const entry = typeof pattern === "string" ? ` "${pattern}"` : "";
+    throw agentError("invalid_params", `Invalid or unsafe origin pattern${entry}. ${reason}`, {
+      rpcCode: -32602,
+      pattern,
+      invalid: [{ pattern, reason, code }],
+    });
+  }
+  return result.rule;
+}
+
 export function validateRequestedOriginPatterns(brandPatterns = [], requestedOriginPatterns = null) {
   if (!Array.isArray(requestedOriginPatterns) || !requestedOriginPatterns.length) {
     return Object.freeze([]);
   }
-  const canonical = [];
+  const canonical = new Set();
   for (const raw of requestedOriginPatterns) {
-    const parsed = parseOriginPattern(raw);
-    if (!parsed) {
-      throw agentError("invalid_params", `Invalid or unsafe origin pattern: ${String(raw ?? "")}`, {
-        pattern: String(raw ?? ""),
-      });
-    }
-    canonical.push(parsed.canonical);
+    canonical.add(requireOriginPattern(raw).canonical);
   }
-  const requested = Object.freeze(normalizeAllowedOrigins(canonical));
+  const requested = Object.freeze([...canonical]);
   const effective = computeEffectiveSessionOrigins(brandPatterns, requested);
   if (effective.length !== requested.length) {
     const allowed = new Set(effective);
@@ -555,10 +563,8 @@ export class BrandAgentPolicyEnforcer {
     if (typeof this.catalog?.init === "function") {
       await this.catalog.init();
     }
-    const key = String(brand ?? "");
-    const record = typeof this.catalog?.getCachedBrand === "function"
-      ? this.catalog.getCachedBrand(key) ?? this.catalog.getCachedBrandByName?.(key)
-      : null;
+    const key = String(brand ?? "").trim();
+    const record = this.catalog?.getCachedBrand?.(key) ?? this.catalog?.getCachedBrandByName?.(key);
     if (!record) {
       throw agentError("brand_not_found", `Unknown profile: ${brand}`);
     }
@@ -567,10 +573,7 @@ export class BrandAgentPolicyEnforcer {
         rpcCode: -32001,
       });
     }
-    const parsed = parseOriginPattern(pattern);
-    if (!parsed) {
-      throw agentError("invalid_params", `Invalid or unsafe origin pattern: ${pattern}`, { rpcCode: -32602 });
-    }
+    const parsed = requireOriginPattern(pattern);
     const targetList = list;
     const currentNav = normalizeAllowedOrigins(record.allowedOrigins ?? []);
     const currentFrame = normalizeAllowedOrigins(record.frameOrigins ?? []);

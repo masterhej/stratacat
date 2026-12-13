@@ -120,6 +120,14 @@ svg_icon="$branding_dir/content/about-logo.svg"
 [[ -f "$svg_icon" ]] || die "Missing $svg_icon"
 install -Dm644 -- "$svg_icon" "$app_dir/icons/hicolor/scalable/apps/stratacat.svg"
 install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$app_dir/"
+systemd_unit="$repo_dir/packaging/systemd/stratacat-agentd.service"
+[[ -f "$systemd_unit" ]] || die "Missing $systemd_unit"
+install -Dm644 -- "$systemd_unit" "$app_dir/systemd/stratacat-agentd.service"
+agent_docs=("$repo_dir/docs/agent"/*.md)
+(( ${#agent_docs[@]} > 0 )) || die "Missing agent documentation in $repo_dir/docs/agent"
+for doc in "${agent_docs[@]}"; do
+    install -Dm644 -- "$doc" "$app_dir/docs/agent/${doc##*/}"
+done
 
 if [[ $platform == linux-musl ]]; then
     patchelf --add-needed libscudo.so "$app_dir/stratacat"

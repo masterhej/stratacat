@@ -58,7 +58,7 @@ function normalizePort(portStr, scheme) {
   return canonical;
 }
 
-function validateWildcardBaseDomain(base) {
+function isValidWildcardHost(base) {
   if (!base || base.length > 253 || base.startsWith(".") || base.endsWith(".")) {
     return false;
   }
@@ -79,26 +79,21 @@ function validateWildcardBaseDomain(base) {
   if (/^\d+$/u.test(labels[labels.length - 1])) {
     return false;
   }
-  // Reject known 2-label / multi-label public suffixes & multi-tenant hosting suffixes.
+  return labels.length !== 2 || labels[1].length >= 2;
+}
+
+function isPublicSuffix(base) {
   if (MULTI_LABEL_PUBLIC_SUFFIXES.has(base)) {
-    return false;
+    return true;
   }
-  // In Gecko, also consult the authoritative Mozilla Public Suffix List (Services.eTLD) (#10).
+  // Gecko's authoritative list also includes private, multi-tenant suffixes.
   try {
-    const eTLD = globalThis.Services?.eTLD;
-    if (eTLD && typeof eTLD.getPublicSuffixFromHost === "function") {
-      const publicSuffix = String(eTLD.getPublicSuffixFromHost(base) ?? "").toLowerCase();
-      if (publicSuffix && publicSuffix === base) {
-        return false;
-      }
-    }
+    const suffix = globalThis.Services?.eTLD?.getPublicSuffixFromHost(base);
+    return String(suffix ?? "").toLowerCase() === base;
   } catch {
-    // Unknown or invalid host in eTLD service: fall through to label validation.
-  }
-  if (labels.length === 2 && labels[1].length < 2) {
+    // Unknown host or unavailable service. The static guard still applies.
     return false;
   }
-  return true;
 }
 
 function normalizePathPrefix(rawPath) {
@@ -156,20 +151,28 @@ function normalizePathPrefix(rawPath) {
   };
 }
 
-/**
- * Parse a structured allowlist rule without backtracking regexes.
- * Returns a frozen rule object or `null` when invalid/unsafe.
- */
-export function parseOriginPattern(pattern) {
+function validPattern(rule) {
+  return { ok: true, rule: Object.freeze(rule), canonical: rule.canonical };
+}
+
+/** Validate and parse once so mutations and matching enforce the same rules. */
+export function validateOriginPattern(pattern) {
+  const reject = (code, reason) => ({ ok: false, pattern, reason, code });
   if (typeof pattern !== "string") {
-    return null;
+    return reject("invalid_type", "Supply each origin pattern as a string");
   }
   const trimmed = pattern.trim();
-  if (!trimmed || trimmed.length > 512 || hasForbiddenChars(trimmed)) {
-    return null;
+  if (!trimmed) {
+    return reject("empty_pattern", "Enter a non-empty origin pattern");
+  }
+  if (trimmed.length > 512) {
+    return reject("pattern_too_long", "Use at most 512 characters per origin pattern");
+  }
+  if (hasForbiddenChars(trimmed)) {
+    return reject("forbidden_character", "Remove whitespace, control characters, backslashes, credentials, queries and fragments");
   }
   if (trimmed === "*") {
-    return Object.freeze({ type: "wildcard_all", canonical: "*" });
+    return validPattern({ type: "wildcard_all", canonical: "*" });
   }
 
   let scheme = "*";
@@ -178,55 +181,43 @@ export function parseOriginPattern(pattern) {
   if (schemeSep !== -1) {
     const rawScheme = trimmed.slice(0, schemeSep).toLowerCase();
     if (rawScheme !== "http" && rawScheme !== "https") {
-      return null;
+      return reject("invalid_scheme", "Only http:// and https:// schemes are supported");
     }
     scheme = `${rawScheme}:`;
     rest = trimmed.slice(schemeSep + 3);
-  } else if (trimmed.includes(":") && !trimmed.startsWith("*.")) {
-    // Reject non-http(s) schemes like javascript:, file:, data:, about:, chrome:, mailto:
-    return null;
+  } else if (!trimmed.startsWith("*.")) {
+    return reject("missing_scheme", "Exact origins must start with http:// or https://");
   }
 
-  if (!rest) {
-    return null;
-  }
-
-  // Split authority and optional path.
   const slashIdx = rest.indexOf("/");
   const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
   const rawPath = slashIdx === -1 ? "" : rest.slice(slashIdx);
   if (!authority) {
-    return null;
+    return reject("missing_host", "Include a host after the scheme");
+  }
+  const pathInfo = normalizePathPrefix(rawPath);
+  if (!pathInfo) {
+    return reject("invalid_path_prefix", "Invalid path prefix. End it with / or * and remove traversal segments, encoded separators and embedded wildcards");
   }
 
-  // Subdomain wildcard pattern: `*.example.com[:port][/path]` or `https://*.example.com[:port][/path]`.
   if (authority.startsWith("*.")) {
     const hostPort = authority.slice(2);
-    if (!hostPort || hostPort.includes("*")) {
-      return null;
-    }
-    let baseDomain = hostPort;
-    let portStr = "";
     const colonIdx = hostPort.lastIndexOf(":");
-    if (colonIdx !== -1) {
-      baseDomain = hostPort.slice(0, colonIdx);
-      portStr = hostPort.slice(colonIdx + 1);
+    const baseDomain = (colonIdx === -1 ? hostPort : hostPort.slice(0, colonIdx)).toLowerCase();
+    if (!isValidWildcardHost(baseDomain)) {
+      return reject("invalid_wildcard_base", "Use *. followed by a valid domain with at least two labels, such as *.example.com");
     }
-    baseDomain = baseDomain.toLowerCase();
-    if (!validateWildcardBaseDomain(baseDomain)) {
-      return null;
+    if (isPublicSuffix(baseDomain)) {
+      return reject("public_suffix",
+        `Wildcard base domain "${baseDomain}" is a public suffix (Public Suffix List); use an exact origin such as "https://${baseDomain}" instead`);
     }
-    const port = normalizePort(portStr, scheme);
+    const port = normalizePort(colonIdx === -1 ? "" : hostPort.slice(colonIdx + 1), scheme);
     if (port === null) {
-      return null;
-    }
-    const pathInfo = normalizePathPrefix(rawPath);
-    if (!pathInfo) {
-      return null;
+      return reject("invalid_port", "Use a numeric port from 1 to 65535");
     }
     const schemePrefix = scheme === "*" ? "" : `${scheme}//`;
     const portPart = port ? `:${port}` : "";
-    return Object.freeze({
+    return validPattern({
       type: "subdomain",
       scheme,
       baseDomain,
@@ -237,29 +228,20 @@ export function parseOriginPattern(pattern) {
     });
   }
 
-  // Exact origin (with optional path prefix). Must have explicit http:// or https:// scheme
-  // and no wildcards in authority.
-  if (scheme === "*" || authority.includes("*")) {
-    return null;
+  if (authority.includes("*")) {
+    return reject("invalid_wildcard", "Place a single wildcard at the start of the host, such as *.example.com");
   }
   let parsed;
   try {
     parsed = new URL(`${scheme}//${authority}`);
   } catch {
-    return null;
+    return reject("invalid_origin", "Use a valid host and optional numeric port, such as https://example.com:8443");
   }
-  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
-    return null;
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname ||
+      parsed.username || parsed.password) {
+    return reject("invalid_origin", "Use an HTTP or HTTPS origin without credentials");
   }
-  // Ensure parsing did not silently accept userinfo or extra junk.
-  if (parsed.username || parsed.password) {
-    return null;
-  }
-  const pathInfo = normalizePathPrefix(rawPath);
-  if (!pathInfo) {
-    return null;
-  }
-  return Object.freeze({
+  return validPattern({
     type: "exact",
     scheme: parsed.protocol,
     hostname: parsed.hostname.toLowerCase(),
@@ -271,24 +253,39 @@ export function parseOriginPattern(pattern) {
   });
 }
 
+export function validateOriginPatterns(patterns = []) {
+  if (!Array.isArray(patterns)) {
+    return {
+      ok: false,
+      patterns: [],
+      invalid: [{ pattern: patterns, reason: "Supply an array of origin patterns", code: "invalid_list" }],
+    };
+  }
+  const canonical = new Set();
+  const invalid = [];
+  for (const pattern of patterns) {
+    const result = validateOriginPattern(pattern);
+    if (result.ok) {
+      canonical.add(result.canonical);
+    } else {
+      invalid.push({ pattern, reason: result.reason, code: result.code });
+    }
+  }
+  return invalid.length
+    ? { ok: false, patterns: [...canonical], invalid }
+    : { ok: true, patterns: [...canonical] };
+}
+
+export function parseOriginPattern(pattern) {
+  return validateOriginPattern(pattern).rule ?? null;
+}
+
 export function normalizeOriginPattern(pattern) {
-  return parseOriginPattern(pattern)?.canonical ?? null;
+  return validateOriginPattern(pattern).canonical ?? null;
 }
 
 export function normalizeOriginPatterns(patterns = []) {
-  if (!Array.isArray(patterns)) {
-    return [];
-  }
-  const out = [];
-  const seen = new Set();
-  for (const item of patterns) {
-    const canonical = normalizeOriginPattern(item);
-    if (canonical && !seen.has(canonical)) {
-      seen.add(canonical);
-      out.push(canonical);
-    }
-  }
-  return out;
+  return validateOriginPatterns(patterns).patterns;
 }
 
 function pathMatchesRule(pathname, rule) {

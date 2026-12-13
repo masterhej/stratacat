@@ -1,0 +1,79 @@
+diff --git a/widget/gtk/nsAppShell.cpp b/widget/gtk/nsAppShell.cpp
+index e4d645a..2ebe8c3 100644
+--- a/widget/gtk/nsAppShell.cpp
++++ b/widget/gtk/nsAppShell.cpp
+@@ -64,6 +64,8 @@ LazyLogModule gWidgetCompositorLog("WidgetCompositor");
+ 
+ static GPollFunc sPollFunc;
+ 
++static bool sTermSignalHandlerRequested = false;
++static bool sTermSignalHandlerInstalled = false;
+ nsAppShell* nsAppShell::sAppShell = nullptr;
+ 
+ // Wrapper function to disable hang monitoring while waiting in poll().
+@@ -167,6 +169,13 @@ gboolean nsAppShell::EventProcessorCallback(GIOChannel* source,
+ }
+ 
+ nsAppShell::~nsAppShell() {
++  if (sTermSignalHandlerInstalled) {
++    struct sigaction act = {};
++    act.sa_handler = SIG_DFL;
++    sigemptyset(&act.sa_mask);
++    sigaction(SIGTERM, &act, nullptr);
++    sTermSignalHandlerInstalled = false;
++  }
+   sAppShell = nullptr;
+ 
+ #ifdef MOZ_ENABLE_DBUS
+@@ -424,15 +433,21 @@ void nsAppShell::StopDBusListening() {
+ 
+ void nsAppShell::TermSignalHandler(int signo) {
+   if (signo != SIGTERM) {
+-    NS_WARNING("Wrong signal!");
+     return;
+   }
+-  sAppShell->ScheduleQuitEvent();
++  nsAppShell* shell = sAppShell;
++  if (shell) {
++    shell->ScheduleQuitEvent();
++  }
+ }
+ 
+ void nsAppShell::InstallTermSignalHandler() {
+-  if (!XRE_IsParentProcess() || PR_GetEnv("MOZ_DISABLE_SIG_HANDLER") ||
+-      !sAppShell) {
++  if (!XRE_IsParentProcess() || PR_GetEnv("MOZ_DISABLE_SIG_HANDLER")) {
++    return;
++  }
++  if (!sAppShell) {
++    // XRE_mainStartup can run before the GTK event pipe exists.
++    sTermSignalHandlerRequested = true;
+     return;
+   }
+ 
+@@ -443,11 +458,12 @@ void nsAppShell::InstallTermSignalHandler() {
+   if (NS_WARN_IF(sigaction(SIGTERM, nullptr, &oldact) != 0)) {
+     return;
+   }
+-  if (oldact.sa_handler != SIG_DFL) {
+-    NS_WARNING("SIGTERM signal handler is already set?");
++  if (oldact.sa_handler == TermSignalHandler) {
++    return;
+   }
+ 
+-  sigaction(SIGTERM, &act, nullptr);
++  // Replace the profile lock's fatal handler now that we can request quit.
++  sTermSignalHandlerInstalled = sigaction(SIGTERM, &act, nullptr) == 0;
+ }
+ 
+ nsresult nsAppShell::Init() {
+@@ -558,6 +574,9 @@ nsresult nsAppShell::Init() {
+   g_source_unref(source);
+ 
+   sAppShell = this;
++  if (sTermSignalHandlerRequested) {
++    InstallTermSignalHandler();
++  }
+ 
+   return nsBaseAppShell::Init();
+ failed:

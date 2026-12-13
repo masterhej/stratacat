@@ -23,7 +23,8 @@ import {
   serializeBrandPrivacyOverrides,
   allocateNextUserContextId,
 } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
-import { normalizeAllowedOrigins } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+import { normalizedBrandSlug } from "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs";
+import { normalizeAllowedOrigins, validatePolicyOriginFields } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 import {
   canonicalizeSiteKey,
   normalizeDarkConfig,
@@ -348,6 +349,23 @@ function rebaseBrandFileRoot(root, brandId, rootType) {
   return PathUtils.join(profileDir, BRAND_FILES_DIRECTORY, brandId, rootType);
 }
 
+function validatedPolicyOrigins(policy) {
+  const result = validatePolicyOriginFields(policy);
+  if (!result.ok) {
+    const { message, field, invalid } = result;
+    throw Object.assign(new Error(message), {
+      agentCode: "invalid_params",
+      rpcCode: -32602,
+      agentData: { field, invalid },
+    });
+  }
+  const { allowedOrigins, navigate_allow, frameOrigins, frame_allow } = result.fields;
+  return {
+    allowedOrigins: allowedOrigins ?? navigate_allow,
+    frameOrigins: frameOrigins ?? frame_allow,
+  };
+}
+
 function parseAgentAllowedOrigins(value) {
   try {
     const parsed = JSON.parse(value ?? "[]");
@@ -374,10 +392,7 @@ function normalizeAgentPermissions(raw) {
 
 function normalizeExtraAgentPolicy(raw = {}) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const frameOrigins = normalizeAllowedOrigins(
-    Array.isArray(src.frameOrigins) ? src.frameOrigins
-      : Array.isArray(src.frame_allow) ? src.frame_allow : [],
-  );
+  const frameOrigins = [...(src.frameOrigins ?? [])];
   const allowKnownEmbeds = src.allowKnownEmbeds === undefined
     ? (src.allow_known_embeds === undefined ? true : src.allow_known_embeds === true)
     : src.allowKnownEmbeds === true;
@@ -416,7 +431,9 @@ function normalizeExtraAgentPolicy(raw = {}) {
 
 function parseExtraAgentPolicy(value) {
   try {
-    return normalizeExtraAgentPolicy(JSON.parse(value ?? "{}"));
+    const policy = JSON.parse(value ?? "{}");
+    const frames = Array.isArray(policy.frameOrigins) ? policy.frameOrigins : policy.frame_allow;
+    return normalizeExtraAgentPolicy({ ...policy, frameOrigins: normalizeAllowedOrigins(frames) });
   } catch {
     return normalizeExtraAgentPolicy({});
   }
@@ -1265,6 +1282,21 @@ export const BrandCatalog = {
   getCachedBrand(uuid) {
     return this._brandCache.get(uuid) ?? null;
   },
+  getCachedBrandByName(name) {
+    const key = String(name ?? "").trim().toLowerCase();
+    if (!key) {
+      return null;
+    }
+    const brands = this.getCachedBrands();
+    // Match the management API's precedence. UUID placeholders use a derived slug.
+    return brands.find(brand => String(brand.name ?? "").toLowerCase() === key) ??
+      brands.find(brand => String(brand.slug ?? "").trim().toLowerCase() === key) ??
+      brands.find(brand => {
+        const slug = String(brand.slug ?? "").trim().toLowerCase();
+        const uuid = String(brand.uuid ?? "").toLowerCase();
+        return (!slug || slug === uuid) && normalizedBrandSlug(String(brand.name ?? "")) === key;
+      }) ?? null;
+  },
   getCachedBrandByContextId(id) {
     return this._brandByContextId.get(Number(id)) ?? null;
   },
@@ -1355,8 +1387,14 @@ export const BrandCatalog = {
 
   async _save(draft, uuid = null, options = {}) {
     const old = uuid ? await this.assertBrandWritable(uuid) : null;
-    const brand = { ...old, ...draft };
-    for (const key of ["accent", "agentAllowed", "allowedOrigins"]) {
+    const origins = validatedPolicyOrigins(draft);
+    const brand = {
+      ...old,
+      ...draft,
+      allowedOrigins: origins.allowedOrigins ?? old?.allowedOrigins ?? [],
+      frameOrigins: origins.frameOrigins ?? old?.frameOrigins ?? [],
+    };
+    for (const key of ["accent", "agentAllowed"]) {
       if (old && draft[key] === undefined) {
         brand[key] = old[key];
       }
@@ -1390,9 +1428,6 @@ export const BrandCatalog = {
       }
     }
     brand.agentAllowed = brand.agentAllowed === true;
-    brand.allowedOrigins = normalizeAllowedOrigins(
-      Array.isArray(brand.allowedOrigins) ? brand.allowedOrigins : [],
-    );
     if (brand.avatar != null && !isStoredAvatarPath(brand.avatar)) {
       brand.avatar = brand.avatar === "" ? null : await this.saveAvatar(brand.avatar);
     }
@@ -1523,7 +1558,7 @@ export const BrandCatalog = {
           { id, position, presentation },
         );
         await writeAgentPolicy(db, id, brand.agentAllowed, brand.allowedOrigins, time, {
-          frameOrigins: brand.frameOrigins ?? old?.frameOrigins,
+          frameOrigins: brand.frameOrigins,
           allowKnownEmbeds: brand.allowKnownEmbeds ?? old?.allowKnownEmbeds,
           allowSessionOrigins: brand.allowSessionOrigins ?? old?.allowSessionOrigins,
           allowEval: brand.allowEval ?? old?.allowEval,
@@ -1679,13 +1714,10 @@ export const BrandCatalog = {
         policy.agentAllowed === undefined
           ? brand.agentAllowed === true
           : policy.agentAllowed === true;
-      const allowedOrigins = normalizeAllowedOrigins(
-        policy.allowedOrigins === undefined
-          ? (policy.navigate_allow === undefined ? brand.allowedOrigins : policy.navigate_allow)
-          : policy.allowedOrigins,
-      );
+      const origins = validatedPolicyOrigins(policy);
+      const allowedOrigins = origins.allowedOrigins ?? brand.allowedOrigins ?? [];
       const extraPolicy = normalizeExtraAgentPolicy({
-        frameOrigins: policy.frameOrigins ?? policy.frame_allow ?? brand.frameOrigins,
+        frameOrigins: origins.frameOrigins ?? brand.frameOrigins,
         allowKnownEmbeds: policy.allowKnownEmbeds ?? policy.allow_known_embeds ?? brand.allowKnownEmbeds,
         allowSessionOrigins: policy.allowSessionOrigins ?? policy.allow_session_origins ?? brand.allowSessionOrigins,
         allowEval: policy.allowEval ?? policy.allow_eval ?? brand.allowEval,

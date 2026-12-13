@@ -13,6 +13,7 @@ import { PRESET_IDS, PRIVACY_PRESETS } from "../core/BrandPrivacyPresets.mjs";
 import { ENDPOINT_KEYS, normalizeRefererOrigin } from "../core/BrandEndpointPolicy.mjs";
 import * as DarkModeSchema from "../core/BrandDarkModeSchema.mjs";
 import * as AgentProtocol from "../core/BrandAgentProtocol.mjs";
+import { normalizedBrandSlug } from "../core/BrandAgentAdminLogic.mjs";
 import * as AgentAuthLogic from "../core/BrandAgentAuthLogic.mjs";
 import { AGENT_EPHEMERAL_ATTR, AGENT_HANDOFF_ATTR } from "../core/BrandAgentLifecycle.mjs";
 import * as BrandSchema from "../core/BrandSchema.mjs";
@@ -738,6 +739,9 @@ function loadUiFile(url, ui) {
     ui,
     ChromeUtils: {
       importESModule(specifier) {
+        if (specifier === "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs") {
+          return AgentProtocol;
+        }
         assert.equal(specifier, "resource:///modules/brandbrowser/BrandCatalog.sys.mjs");
         return loadCatalog();
       },
@@ -849,9 +853,9 @@ function loadCatalog() {
     allocateNextUserContextId() {
       return 6;
     },
-    normalizeAllowedOrigins(origins) {
-      return Array.isArray(origins) ? origins.filter(Boolean) : [];
-    },
+    normalizedBrandSlug,
+    normalizeAllowedOrigins: AgentProtocol.normalizeAllowedOrigins,
+    validatePolicyOriginFields: AgentProtocol.validatePolicyOriginFields,
     console,
   });
   vm.runInContext(
@@ -3127,6 +3131,55 @@ test("brand editor defaults agent access off and submits agent policy", async t 
   assert.deepEqual([...saved.allowedOrigins], ["https://agent.example", "https://workspace.example/"]);
 });
 
+test("brand editor reports rejected origins inline and saves after correction", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+  controller.dialogs.openEditor();
+  const dialog = controller.dialogs.dialog;
+  const form = findElement(dialog, element => element.localName === "form");
+  const enabled = findElement(dialog, element => element.name === "agentAllowed");
+  const origins = findElement(dialog, element => element.name === "allowedOrigins");
+  findElement(dialog, element => element.autofocus).value = "Origin Test";
+  enabled.checked = true;
+  enabled.dispatchEvent(new TestEvent("change"));
+  const count = backend.state.brands.length;
+  origins.value = "https://example.com\n\n *.github.io \nexample.org";
+  form.dispatchEvent(new TestEvent("submit", { cancelable: true }));
+  await flushMicrotasks();
+  const error = findElement(dialog, element => element.getAttribute("role") === "alert" && !element.hidden);
+  assert.match(error.textContent, /\*\.github\.io.*Public Suffix List/);
+  assert.match(error.textContent, /example\.org.*https:\/\//);
+  assert.equal(dialog.open, true);
+  assert.equal(backend.state.brands.length, count);
+
+  origins.value = "https://github.io\n*.example.com";
+  origins.dispatchEvent(new TestEvent("input"));
+  assert.equal(error.hidden, true);
+  form.dispatchEvent(new TestEvent("submit", { cancelable: true }));
+  await flushMicrotasks();
+  assert.deepEqual([...backend.state.brands.at(-1).allowedOrigins], ["https://github.io", "*.example.com"]);
+
+  // Disabling agent access after entering an invalid origin must not trap form submission.
+  controller.dialogs.openEditor(backend.state.brands.at(-1));
+  const editDialog = controller.dialogs.dialog;
+  const editForm = findElement(editDialog, element => element.localName === "form");
+  const editEnabled = findElement(editDialog, element => element.name === "agentAllowed");
+  const editOrigins = findElement(editDialog, element => element.name === "allowedOrigins");
+  editOrigins.value = "*.github.io";
+  editForm.dispatchEvent(new TestEvent("submit", { cancelable: true }));
+  await flushMicrotasks();
+  const editErr = findElement(editDialog, element => element.getAttribute("role") === "alert" && !element.hidden);
+  assert.ok(editErr);
+  editEnabled.checked = false;
+  editEnabled.dispatchEvent(new TestEvent("change"));
+  assert.equal(editErr.hidden, true);
+  editForm.dispatchEvent(new TestEvent("submit", { cancelable: true }));
+  await flushMicrotasks();
+  assert.equal(editDialog.open, false);
+  assert.equal(backend.state.brands.at(-1).agentAllowed, false);
+  assert.deepEqual([...backend.state.brands.at(-1).allowedOrigins], ["https://github.io", "*.example.com"]);
+});
+
 test("Direct profiles enable the kill switch when converted to either VPN", async t => {
   const brands = baseBrands();
   brands[0].route = { type: "direct", failClosed: false };
@@ -4939,12 +4992,12 @@ test("Agent server serializes listener teardown and ignores stale socket callbac
   assert.equal(server.listening, false);
   assert.equal(server.authToken, "");
   assert.equal(server._clients.size, 0);
-  assert.deepEqual(events, ["socket", "client", "sessions"]);
+  assert.deepEqual(events, ["socket", "client", "discovery-path", "socket-path", "sessions"]);
   stopped.resolve();
   await server._syncPromise;
   assert.equal(server.discoveryPath, null);
   assert.equal(server.socketPath, null);
-  assert.deepEqual(events, ["socket", "client", "sessions", "socket-path", "discovery-path"]);
+  assert.deepEqual(events, ["socket", "client", "discovery-path", "socket-path", "sessions"]);
 });
 
 test("Agent server caps clients, expires unauthenticated clients, and cleans up failed starts", () => {

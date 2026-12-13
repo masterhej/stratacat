@@ -15,6 +15,8 @@ const binaries = ['stratacat', 'stratacat-agent', 'stratacat-vpn-bridge'];
 const icons = [16, 22, 24, 32, 48, 64, 128, 256].map(size => `${size}x${size}/apps/stratacat.png`);
 icons.push('scalable/apps/stratacat.svg');
 const documents = ['LICENSE', 'THIRD_PARTY_NOTICES.md'];
+const agentDocs = ['COOKBOOK.md', 'MCP_CONFIG.md', 'QUICKSTART.md'];
+const systemdUnit = '[Unit]\nDescription=Stratacat Headless Local AI Agent Runtime\n';
 const run = (file, args, options) => execFileSync(file, args, { encoding: 'utf8', ...options });
 
 test('distro packagers are executable and have valid Bash syntax', () => {
@@ -29,7 +31,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
   const archDir = join(root, 'packaging/arch');
   const fields = {
     pkgdesc: ['Multi-profile privacy browser with per-profile fail-closed VPN and background AI agent'],
-    pkgver: ['1.2.0'],
+    pkgver: ['1.2.1'],
     pkgrel: ['1'],
     url: ['https://cyberfracture.com'],
     arch: ['x86_64'],
@@ -39,7 +41,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
     provides: ['stratacat'],
     conflicts: ['stratacat-bin'],
     options: ['!strip', '!debug'],
-    source: ['https://github.com/masterhej/stratacat/releases/download/v1.2.0/stratacat-1.2.0-linux-x86_64.tar.xz'],
+    source: ['https://github.com/masterhej/stratacat/releases/download/v1.2.1/stratacat-1.2.1-linux-x86_64.tar.xz'],
     sha256sums: null,
     pkgname: ['stratacat'],
   };
@@ -108,7 +110,13 @@ function fixture(t, host) {
   for (const doc of documents) {
     writeFileSync(join(app, doc), doc.repeat(200));
   }
-  const tarball = join(dir, `stratacat-1.2.0-linux-${host}.tar.xz`);
+  mkdirSync(join(app, 'systemd'), { recursive: true });
+  writeFileSync(join(app, 'systemd/stratacat-agentd.service'), systemdUnit);
+  mkdirSync(join(app, 'docs/agent'), { recursive: true });
+  for (const doc of agentDocs) {
+    writeFileSync(join(app, 'docs/agent', doc), `# ${doc}\n`);
+  }
+  const tarball = join(dir, `stratacat-1.2.1-linux-${host}.tar.xz`);
   run('tar', ['-cJf', tarball, '-C', dir, 'stratacat']);
   return { dir, tarball };
 }
@@ -124,7 +132,7 @@ echo "$FIXTURE_LOADER"
 `);
   stub('fakeroot', 'export FIXTURE_FAKEROOT=1\nexec "$@"\n');
   stub('apk', `case "$1" in
-    version) test "$2" = --check && test "$3" = 1.2.0 || exit 1; echo "valid version" ;;
+    version) test "$2" = --check && test "$3" = 1.2.1 || exit 1; echo "valid version" ;;
     mkpkg)
       test "$FIXTURE_FAKEROOT" = "$EXPECT_FAKEROOT"
       test "$2" = --files && test "$4" = --output || exit 1
@@ -138,12 +146,15 @@ esac
     ...process.env, PATH: bin + ':' + process.env.PATH, FIXTURE_LOADER: '/lib/ld-musl-x86_64.so.1',
     FIXTURE_FAKEROOT: '0', EXPECT_FAKEROOT: process.geteuid() === 0 ? '0' : '1', VERIFY_LOG: join(dir, 'verified'),
   };
-  const args = ['--tarball', tarball, '--output-dir', output, '--version', '1.2.0'];
-  const artifact = join(output, 'stratacat-1.2.0-r0.apk');
+  const args = ['--tarball', tarball, '--output-dir', output, '--version', '1.2.1'];
+  const artifact = join(output, 'stratacat-1.2.1-r0.apk');
   assert.equal(run(scripts[2], args, { env }), artifact + '\n');
   assert.equal(readFileSync(env.VERIFY_LOG, 'utf8'), 'verified\n');
   const desktop = run('tar', ['-xOf', artifact, './usr/share/applications/stratacat.desktop']);
   assert.match(desktop, /^Exec=\/usr\/bin\/stratacat %u$/m);
+  for (const doc of agentDocs) {
+    assert.equal(run('tar', ['-xOf', artifact, `./usr/share/doc/stratacat/agent/${doc}`]), `# ${doc}\n`);
+  }
 
   rmSync(artifact);
   const invalid = spawnSync(scripts[2], args, { env: { ...env, FIXTURE_LOADER: '/lib64/ld-linux-x86-64.so.2' } });
@@ -197,8 +208,8 @@ for (const fallback of [true, false]) {
     const existingChecksums = join(output, 'SHA256SUMS');
     writeFileSync(existingChecksums, 'release checksums\n');
     const args = ['--tarball', tarball, '--output-dir', output];
-    if (!fallback) args.push('--version', '1.2.1~rc1');
-    const version = fallback ? '1.2.0' : '1.2.1~rc1';
+    if (!fallback) args.push('--version', '1.2.2~rc1');
+    const version = fallback ? '1.2.1' : '1.2.2~rc1';
     const deb = run(scripts[0], args, { env: fallback ? fallbackEnv(dir) : process.env }).trim();
     assert.equal(deb, join(output, `stratacat_${version}_${architecture}.deb`));
     assert.deepEqual(readdirSync(output).sort(), ['SHA256SUMS', `stratacat_${version}_${architecture}.deb`]);
@@ -256,5 +267,33 @@ for (const fallback of [true, false]) {
     for (const doc of documents) {
       assert.equal(readFileSync(join(share, 'doc/stratacat', doc), 'utf8'), doc.repeat(200));
     }
+    const unitPath = join(payload, 'usr/lib/systemd/user/stratacat-agentd.service');
+    assert.equal(lstatSync(unitPath).mode & 0o777, 0o644);
+    assert.equal(readFileSync(unitPath, 'utf8'), systemdUnit);
+    for (const doc of agentDocs) {
+      const docPath = join(share, 'doc/stratacat/agent', doc);
+      assert.equal(lstatSync(docPath).mode & 0o777, 0o644);
+      assert.equal(readFileSync(docPath, 'utf8'), `# ${doc}\n`);
+    }
   });
 }
+
+test('Arch PKGBUILD package() installs systemd user unit and agent docs', t => {
+  const { dir, tarball } = fixture(t, 'x86_64');
+  const srcdir = join(dir, 'src');
+  const pkgdir = join(dir, 'pkg');
+  mkdirSync(srcdir);
+  mkdirSync(pkgdir);
+  run('tar', ['-xJf', tarball, '-C', srcdir]);
+  run('bash', ['-euc', 'source "$1"; package', 'bash', join(root, 'packaging/arch/PKGBUILD')], {
+    env: { ...process.env, srcdir, pkgdir },
+  });
+  const unitPath = join(pkgdir, 'usr/lib/systemd/user/stratacat-agentd.service');
+  assert.equal(lstatSync(unitPath).mode & 0o777, 0o644);
+  assert.equal(readFileSync(unitPath, 'utf8'), systemdUnit);
+  for (const doc of agentDocs) {
+    const docPath = join(pkgdir, 'usr/share/doc/stratacat/agent', doc);
+    assert.equal(lstatSync(docPath).mode & 0o777, 0o644);
+    assert.equal(readFileSync(docPath, 'utf8'), `# ${doc}\n`);
+  }
+});

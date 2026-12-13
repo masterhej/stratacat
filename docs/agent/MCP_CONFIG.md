@@ -5,7 +5,13 @@
 ## Prerequisites
 
 1. Stratacat is installed with its version-locked `stratacat-agent` binary (`/usr/bin/stratacat-agent`).
-2. Stratacat is running with `--agent` (or via the bundled systemd user service `packaging/systemd/stratacat-agentd.service`).
+2. Stratacat is running with `--agent`, or managed by the bundled systemd user service installed at `/usr/lib/systemd/user/stratacat-agentd.service` (source file: `packaging/systemd/stratacat-agentd.service`):
+
+```bash
+systemctl --user enable --now stratacat-agentd.service
+```
+
+Installed agent documentation is also shipped under `/usr/share/doc/stratacat/agent/`.
 
 ## Claude Code (`~/.claude.json` or `.mcp.json`)
 

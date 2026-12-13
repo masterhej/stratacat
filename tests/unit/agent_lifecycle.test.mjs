@@ -89,6 +89,14 @@ test("SessionEventRing buffers events, pushes live listeners, and computes actio
   assert.equal(polled.events.length, 2);
   assert.equal(polled.events[0].seq, 2);
   assert.equal(polled.next_seq, 3);
+
+  // Payload `type` (e.g., dialog type or prompt type) must never clobber the event's own `type`.
+  const autoDlg = ring.emit("dialog_auto_handled", { tab_id: "tab-1", type: "confirm", action: "dismiss" });
+  assert.equal(autoDlg.type, "dialog_auto_handled");
+  assert.equal(autoDlg.dialog_type, "confirm");
+  const blocked = ring.emit("prompt_blocked", { tab_id: "tab-1", type: "http_auth" });
+  assert.equal(blocked.type, "prompt_blocked");
+  assert.equal(blocked.prompt_type, "http_auth");
 });
 
 test("AdvisoryBrandLockManager enforces exclusivity, wait wakeup, renewal, and session cleanup", async () => {

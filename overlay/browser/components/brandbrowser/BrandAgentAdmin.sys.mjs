@@ -3,6 +3,7 @@
 // #11, #14, #36, #49).
 
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { validatePolicyOriginFields } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
 import {
   assertNotSymlink,
@@ -983,18 +984,28 @@ function validateAgentPermissionsInput(raw) {
   return out;
 }
 
+function validateAgentOrigins(agent) {
+  const result = validatePolicyOriginFields(agent ?? {});
+  if (!result.ok) {
+    const { message, field, invalid } = result;
+    throw adminError("invalid_params", message, { rpcCode: -32602, agentData: { field, invalid } });
+  }
+  return result.fields;
+}
+
 async function applyBrandExtras(brandUuid, spec, { notifyLiveSessions = null } = {}) {
   const rawPermissions = spec.agent?.permissions ?? spec.agent?.agentPermissions ?? spec.privacy?.permissions;
   const validatedPermissions = validateAgentPermissionsInput(rawPermissions);
 
   if (spec.agent && typeof spec.agent === "object") {
     const a = spec.agent;
+    const origins = validateAgentOrigins(a);
     const maxSessions = a.max_sessions_per_brand ?? a.max_sessions ?? a.maxSessions;
     const allowSensitiveReads = a.allow_sensitive_reads ?? a.allowSensitiveReads;
     await BrandCatalog.setBrandAgentPolicy(brandUuid, {
       agentAllowed: a.enabled ?? a.agentAllowed,
-      navigate_allow: a.navigate_allow ?? a.allowedOrigins,
-      frame_allow: a.frame_allow ?? a.frameOrigins,
+      navigate_allow: origins.navigate_allow ?? origins.allowedOrigins,
+      frame_allow: origins.frame_allow ?? origins.frameOrigins,
       allow_known_embeds: a.allow_known_embeds ?? a.allowKnownEmbeds,
       allow_session_origins: a.allow_session_origins ?? a.allowSessionOrigins,
       allow_eval: a.allow_eval ?? a.allowEval,
@@ -1137,7 +1148,8 @@ export const BrandAgentAdmin = {
     const compiledRoute = spec.network !== undefined
       ? compileBrandNetworkSpec(spec.network)
       : undefined;
-    // Pre-validate agent.permissions before creating a brand row in SQLite.
+    // Reject invalid policy changes before creating a brand row in SQLite.
+    validateAgentOrigins(spec.agent);
     validateAgentPermissionsInput(
       spec.agent?.permissions ?? spec.agent?.agentPermissions ?? spec.privacy?.permissions,
     );
@@ -1168,7 +1180,8 @@ export const BrandAgentAdmin = {
     const brand = await resolveBrandRef(params.brand);
     assertBrandManagementAcl(hooks.meta, brand, "update");
     const patch = params.patch ?? {};
-    // Pre-validate permissions and network before writing anything.
+    // Reject invalid policy changes before writing any part of the patch.
+    validateAgentOrigins(patch.agent);
     validateAgentPermissionsInput(
       patch.agent?.permissions ?? patch.agent?.agentPermissions ?? patch.privacy?.permissions,
     );

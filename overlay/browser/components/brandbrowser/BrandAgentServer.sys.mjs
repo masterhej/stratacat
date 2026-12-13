@@ -23,6 +23,7 @@ import {
 import { BrandAgentAudit } from "resource:///modules/brandbrowser/BrandAgentAudit.sys.mjs";
 import { BrandAgentManager } from "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs";
 
+const SHUTDOWN_TOPICS = ["quit-application-granted", "quit-application", "xpcom-shutdown"];
 const ENABLED_PREF = "stratacat.agent.enabled";
 const MANAGEMENT_PREF = "stratacat.agent.management.enabled";
 const SOCKET_DIR_PREF = "stratacat.agent.socketDir";
@@ -548,6 +549,8 @@ class AgentClientConnection {
 
 export const BrandAgentServer = {
   _initialized: false,
+  _quitting: false,
+  _pendingUnlinks: new Set(),
   _listening: null,
   _syncPromise: Promise.resolve(),
   _clients: new Set(),
@@ -563,9 +566,12 @@ export const BrandAgentServer = {
   init() {
     if (!this._initialized) {
       this._initialized = true;
+      this._quitting = false;
       Services.prefs.addObserver(ENABLED_PREF, this);
       Services.prefs.addObserver(MANAGEMENT_PREF, this);
-      Services.obs.addObserver(this, "quit-application-granted");
+      for (const topic of SHUTDOWN_TOPICS) {
+        Services.obs.addObserver(this, topic);
+      }
       this._enqueueSync();
     }
     return this._syncPromise;
@@ -576,11 +582,18 @@ export const BrandAgentServer = {
       return this._syncPromise;
     }
     this._initialized = false;
+    this._quitting = true;
+    this._captureRuntimeFiles();
+    this._unlinkRuntimeFilesSync(this._pendingUnlinks);
     try {
       Services.prefs.removeObserver(ENABLED_PREF, this);
       Services.prefs.removeObserver(MANAGEMENT_PREF, this);
-      Services.obs.removeObserver(this, "quit-application-granted");
     } catch (ex) {}
+    for (const topic of SHUTDOWN_TOPICS) {
+      try {
+        Services.obs.removeObserver(this, topic);
+      } catch {}
+    }
     this._syncPromise = this._syncPromise.then(async () => {
       await this._stop();
       await BrandAgentAudit.shutdown();
@@ -593,8 +606,15 @@ export const BrandAgentServer = {
   QueryInterface: ChromeUtils.generateQI(["nsIObserver", "nsIServerSocketListener"]),
 
   observe(subject, topic, data) {
+    if (topic === "quit-application" || topic === "xpcom-shutdown") {
+      this._quitting = true;
+      // IOUtils or the serialized listener queue may no longer make progress.
+      this._captureRuntimeFiles();
+      this._unlinkRuntimeFilesSync(this._pendingUnlinks);
+      return;
+    }
     if (topic === "quit-application-granted") {
-      this._initialized = false;
+      this._quitting = true;
       this._syncPromise = this._syncPromise
         .then(() => this._stop())
         .catch(() => {});
@@ -775,7 +795,7 @@ export const BrandAgentServer = {
 
   _enqueueSync() {
     this._syncPromise = this._syncPromise.then(async () => {
-      if (!this._initialized) {
+      if (!this._initialized || this._quitting) {
         return;
       }
       if (this._enabled()) {
@@ -1185,40 +1205,69 @@ export const BrandAgentServer = {
     console.info(`BrandAgentServer: listening on ${endpoint ?? layout.socketPath}`);
   },
 
+  _captureRuntimeFiles() {
+    // Keep paths visible to the final shutdown observers across IOUtils awaits.
+    for (const path of [this._discoveryFile, this._socketFile, this._managementTokenFile]) {
+      if (path) {
+        this._pendingUnlinks.add(path);
+      }
+    }
+    this._discoveryFile = null;
+    this._socketFile = null;
+    this._managementTokenFile = null;
+    this._lastLayout = null;
+    this._lastEndpoint = null;
+  },
+
+  _unlinkRuntimeFilesSync(paths) {
+    for (const path of paths) {
+      try {
+        new FileUtils.File(path).remove(false);
+      } catch (ex) {
+        if (ex?.name !== "NS_ERROR_FILE_NOT_FOUND" && ex?.code !== "ENOENT" &&
+            !(typeof Cr !== "undefined" && ex?.result === Cr.NS_ERROR_FILE_NOT_FOUND)) {
+          console.error(`BrandAgentServer: failed to remove ${path}`, ex);
+          continue;
+        }
+      }
+      this._pendingUnlinks.delete(path);
+    }
+  },
+
   async _stop() {
     const socket = this._listening;
     this._listening = null;
     this.authToken = "";
     this.managementToken = "";
     try {
-      if (socket) {
-        try {
-          socket.close();
-        } catch (ex) {}
-      }
-      for (const client of this._clients) {
+      socket?.close();
+    } catch {}
+    for (const client of this._clients) {
+      try {
         client.close();
+      } catch (ex) {
+        console.error("BrandAgentServer: failed to close client", ex);
       }
-      this._clients.clear();
-      if (socket) {
-        await BrandAgentManager.stopAllSessions();
-      }
-    } finally {
-      const paths = [this._socketFile, this._discoveryFile, this._managementTokenFile];
-      this._socketFile = null;
-      this._discoveryFile = null;
-      this._managementTokenFile = null;
-      this._lastLayout = null;
-      this._lastEndpoint = null;
-      for (const path of paths) {
-        if (path) {
-          try {
-            await IOUtils.remove(path, { ignoreAbsent: true });
-          } catch (ex) {
-            console.error(`BrandAgentServer: failed to remove ${path}`, ex);
+    }
+    this._clients.clear();
+
+    this._captureRuntimeFiles();
+    if (this._quitting) {
+      this._unlinkRuntimeFilesSync(this._pendingUnlinks);
+    } else {
+      for (const path of this._pendingUnlinks) {
+        try {
+          await IOUtils.remove(path, { ignoreAbsent: true });
+          this._pendingUnlinks.delete(path);
+        } catch {
+          if (this._pendingUnlinks.has(path)) {
+            this._unlinkRuntimeFilesSync([path]);
           }
         }
       }
+    }
+    if (socket) {
+      await BrandAgentManager.stopAllSessions();
     }
   },
 

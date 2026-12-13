@@ -36,8 +36,23 @@ export function normalizeDialogPolicy(raw = null) {
   return { alert, confirm, beforeunload, prompt };
 }
 
+export function normalizeDialogType(rawType) {
+  const type = String(rawType ?? "alert").toLowerCase();
+  switch (type) {
+    case "confirmcheck":
+    case "confirmex":
+      return "confirm";
+    case "alertcheck":
+      return "alert";
+    case "promptcheck":
+      return "prompt";
+    default:
+      return type;
+  }
+}
+
 export function resolveDialogPolicyDecision(policy = DEFAULT_DIALOG_POLICY, type = "alert", beforeUnloadOverride = null) {
-  const normalizedType = String(type ?? "alert").toLowerCase();
+  const normalizedType = normalizeDialogType(type);
   if (normalizedType === "beforeunload") {
     const mode = beforeUnloadOverride ?? policy?.beforeunload ?? "report";
     if (mode === "accept") {
@@ -161,6 +176,21 @@ export function formatBlockAttribution({
     reason: finalReason,
     stage: String(stage || "document"),
     hint,
+  };
+}
+
+// Match nsHttpChannelAuthProvider's default port, unbracketed host, and directory scope.
+export function httpAuthTarget(url, channelPort, channelHost) {
+  const parsed = new URL(url);
+  const rawHost = typeof channelHost === "string" && channelHost ? channelHost : parsed.hostname;
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  return {
+    url,
+    origin: parsed.origin,
+    scheme: parsed.protocol.slice(0, -1),
+    host,
+    port: typeof channelPort === "number" ? channelPort : (parsed.port ? Number(parsed.port) : -1),
+    path: parsed.pathname.slice(0, parsed.pathname.lastIndexOf("/") + 1) || "/",
   };
 }
 
@@ -788,7 +818,14 @@ export class TabNavigationTracker {
     this.loaded = false;
     this.finalUrl = "";
     this.title = "";
+    this.staleChannelKeys = new Set();
     this._listeners = new Set();
+  }
+
+  ignoreChannelKey(key) {
+    if (key !== null && key !== undefined && key !== "") {
+      this.staleChannelKeys.add(key);
+    }
   }
 
   noteStart() {

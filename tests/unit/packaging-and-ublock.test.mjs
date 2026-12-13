@@ -107,7 +107,7 @@ ensure_localcdn_xpi() { printf '%s' '${extensions[1].content}' > "$localcdn_xpi"
 verify_ublock_xpi() { printf '%s  %s\\n' '${digest(extensions[0].content)}' "$1" | sha256sum --check --status; }
 verify_localcdn_xpi() { printf '%s  %s\\n' '${digest(extensions[1].content)}' "$1" | sha256sum --check --status; }
 install() {
-    if [[ \${4-} == */distribution/extensions/* ]]; then
+    if [[ \${4-} == */distribution/extensions/* || \${4-} == */systemd/* || \${4-} == */docs/agent/* ]]; then
         command install "$@"
     fi
 }
@@ -259,6 +259,11 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
         join(branding, 'content/about-logo.svg'),
         existsSync(svgSource) ? readFileSync(svgSource) : '<svg xmlns="http://www.w3.org/2000/svg"/>',
       );
+      mkdirSync(join(dir, 'packaging/systemd'), { recursive: true });
+      writeFileSync(join(dir, 'packaging/systemd/stratacat-agentd.service'), '[Unit]\nDescription=Test\n');
+      mkdirSync(join(dir, 'docs/agent'), { recursive: true });
+      writeFileSync(join(dir, 'docs/agent/MCP_CONFIG.md'), '# MCP Config\n');
+      writeFileSync(join(dir, 'docs/agent/COOKBOOK.md'), '# Cookbook\n');
       mkdirSync(join(dir, 'build', 'bin'));
       if (!options.buildHelpers) {
         for (const binary of ['stratacat-agent', 'stratacat-vpn-bridge']) {
@@ -322,6 +327,18 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
         const file = `stratacat/distribution/extensions/${expected[`${prefix}_XPI`]}`;
         assert.equal(execFileSync('tar', ['-xJOf', artifact, file], { encoding: 'utf8' }), content);
       }
+      assert.equal(
+        execFileSync('tar', ['-xJOf', artifact, 'stratacat/systemd/stratacat-agentd.service'], { encoding: 'utf8' }),
+        '[Unit]\nDescription=Test\n',
+      );
+      assert.equal(
+        execFileSync('tar', ['-xJOf', artifact, 'stratacat/docs/agent/MCP_CONFIG.md'], { encoding: 'utf8' }),
+        '# MCP Config\n',
+      );
+      assert.equal(
+        execFileSync('tar', ['-xJOf', artifact, 'stratacat/docs/agent/COOKBOOK.md'], { encoding: 'utf8' }),
+        '# Cookbook\n',
+      );
     });
   }
 });
