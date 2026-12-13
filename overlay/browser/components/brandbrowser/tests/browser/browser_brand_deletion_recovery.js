@@ -475,8 +475,8 @@ add_task(async function firefoxHomeDisabledAndNewTabsAreBlank() {
   const defaultPrefs = Services.prefs.getDefaultBranch("");
   is(
     defaultPrefs.getIntPref("browser.startup.page"),
-    1,
-    "Startup opens the homepage by default",
+    3,
+    "Startup restores the previous session by default",
   );
   is(
     defaultPrefs.getStringPref("browser.startup.homepage"),

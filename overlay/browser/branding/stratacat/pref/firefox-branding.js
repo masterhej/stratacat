@@ -253,8 +253,10 @@ pref("browser.urlbar.merino.weather.hourlyEndpointURL", "");
 pref("browser.urlbar.groupLabels.enabled", false);
 pref("browser.search.update", false);
 
-// Firefox Home is a blank, non-sponsored surface without stories, tiles, widgets, or remote messages.
-pref("browser.startup.page", 1);
+// Automatic session restore is the default. Fresh profiles, or profiles with
+// session restore disabled, open chrome://browser/content/blanktab.html
+// instead of Firefox Home.
+pref("browser.startup.page", 3);
 pref("browser.startup.homepage", "chrome://browser/content/blanktab.html");
 pref("browser.startup.homepage.abouthome_cache.enabled", false);
 pref("browser.newtabpage.enabled", false);

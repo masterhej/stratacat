@@ -1,0 +1,10 @@
+diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser/locales/en-US/browser/preferences/preferences.ftl
+--- a/browser/locales/en-US/browser/preferences/preferences.ftl
++++ b/browser/locales/en-US/browser/preferences/preferences.ftl
+@@ -191,5 +191,6 @@
+ 
+ startup-restore-windows-and-tabs =
+     .label = Open previous windows and tabs
++    .description = Automatically restore your previous windows and tabs when { -brand-short-name } starts.
+     .accesskey = s
+ startup-windows-launch-on-login-profile-disabled =

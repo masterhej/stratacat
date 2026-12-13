@@ -194,7 +194,7 @@ add_task(async function test_brand_scoped_settings_power_user_ui_and_privacy_con
       "Settings opened in Brand A belongs to Brand A's container",
     );
 
-    // Switch to Brand B (with a non-blank tab) and open Settings — must open Brand B's own Settings tab, NOT switch to Brand A!
+    // Switch to Brand B (with a non-blank tab) and open Settings; it must open Brand B's own Settings tab, NOT switch to Brand A!
     await switchToBrand(b);
     const nonBlankB = brandTab(b, "about:robots");
     gBrowser.selectedTab = nonBlankB;
@@ -684,22 +684,91 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
     is(subItems.length, 3, "Submenu includes the 2 enabled services plus 'Search with All'");
     await closeContextMenu(menu);
 
-    await BrowserTestUtils.withNewTab({ gBrowser, url: "about:preferences#home" }, async browser => {
-      await BrowserTestUtils.waitForCondition(
-        () => browser.contentDocument?.getElementById("browserRestoreSession") &&
-          browser.contentDocument.getElementById("alwaysCheckDefault"),
-        "Startup checkboxes are present in about:preferences#home",
-      );
-      const restore = browser.contentDocument.getElementById("browserRestoreSession");
-      const alwaysCheck = browser.contentDocument.getElementById("alwaysCheckDefault");
-      const restoreRect = restore.getBoundingClientRect();
-      const alwaysCheckRect = alwaysCheck.getBoundingClientRect();
-      ok(restoreRect.height > 0 && alwaysCheckRect.height > 0, "Startup checkboxes are visible");
-      ok(
-        alwaysCheckRect.top >= restoreRect.bottom,
-        `Startup checkboxes do not overlap (alwaysCheck top=${alwaysCheckRect.top}, restore bottom=${restoreRect.bottom})`,
-      );
+    const startupDefaultPrefs = Services.prefs.getDefaultBranch("");
+    is(
+      startupDefaultPrefs.getIntPref("browser.startup.page"),
+      3,
+      "Startup session restore is the default",
+    );
+    await SpecialPowers.pushPrefEnv({
+      set: [["browser.startup.page", 3]],
     });
+    try {
+      await BrowserTestUtils.withNewTab({ gBrowser, url: "about:preferences#home" }, async browser => {
+        await BrowserTestUtils.waitForCondition(
+          () => browser.contentDocument?.getElementById("browserRestoreSession")?.inputEl &&
+            browser.contentDocument.getElementById("alwaysCheckDefault"),
+          "Startup checkboxes are present in about:preferences#home",
+        );
+        const restore = browser.contentDocument.getElementById("browserRestoreSession");
+        const alwaysCheck = browser.contentDocument.getElementById("alwaysCheckDefault");
+        const restoreDescription = () => [
+          restore.description,
+          restore.getAttribute("description"),
+          restore.descriptionEl?.textContent,
+          restore.shadowRoot?.querySelector(".description")?.textContent,
+        ].find(text => text?.trim())?.trim() ?? "";
+
+        is(restore.localName, "moz-checkbox", "Restore session control is a moz-checkbox");
+        ok(restore.inputEl, "Restore session moz-checkbox has an input element");
+        await BrowserTestUtils.waitForCondition(
+          () => restore.checked && restore.inputEl.checked,
+          "Restore session starts checked",
+        );
+        ok(restore.checked, "Restore session moz-checkbox starts checked");
+        ok(restore.inputEl.checked, "Restore session input starts checked");
+        await BrowserTestUtils.waitForCondition(
+          () => restoreDescription().length > 0,
+          "Restore session control has a non-empty description",
+        );
+        const description = restoreDescription();
+        ok(description.length > 0, `Restore session description is non-empty: ${description}`);
+
+        const clickRestoreAndWait = async (expectedPref, expectedChecked, actionDescription) => {
+          restore.inputEl.click();
+          await restore.updateComplete;
+          await BrowserTestUtils.waitForCondition(
+            () => Services.prefs.getIntPref("browser.startup.page") === expectedPref &&
+              restore.checked === expectedChecked &&
+              restore.inputEl.checked === expectedChecked,
+            `${actionDescription} updates browser.startup.page and the checkbox state`,
+          );
+          is(
+            Services.prefs.getIntPref("browser.startup.page"),
+            expectedPref,
+            `${actionDescription} sets browser.startup.page to ${expectedPref}`,
+          );
+          is(
+            restore.checked,
+            expectedChecked,
+            `${actionDescription} updates the moz-checkbox checked state`,
+          );
+        };
+
+        await clickRestoreAndWait(1, false, "Toggling session restore off");
+        await clickRestoreAndWait(3, true, "Toggling session restore back on");
+
+        await BrowserTestUtils.waitForCondition(
+          () => {
+            const restoreRect = restore.getBoundingClientRect();
+            const alwaysCheckRect = alwaysCheck.getBoundingClientRect();
+            return restoreRect.height > 0 &&
+              alwaysCheckRect.height > 0 &&
+              alwaysCheckRect.top >= restoreRect.bottom;
+          },
+          "Startup checkboxes are visible and do not overlap",
+        );
+        const restoreRect = restore.getBoundingClientRect();
+        const alwaysCheckRect = alwaysCheck.getBoundingClientRect();
+        ok(restoreRect.height > 0 && alwaysCheckRect.height > 0, "Startup checkboxes are visible");
+        ok(
+          alwaysCheckRect.top >= restoreRect.bottom,
+          `Startup checkboxes do not overlap (alwaysCheck top=${alwaysCheckRect.top}, restore bottom=${restoreRect.bottom})`,
+        );
+      });
+    } finally {
+      await SpecialPowers.popPrefEnv();
+    }
 
     await BrowserTestUtils.removeTab(tab);
   } finally {

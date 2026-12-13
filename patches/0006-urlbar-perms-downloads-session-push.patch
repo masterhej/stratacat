@@ -368,7 +368,7 @@
      // just close the tabs that match home pages. Tabs with the about:blank
      // URI will always be overwritten.
 -    let homePages = ["about:blank"];
-+    let homePages = ["about:blank", "about:newtab"];
++    let homePages = ["about:blank", "about:newtab", "chrome://browser/content/blanktab.html"];
      let removableTabs = [];
      let tabbrowser = aWindow.gBrowser;
      let startupPref = this._prefBranch.getIntPref("startup.page");
