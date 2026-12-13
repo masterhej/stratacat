@@ -9,7 +9,6 @@
 <p align="center">
   <a href="docs/stratacat-promo.mp4"><img src="https://img.shields.io/badge/Promo_Video-Watch_47s_Demo-7c3aed?logo=vlcmediaplayer&amp;logoColor=white" alt="Watch 47s Stratacat 1.2 Promo Video"></a>
   <a href="https://deepwiki.com/masterhej/stratacat"><img src="https://img.shields.io/badge/DeepWiki-Ask%20DeepWiki-2563eb?logo=bookstack&amp;logoColor=white" alt="Ask DeepWiki"></a>
-  <a href="https://github.com/masterhej/stratacat/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/masterhej/stratacat/ci.yml?branch=main&amp;label=CI" alt="CI status on main"></a>
   <a href="https://github.com/masterhej/stratacat/releases/latest"><img src="https://img.shields.io/github/v/release/masterhej/stratacat?label=Latest%20Release" alt="Latest release"></a>
   <a href="https://github.com/masterhej/stratacat/releases"><img src="https://img.shields.io/github/downloads/masterhej/stratacat/total?label=Total%20Downloads" alt="Total downloads"></a>
   <a href="https://github.com/masterhej/stratacat/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-8b5cf6" alt="License MPL-2.0"></a>
