@@ -1,0 +1,25 @@
+diff --git a/browser/components/backup/BackupService.sys.mjs b/browser/components/backup/BackupService.sys.mjs
+--- a/browser/components/backup/BackupService.sys.mjs
++++ b/browser/components/backup/BackupService.sys.mjs
+@@ -1297,11 +1297,11 @@
+   static get docsDirFolderPath() {
+     try {
+       return Services.dirsvc.get("Docs", Ci.nsIFile);
+     } catch (e) {
+-      lazy.logConsole.warn(
++      lazy.logConsole.debug(
+         "There was an error while trying to get the Document's directory",
+         e
+       );
+     }
+     return null;
+   }
+@@ -4406,7 +4406,8 @@
+     const USING_DEFAULT_DIR_PATH =
++      Boolean(BackupService.DEFAULT_PARENT_DIR_PATH) &&
+       lazy.backupDirPref ==
+       PathUtils.join(
+         BackupService.DEFAULT_PARENT_DIR_PATH,
+         BackupService.BACKUP_DIR_NAME
+       );
+     Glean.browserBackup.locationOnDevice.set(USING_DEFAULT_DIR_PATH ? 1 : 2);

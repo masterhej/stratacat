@@ -4,6 +4,7 @@ import {
   agentError,
   constantTimeEqual,
   numberOrZero,
+  sha256HexString,
   summarizeDialog,
   tabJobOwnerId,
   tabUserContextId,
@@ -14,7 +15,9 @@ import {
   summarizeHolder,
 } from "resource:///modules/brandbrowser/core/BrandAgentLifecycle.mjs";
 
-const TERMINAL_STATUSES = new Set(["stopped", "taken-over"]);
+const TERMINAL_STATUSES = new Set(["stopped", "taken-over", "expired"]);
+const MAX_EXPIRED_SESSIONS = 256;
+const EXPIRED_SESSION_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 function copyPlain(value) {
   if (value == null || typeof value !== "object") {
@@ -57,6 +60,8 @@ export class BrandAgentRegistry {
     this.sharedTabs = new WeakMap();
     this.releasingTabs = new WeakMap();
     this.recoveredSessions = new Map();
+    this._expiredById = new Map();
+    this._expiredByTokenHash = new Map();
     this.brandLocks = brandLocks ?? new AdvisoryBrandLockManager({
       now,
       setTimer,
@@ -183,8 +188,16 @@ export class BrandAgentRegistry {
 
   requireSession(sessionId) {
     const session = this.getSession(sessionId);
-    if (!session || TERMINAL_STATUSES.has(session.status) || numberOrZero(session.expiresAt) <= this._now()) {
-      throw agentError("session_not_found", "Unknown or expired agent session");
+    if (session?.status === "expired" || session?.stopReason === "expired" ||
+        (session && !this.isTerminalSession(session) && numberOrZero(session.expiresAt) <= this._now())) {
+      this.recordExpiredSession(session);
+      throw agentError("session_expired", "Agent session has expired", { rpcCode: -32001 });
+    }
+    if (this.isTerminalSession(session)) {
+      if (!session && this.isExpiredSessionId(sessionId)) {
+        throw agentError("session_expired", "Agent session has expired", { rpcCode: -32001 });
+      }
+      throw agentError("session_not_found", "Unknown agent session");
     }
     return session;
   }
@@ -250,6 +263,77 @@ export class BrandAgentRegistry {
     return this.listSessions().filter(session => session.brandUuid === key);
   }
 
+  _forgetExpiredSession(id) {
+    const entry = this._expiredById.get(id);
+    if (entry) {
+      this._expiredByTokenHash.delete(entry.tokenHash);
+      this._expiredById.delete(id);
+    }
+  }
+
+  _pruneExpiredSessions() {
+    const now = this._now();
+    this._pruneExpiredIndexes(now);
+    for (const [id, entry] of this.recoveredSessions) {
+      if (Number(entry?.expiresAt) <= now) {
+        this.recoveredSessions.delete(id);
+        this.recordExpiredSession(entry);
+      }
+    }
+  }
+
+  _pruneExpiredIndexes(now) {
+    for (const [id, entry] of this._expiredById) {
+      if (entry.forgetAt <= now) {
+        this._forgetExpiredSession(id);
+      }
+    }
+  }
+
+  recordExpiredSession(session) {
+    const id = String(session?.id ?? "");
+    if (!id || (this.isTerminalSession(session) && session.status !== "expired" && session.stopReason !== "expired")) {
+      return;
+    }
+    const tokenHash = session.token ? sha256HexString(session.token) : session.tokenHash;
+    if (session.token) {
+      // Teardown may still be draining actions after the token has expired.
+      session.token = null;
+    }
+    if (typeof tokenHash !== "string" || !/^[a-f0-9]{64}$/u.test(tokenHash)) {
+      return;
+    }
+    const now = this._now();
+    const forgetAt = Math.min(now, session.expiresAt ?? now) + EXPIRED_SESSION_RETENTION_MS;
+    if (!Number.isFinite(forgetAt) || forgetAt <= now) {
+      return;
+    }
+    this._pruneExpiredIndexes(now);
+    this._forgetExpiredSession(id);
+    this._forgetExpiredSession(this._expiredByTokenHash.get(tokenHash));
+    this._expiredById.set(id, { tokenHash, forgetAt });
+    this._expiredByTokenHash.set(tokenHash, id);
+    if (this._expiredById.size > MAX_EXPIRED_SESSIONS) {
+      this._forgetExpiredSession(this._expiredById.keys().next().value);
+    }
+  }
+
+  isExpiredSessionToken(token) {
+    this._pruneExpiredSessions();
+    return typeof token === "string" && !!token && this._expiredByTokenHash.has(sha256HexString(token));
+  }
+
+  isExpiredSessionId(sessionId) {
+    this._pruneExpiredSessions();
+    return this._expiredById.has(String(sessionId ?? ""));
+  }
+
+  expiredTokenMatchesSession(sessionId, token) {
+    this._pruneExpiredSessions();
+    return typeof token === "string" && !!token &&
+      this._expiredByTokenHash.get(sha256HexString(token)) === String(sessionId ?? "");
+  }
+
   sessionForToken(token) {
     const value = String(token ?? "");
     if (!value) {
@@ -261,7 +345,9 @@ export class BrandAgentRegistry {
         continue;
       }
       const equal = constantTimeEqual(session.token, value);
-      if (equal && this.isLeaseCurrent(session.jobOwnerId) && !matched) {
+      if (equal && !this.isTerminalSession(session) && numberOrZero(session.expiresAt) <= this._now()) {
+        this.recordExpiredSession(session);
+      } else if (equal && this.isLeaseCurrent(session.jobOwnerId) && !matched) {
         matched = session;
       }
     }
@@ -548,6 +634,8 @@ export class BrandAgentRegistry {
     this.poolTabs.clear();
     this.handoffs.clear();
     this.recoveredSessions.clear();
+    this._expiredById.clear();
+    this._expiredByTokenHash.clear();
     this.tabClaimWaiters.cancelAll("registry_cleared");
   }
 }

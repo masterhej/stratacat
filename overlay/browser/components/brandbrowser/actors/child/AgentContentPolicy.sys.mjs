@@ -2,6 +2,7 @@
 // Depends only on pure/core protocol helpers; the actor shell re-exports the decision.
 
 import {
+  isAllowedSystemErrorPage,
   isNavigationAllowed,
   isSubframeAllowed,
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
@@ -40,7 +41,8 @@ export function agentContentLoadDecision(uri, info, sharedData = Services.cpmm.s
     };
     const allowed = isSubDoc
       ? isSubframeAllowed(uri?.spec, policy, now)
-      : isNavigationAllowed(uri?.spec, policy, now);
+      : (isNavigationAllowed(uri?.spec, policy, now) ||
+        isAllowedSystemErrorPage(uri?.spec, policy, info, now));
     return allowed ? cp.ACCEPT : cp.REJECT_REQUEST;
   }
   return lease?.blockMediaBrowsers?.has(top.browserId ?? top.id) ? cp.REJECT_REQUEST : cp.ACCEPT;

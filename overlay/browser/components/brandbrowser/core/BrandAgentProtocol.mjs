@@ -12,6 +12,7 @@ import {
 import {
   KNOWN_EMBED_PATTERNS,
   intersectOriginPolicies,
+  isAllowedSystemErrorPage,
   isDomAccessAllowed,
   isNavigationAllowed,
   isSubframeAllowed,
@@ -26,6 +27,7 @@ import {
 export {
   KNOWN_EMBED_PATTERNS,
   intersectOriginPolicies,
+  isAllowedSystemErrorPage,
   isDomAccessAllowed,
   isNavigationAllowed,
   isSubframeAllowed,

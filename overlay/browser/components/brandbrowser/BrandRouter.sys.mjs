@@ -247,6 +247,12 @@ export const BrandRouter = {
       this._selectedContexts.get(win) !== id
     ) {
       this._selectedContexts.set(win, id);
+      const doc = win.document;
+      if (win.closed || (win.gBrowserInit && !win.gBrowserInit.delayedStartupFinished) ||
+          doc?.readyState === "loading" ||
+          (typeof doc?.getElementById === "function" && !doc.getElementById("urlbar"))) {
+        return;
+      }
       win.gURLBar?.controller?.cancelQuery();
       win.gURLBar?.view?.close();
     } else if (event.type === "TabClose" && !this.isContextBlocked(id)) {

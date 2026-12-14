@@ -246,7 +246,7 @@ test("shutdown observers can still see paths during an outstanding IOUtils remov
 
 test("GTK SIGTERM fix follows the startup patch in the series", () => {
   const series = readFileSync(new URL("../../patches/series", import.meta.url), "utf8");
-  assert.match(series, /0030-startup-session-restore\.patch\n0031-sigterm-graceful-shutdown\.patch\n\n# --- Upstream Mozilla Security Backports/);
+  assert.match(series, /0030-startup-session-restore\.patch\n0031-sigterm-graceful-shutdown\.patch\n[\s\S]*# --- Upstream Mozilla Security Backports/);
   const patch = readFileSync(new URL("../../patches/0031-sigterm-graceful-shutdown.patch", import.meta.url), "utf8");
   assert.ok(patch.includes("+++ b/widget/gtk/nsAppShell.cpp"));
 });

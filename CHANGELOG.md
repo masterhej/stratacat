@@ -10,6 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Minor releases (`1.x.0`):** Backward-compatible additive RPC methods, optional parameters, and new response fields. Protocol version bumps minor (`1.1` to `1.2`). Clients negotiate capabilities via `agent.info`.
 - **Major releases (`x.0.0`):** Breaking RPC schema, authentication, or CLI contract changes. Protocol version bumps major.
 
+## [1.2.2] - 2026-12-13
+
+### Fixed
+- `tab.open` and `tab.navigate` now follow single and chained HTTP redirects and report the final URL and HTTP status for empty-body 404 and 500 pages.
+- Expired sessions now report `session_expired` during authentication, attachment, and session calls.
+- HTTP 401 responses now report the challenged URL with `prompt_blocked` when opening or navigating a tab.
+- `handoff complete` now accepts a management token file.
+- Fixed secret scrubbing for one-character secrets.
+- Fixed a `BackupService` startup failure.
+- Fixed a first-launch race while `gURLBar` initializes.
+
 ## [1.2.1] - 2026-12-13
 
 ### Fixed

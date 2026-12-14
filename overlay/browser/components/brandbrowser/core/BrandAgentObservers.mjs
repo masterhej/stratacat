@@ -314,6 +314,13 @@ export function nsResultName(status) {
   if (!code) {
     return null;
   }
+  if (typeof Cr !== "undefined") {
+    for (const name of ["NS_ERROR_NET_ERROR_RESPONSE", "NS_ERROR_NET_EMPTY_RESPONSE"]) {
+      if ((Cr[name] >>> 0) === code) {
+        return name;
+      }
+    }
+  }
   const KNOWN = {
     0x804b001e: "NS_ERROR_UNKNOWN_HOST",
     0x804b000d: "NS_ERROR_CONNECTION_REFUSED",
@@ -328,11 +335,36 @@ export function nsResultName(status) {
     0x805a1ff4: "SEC_ERROR_EXPIRED_CERTIFICATE",
     0x805a2ff4: "SSL_ERROR_BAD_CERT_DOMAIN",
     0x804b0002: "NS_BINDING_ABORTED",
+    0x804b0003: "NS_BINDING_REDIRECTED",
+    0x804b0004: "NS_BINDING_RETARGETED",
+    0x804b0011: "NS_ERROR_NO_CONTENT",
+    0x804b0023: "NS_ERROR_NET_ERROR_RESPONSE",
+    0x804b0024: "NS_ERROR_NET_EMPTY_RESPONSE",
     0x80004004: "NS_ERROR_ABORT",
     0x804b0033: "NS_ERROR_DOCUMENT_NOT_CACHED",
     0x804b004d: "NS_ERROR_NET_INADEQUATE_SECURITY",
   };
   return KNOWN[code] ?? `NS_ERROR_0x${code.toString(16).toUpperCase()}`;
+}
+
+export function isNonFatalNavigationError(errorName, httpStatus) {
+  switch (errorName) {
+    case "NS_BINDING_ABORTED":
+    case "NS_ERROR_ABORT":
+    case "NS_BINDING_REDIRECTED":
+    case "NS_BINDING_RETARGETED":
+    case "NS_ERROR_NO_CONTENT":
+      return true;
+    // These failures can accompany an HTTP error page. Without an HTTP
+    // error status they still indicate a failed navigation.
+    case "NS_ERROR_NET_EMPTY_RESPONSE":
+    case "NS_ERROR_NET_ERROR_RESPONSE":
+    case "NS_ERROR_FAILURE":
+    case "NS_ERROR_0x80004005":
+      return Number(httpStatus) >= 400;
+    default:
+      return false;
+  }
 }
 
 export class TabNetworkRing {
@@ -832,6 +864,10 @@ export class TabNavigationTracker {
     this.started = true;
   }
 
+  get targetUrl() {
+    return this.redirects.at(-1) || this.requestedUrl;
+  }
+
   _shouldIgnoreAboutBlank(url) {
     return this.requestedUrl && this.requestedUrl !== "about:blank" && String(url ?? "") === "about:blank";
   }
@@ -941,6 +977,9 @@ export class TabNavigationTracker {
   }
 
   buildResult({ fallbackUrl = "", fallbackTitle = "", timedOut = false } = {}) {
+    if (!this.finalUrl && this._shouldIgnoreAboutBlank(fallbackUrl)) {
+      fallbackUrl = this.targetUrl;
+    }
     let outcome = "loaded";
     if (this.blocked) {
       outcome = "blocked";

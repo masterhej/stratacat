@@ -29,6 +29,7 @@ import {
   TabNetworkRing,
   extractUrlOrigin,
   formatBlockAttribution,
+  isNonFatalNavigationError,
   nsResultName,
 } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 import {
@@ -251,13 +252,24 @@ export class BrandAgentTabController {
         QueryInterface: typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function"
           ? ChromeUtils.generateQI(["nsIWebProgressListener", "nsISupportsWeakReference"])
           : function() { return this; },
-        onLocationChange(webProgress, request, location) {
+        onLocationChange(webProgress, request, location, flags = 0) {
           if (!webProgress?.isTopLevel) {
             return;
           }
           const spec = location?.spec ?? browser.currentURI?.spec ?? "";
           record.url = spec || record.url;
-          record.activeNavigation?.noteCommit(spec);
+          const tracker = record.activeNavigation;
+          if (!tracker) {
+            return;
+          }
+          const errorPageFlag = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener
+            ? Ci.nsIWebProgressListener.LOCATION_CHANGE_ERROR_PAGE
+            : 0x2;
+          if ((flags & errorPageFlag) && !tracker.blocked && !tracker.netError && Number(tracker.httpStatus) >= 400) {
+            tracker.noteLoad(spec, browser.contentTitle ?? record.tab?.label ?? "");
+            return;
+          }
+          tracker.noteCommit(spec);
         },
         onStateChange(webProgress, request, stateFlags, status) {
           if (!webProgress?.isTopLevel) {
@@ -296,8 +308,14 @@ export class BrandAgentTabController {
           const currentTitle = browser.contentTitle ?? record.tab?.label ?? "";
           if (!isSuccessNsResult(status)) {
             const errorName = nsResultName(status);
-            if (errorName && errorName !== "NS_BINDING_ABORTED" && !record.activeNavigation?.blocked) {
-              record.activeNavigation?.noteNetError(errorName);
+            const tracker = record.activeNavigation;
+            if (tracker && errorName && !tracker.blocked) {
+              // The channel can have a status before the HTTP observer sees it.
+              let httpStatus = tracker.httpStatus;
+              try { httpStatus = request?.responseStatus || httpStatus; } catch {}
+              if (!isNonFatalNavigationError(errorName, httpStatus)) {
+                tracker.noteNetError(errorName);
+              }
             }
             return;
           }
@@ -808,14 +826,24 @@ export class BrandAgentTabController {
           idleTimer = this._setTimer(check, waitMore);
         }
       };
-      const signalResult = (outcome, payloadKey, payload) => ({
-        ...tracker.buildResult({
-          fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
-          fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
-        }),
-        outcome,
-        [payloadKey]: payload,
-      });
+      const signalResult = (outcome, payloadKey, payload) => {
+        let fallbackUrl = browser?.currentURI?.spec ?? record.url ?? "";
+        if (outcome === "prompt_blocked") {
+          const challengeUrl = payload?.type === "http_auth" && record.pendingAuthChallenge?.url;
+          const target = tracker.targetUrl;
+          const stale = fallbackUrl === "about:blank" || (!tracker.committed && fallbackUrl !== target);
+          fallbackUrl = payload?.url || challengeUrl || (stale && target) || fallbackUrl;
+        }
+        return {
+          ...tracker.buildResult({
+            fallbackUrl,
+            fallbackTitle: outcome === "prompt_blocked" && !tracker.committed
+              ? "" : browser?.contentTitle ?? record.tab?.label ?? "",
+          }),
+          outcome,
+          [payloadKey]: payload,
+        };
+      };
       const onDialog = dialog => finish(signalResult("dialog_opened", "dialog", dialog));
       const onPromptBlocked = prompt => finish(signalResult("prompt_blocked", "prompt", prompt));
       const onCancel = reason => {
@@ -906,6 +934,13 @@ export class BrandAgentTabController {
     }
     this._notifyStatus();
     const navResult = await waitPromise;
+    if (navResult.outcome === "blocked" && navResult.blocked) {
+      navResult.blocked_reason = navResult.blocked.reason ?? "origin_not_allowed";
+      navResult.blocked_stage = navResult.blocked.stage ?? "redirect";
+      if (navResult.blocked.url) {
+        navResult.url = navResult.blocked.url;
+      }
+    }
     return {
       ...this.registry.serializeTab(record),
       ...navResult,

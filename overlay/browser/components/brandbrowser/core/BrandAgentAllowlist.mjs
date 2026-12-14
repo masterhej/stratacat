@@ -436,6 +436,35 @@ export function isDomAccessAllowed(value, policy = {}, now = Date.now()) {
   return isNavigationAllowed(value, policy, now);
 }
 
+/**
+ * Permit Gecko's system-triggered internal HTTP error page (empty-body 4xx/5xx)
+ * ONLY when triggered by the system principal for a top-level failed HTTP(S) URL
+ * that itself satisfies the session navigation allowlist.
+ */
+export function isAllowedSystemErrorPage(value, policy = {}, info = null, now = Date.now()) {
+  if (!info?.triggeringPrincipal?.isSystemPrincipal) {
+    return false;
+  }
+  const raw = String(value ?? "");
+  if (!/^about:neterror\?/iu.test(raw)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(raw);
+    const errType = parsed.searchParams.get("e");
+    if (errType !== "httpErrorPage" && errType !== "serverError") {
+      return false;
+    }
+    const failedUrl = parsed.searchParams.get("u") ?? "";
+    if (!/^https?:\/\//iu.test(failedUrl)) {
+      return false;
+    }
+    return isNavigationAllowed(failedUrl, policy, now);
+  } catch {
+    return false;
+  }
+}
+
 function ruleCoversRule(parent, child) {
   if (!parent || !child) {
     return false;

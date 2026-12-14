@@ -8,6 +8,7 @@ import { BrandAgentRegistry } from "resource:///modules/brandbrowser/agent/Brand
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import {
   intersectOriginPolicies,
+  isAllowedSystemErrorPage,
   isDomAccessAllowed,
   isNavigationAllowed,
   isSubframeAllowed,
@@ -440,9 +441,12 @@ export class BrandAgentPolicyEnforcer {
     const record = found?.session === session ? found.record : null;
     const policy = this.policyForTab(session, record);
     const spec = uri?.spec ?? String(uri ?? "");
-    return subdocument
-      ? isSubframeAllowed(spec, policy, this._now())
-      : isNavigationAllowed(spec, policy, this._now());
+    const now = this._now();
+    if (subdocument) {
+      return isSubframeAllowed(spec, policy, now);
+    }
+    return isNavigationAllowed(spec, policy, now) ||
+      isAllowedSystemErrorPage(spec, policy, info, now);
   }
 
   _mayLoadDocument(uri, info) {

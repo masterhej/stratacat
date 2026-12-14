@@ -474,6 +474,7 @@ bindDelegates(BrandAgentManager, policyEnforcer, [
   "shouldLoad", "shouldProcess", "asyncOnChannelRedirect", "isWindowAuthorized", ["_mayLoadDocument", "mayLoadDocument"],
 ]);
 bindDelegates(BrandAgentManager, registry, [
+  "isExpiredSessionToken", "isExpiredSessionId", "expiredTokenMatchesSession",
   "isContextLeased", "sessionForToken", "getLiveOverview", "getTabAgentState", "getTabAgentHolder", ["_tab", "getTabRecord"],
 ]);
 bindDelegates(BrandAgentManager, tabController, [

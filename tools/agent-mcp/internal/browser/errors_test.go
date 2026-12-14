@@ -124,3 +124,93 @@ func TestScrubSensitiveJSONEscapedPrefixAndValidStructure(t *testing.T) {
 		t.Fatalf("ScrubSensitiveJSON failed to scrub string TOTP: %v", decoded["totp_text"])
 	}
 }
+
+func TestScrubSensitiveShortSecretsExactMatchOnly(t *testing.T) {
+	secrets := []string{"a", "ab", "abc", "acme"}
+	payload, err := json.Marshal(map[string]any{
+		"outcome":     "done",
+		"tab_id":      "tab-1",
+		"url":         "https://example.test/a/ab/abc?x=a",
+		"filled":      "value a ab abc",
+		"error":       "problem a ab abc",
+		"message":     "message with abc and acme-secret",
+		"exact_one":   "a",
+		"exact_two":   "ab",
+		"exact_three": "abc",
+		"acme_key":    "key acme_key",
+		"nested": map[string]any{
+			"a":   "a",
+			"key": "abc acme",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scrubbed := ScrubSensitiveJSON(payload, secrets...)
+	if !json.Valid(scrubbed) {
+		t.Fatalf("ScrubSensitiveJSON produced invalid JSON: %s", scrubbed)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(scrubbed, &decoded); err != nil {
+		t.Fatalf("decode scrubbed JSON: %v", err)
+	}
+	for _, key := range []string{"outcome", "tab_id", "url", "filled", "error", "message", "acme_key"} {
+		if _, ok := decoded[key]; !ok {
+			t.Fatalf("JSON object key %q was not preserved: %s", key, scrubbed)
+		}
+	}
+	if decoded["url"] != "https://example.test/a/ab/abc?x=a" {
+		t.Fatalf("short secrets garbled URL: %v", decoded["url"])
+	}
+	if decoded["filled"] != "value a ab abc" {
+		t.Fatalf("short secrets garbled filled value: %v", decoded["filled"])
+	}
+	if decoded["error"] != "problem a ab abc" {
+		t.Fatalf("short secrets garbled error value: %v", decoded["error"])
+	}
+	if decoded["exact_one"] != "[redacted]" || decoded["exact_two"] != "[redacted]" || decoded["exact_three"] != "[redacted]" {
+		t.Fatalf("exact short secret values were not redacted: %+v", decoded)
+	}
+	if decoded["message"] != "message with abc and [redacted]-secret" {
+		t.Fatalf("long secret was not substring scrubbed: %v", decoded["message"])
+	}
+	if decoded["acme_key"] != "key [redacted]_key" {
+		t.Fatalf("long secret substring inside a string value was not scrubbed: %v", decoded["acme_key"])
+	}
+	nested, ok := decoded["nested"].(map[string]any)
+	if !ok {
+		t.Fatalf("nested object missing or invalid: %+v", decoded["nested"])
+	}
+	if nested["a"] != "[redacted]" {
+		t.Fatalf("exact nested short secret was not redacted: %+v", nested)
+	}
+	if nested["key"] != "abc [redacted]" {
+		t.Fatalf("nested long secret was not substring scrubbed: %+v", nested)
+	}
+
+	for _, secret := range []string{"a", "ab", "abc"} {
+		if got := ScrubSensitiveText(secret, secret); got != "[redacted]" {
+			t.Fatalf("exact text for %q = %q, want [redacted]", secret, got)
+		}
+		embedded := "value " + secret + " suffix"
+		if got := ScrubSensitiveText(embedded, secret); got != embedded {
+			t.Fatalf("short secret %q garbled embedded text: %q", secret, got)
+		}
+	}
+	if got := ScrubSensitiveText("value acme suffix", "acme"); got != "value [redacted] suffix" {
+		t.Fatalf("long secret text was not substring scrubbed: %q", got)
+	}
+	malformed := ScrubSensitiveJSON(json.RawMessage(`{"ok":true} trailing-secret-99`), "trailing-secret-99")
+	if !json.Valid(malformed) || strings.Contains(string(malformed), "trailing-secret-99") || string(malformed) != `"[redacted]"` {
+		t.Fatalf("ScrubSensitiveJSON leaked trailing secret or emitted invalid JSON: %s", malformed)
+	}
+	malformedShort := ScrubSensitiveJSON(json.RawMessage(`{"msg":"abc"} junk`), "abc")
+	if !json.Valid(malformedShort) || strings.Contains(string(malformedShort), "abc") || string(malformedShort) != `"[redacted]"` {
+		t.Fatalf("ScrubSensitiveJSON leaked short secret in malformed JSON: %s", malformedShort)
+	}
+	malformedEscaped := ScrubSensitiveJSON(json.RawMessage(`{"msg":"a\"b\\c\nd"} junk`), "a\"b\\c\nd")
+	if !json.Valid(malformedEscaped) || strings.Contains(string(malformedEscaped), `a\"b`) || string(malformedEscaped) != `"[redacted]"` {
+		t.Fatalf("ScrubSensitiveJSON leaked JSON-escaped secret in malformed JSON: %s", malformedEscaped)
+	}
+}

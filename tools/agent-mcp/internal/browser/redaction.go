@@ -8,6 +8,7 @@ import (
 )
 
 const redactedSecret = "[redacted]"
+const minSubstringSecretLen = 4
 
 // RedactTokenFieldsJSON removes every object member whose key contains
 // "token" (case insensitive) from a JSON payload. Numbers are decoded with
@@ -119,15 +120,13 @@ func sortedSecrets(secrets []string) []string {
 
 // ScrubSensitiveText replaces exact secret values embedded in a text payload,
 // longest secrets first so shorter substrings cannot leak longer suffixes.
+// Secrets shorter than minSubstringSecretLen redact only exact whole-payload matches.
 func ScrubSensitiveText(text string, secrets ...string) string {
-	for _, secret := range sortedSecrets(secrets) {
-		text = strings.ReplaceAll(text, secret, redactedSecret)
-	}
-	return text
+	return scrubWithOrdered(text, sortedSecrets(secrets))
 }
 
 // ScrubSensitiveJSON scrubs exact secret values inside decoded JSON string
-// values and object keys (preserving json.Number, booleans, and nulls so
+// values while preserving object keys, json.Number, booleans, and nulls so
 // numeric TOTP codes or short usernames cannot corrupt JSON structure or miss
 // JSON-escaped characters such as quotes, backslashes, newlines, or < > &).
 func ScrubSensitiveJSON(raw json.RawMessage, secrets ...string) json.RawMessage {
@@ -141,13 +140,10 @@ func ScrubSensitiveJSON(raw json.RawMessage, secrets ...string) json.RawMessage 
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
-	if err := decoder.Decode(&value); err != nil {
-		// Ensure returned json.RawMessage is still valid JSON if input was malformed.
-		scrubbed, marshalErr := json.Marshal(scrubWithOrdered(string(raw), ordered))
-		if marshalErr != nil {
-			return raw
-		}
-		return json.RawMessage(scrubbed)
+	if !json.Valid(raw) || decoder.Decode(&value) != nil {
+		// Fail closed on malformed JSON so trailing bytes, JSON-escaped secrets,
+		// or exact short secret values cannot bypass structured redaction.
+		return json.RawMessage(`"` + redactedSecret + `"`)
 	}
 	scrubbed, changed := scrubJSONValue(value, ordered)
 	if !changed {
@@ -162,6 +158,12 @@ func ScrubSensitiveJSON(raw json.RawMessage, secrets ...string) json.RawMessage 
 
 func scrubWithOrdered(text string, ordered []string) string {
 	for _, secret := range ordered {
+		if len(secret) < minSubstringSecretLen {
+			if text == secret {
+				text = redactedSecret
+			}
+			continue
+		}
 		text = strings.ReplaceAll(text, secret, redactedSecret)
 	}
 	return text
@@ -176,12 +178,11 @@ func scrubJSONValue(value any, ordered []string) (any, bool) {
 		changed := false
 		out := make(map[string]any, len(typed))
 		for key, child := range typed {
-			nextKey := scrubWithOrdered(key, ordered)
 			nextChild, childChanged := scrubJSONValue(child, ordered)
-			if nextKey != key || childChanged {
+			if childChanged {
 				changed = true
 			}
-			out[nextKey] = nextChild
+			out[key] = nextChild
 		}
 		if !changed {
 			return typed, false

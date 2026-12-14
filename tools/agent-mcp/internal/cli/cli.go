@@ -30,6 +30,7 @@ type options struct {
 	cacheKey                    string
 	envSession                  bool
 	compact, noCache, showToken bool
+	explicitToken               bool
 }
 
 func (o *options) flags(fs *flag.FlagSet) {
@@ -44,6 +45,17 @@ func (o *options) flags(fs *flag.FlagSet) {
 	fs.BoolVar(&o.compact, "json", o.compact, "Print compact JSON")
 	fs.BoolVar(&o.noCache, "no-cache", o.noCache, "Skip the persistent CLI session handle")
 	fs.BoolVar(&o.showToken, "show-token", o.showToken, "Show the session token in session start output")
+}
+
+func applyOptionFlagVisits(fs *flag.FlagSet, o *options) {
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "session":
+			o.envSession = false
+		case "token":
+			o.explicitToken = true
+		}
+	})
 }
 
 func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) int {
@@ -61,7 +73,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	structured.Hint = browser.ScrubSensitiveText(structured.Hint, seenTokens...)
 	if len(structured.Data) != 0 {
 		redacted := browser.RedactTokenFieldsJSON(structured.Data)
-		structured.Data = json.RawMessage(browser.ScrubSensitiveText(string(redacted), seenTokens...))
+		structured.Data = browser.ScrubSensitiveJSON(redacted, seenTokens...)
 	}
 	if jsonRequested(args) {
 		_ = printJSON(stderr, struct {
@@ -171,11 +183,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		}
 		return usageOrInvalidParams(err)
 	}
-	global.Visit(func(f *flag.Flag) {
-		if f.Name == "session" {
-			o.envSession = false
-		}
-	})
+	applyOptionFlagVisits(global, &o)
 	rememberToken(o.session.Token)
 	args = global.Args()
 	if len(args) == 0 {
@@ -419,11 +427,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		}
 		return usageOrInvalidParams(err)
 	}
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "session" {
-			o.envSession = false
-		}
-	})
+	applyOptionFlagVisits(fs, &o)
 	return runCommand(ctx, o, tool, params, output, out, stderr, seenTokens)
 }
 
@@ -704,6 +708,16 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 	ctx, cancel := browser.PrepareCall(ctx, tool.Method, params)
 	defer cancel()
 	connectToken := o.session.Token
+	if tool.AuthTier == "management" {
+		managementToken, resolveErr := resolveManagementToken(o)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		connectToken = managementToken
+		if seenTokens != nil {
+			*seenTokens = append(*seenTokens, managementToken)
+		}
+	}
 	if tool.Method == "session.attach" {
 		// session.attach authenticates at bootstrap tier so live and crash-recovered sessions can both be reattached.
 		connectToken = ""
@@ -880,6 +894,12 @@ Commands:
 Options: --socket PATH, --socket-dir DIR, --instance NAME, --profile NAME, --brand NAME, --cache-key KEY, --session ID, --token TOKEN, --json, --no-cache, --show-token
 Run a command with --help for its flags.
 `)
+}
+
+func parseFlagsWithOptions(fs *flag.FlagSet, args []string, o *options) error {
+	err := parseFlags(fs, args)
+	applyOptionFlagVisits(fs, o)
+	return err
 }
 
 // parseFlags allows flags before or after positional arguments.

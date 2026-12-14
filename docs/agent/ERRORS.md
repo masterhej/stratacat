@@ -29,6 +29,7 @@
 | `management_disabled` | `-32001` | no | `4` | Start Stratacat with --agent-management or enable stratacat.agent.management.enabled. |
 | `agent_disabled` | `-32001` | no | `3` | Enable Settings -> Tabs and browsing -> AI Agent Runtime, set pref stratacat.agent.enabled=true, pass --agent, or set STRATACAT_ENABLE_AGENT=1. |
 | `session_not_found` | `-32000` | no | `3` | Start a new session with session.start. |
+| `session_expired` | `-32001` | no | `3` | Start a new session with session.start and use its session_id and session_token. |
 | `session_lost` | `-32000` | yes | `3` | Reconnect with session.attach or start a fresh session after browser restart. |
 | `session_exists` | `-32000` | yes | `3` | Pass if_busy='wait' or if_busy='takeover', or raise max_sessions_per_brand. |
 | `session_taken_over` | `-32000` | no | `3` | Another client or the human operator took over this session; start a new session when permitted. |

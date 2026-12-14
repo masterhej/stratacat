@@ -14,6 +14,9 @@ const roots = new Map();
 const rootGuids = new Set();
 const folderGuids = new Set();
 const lastWindowScope = new WeakMap();
+const delayedStartupTopic = "browser-delayed-startup-finished";
+let deferredWindows = new WeakSet();
+let deferredCount = 0;
 // Native Places views need a synchronous answer even while a repair is queued.
 // Keep the parent edges (no URLs or titles) current from Places notifications.
 const parents = new Map();
@@ -169,9 +172,66 @@ function windowScope(win) {
   return uuid ? `${uuid}/${BrandBookmarks.getCachedFolderGuid(uuid) ?? ""}` : "global";
 }
 
+// Reading the lazy gURLBar getter before browser.xhtml creates #urlbar
+// can leave the window without a URL bar for the rest of its lifetime.
+function isWindowReadyForRefresh(win) {
+  if (!win || win.closed || (win.gBrowserInit && !win.gBrowserInit.delayedStartupFinished)) {
+    return false;
+  }
+  const doc = win.document;
+  if (doc?.readyState && doc.readyState !== "complete") {
+    return false;
+  }
+  return typeof doc?.getElementById !== "function" || !!doc.getElementById("urlbar");
+}
+
+function deferRefresh(win) {
+  if (!win || win.closed || shuttingDown || deferredWindows.has(win)) {
+    return;
+  }
+  deferredWindows.add(win);
+  if (++deferredCount === 1) {
+    Services.obs.addObserver(onDelayedStartup, delayedStartupTopic);
+  }
+  // A window may close before delayed startup runs.
+  win.addEventListener?.("unload", onDeferredUnload, { once: true });
+}
+
+function onDeferredUnload(event) {
+  cancelDeferredRefresh(event.currentTarget);
+}
+
+function cancelDeferredRefresh(win) {
+  if (deferredWindows.delete(win)) {
+    win.removeEventListener?.("unload", onDeferredUnload);
+    if (--deferredCount === 0) {
+      Services.obs.removeObserver(onDelayedStartup, delayedStartupTopic);
+    }
+  }
+}
+
+function onDelayedStartup(win) {
+  if (!deferredWindows.has(win)) {
+    return;
+  }
+  if (shuttingDown || win.closed) {
+    cancelDeferredRefresh(win);
+    return;
+  }
+  try {
+    refreshWindow(win);
+  } catch (error) {
+    console.error(error);
+  }
+}
+
 function refreshViews(force = false) {
   for (const win of Services.wm.getEnumerator("navigator:browser")) {
-    if (!win.closed && (force || windowScope(win) !== lastWindowScope.get(win))) {
+    if (!isWindowReadyForRefresh(win)) {
+      deferRefresh(win);
+      continue;
+    }
+    if (force || windowScope(win) !== lastWindowScope.get(win)) {
       try {
         refreshWindow(win);
       } catch (error) {
@@ -249,6 +309,10 @@ function placesChanged(changes) {
 }
 
 function refreshWindow(win) {
+  if (!isWindowReadyForRefresh(win)) {
+    return;
+  }
+  cancelDeferredRefresh(win);
   const scope = windowScope(win);
   if (lastWindowScope.has(win)) {
     win.gURLBar?.controller?.cancelQuery();
@@ -609,7 +673,7 @@ export const BrandBookmarks = {
   },
 
   async onBrandSwitched(win, uuid) {
-    if (win.closed || this.getActiveBrandUuidForWindow(win) !== uuid) {
+    if (!isWindowReadyForRefresh(win) || this.getActiveBrandUuidForWindow(win) !== uuid) {
       return;
     }
     if (lastWindowScope.get(win) !== windowScope(win)) {
@@ -617,7 +681,7 @@ export const BrandBookmarks = {
     }
     if (uuid && !this.getCachedFolderGuid(uuid) && !BrandCatalog.isDeletionPendingCached(uuid)) {
       await this.ensureBrandFolder(uuid);
-      if (!win.closed && this.getActiveBrandUuidForWindow(win) === uuid) {
+      if (isWindowReadyForRefresh(win) && this.getActiveBrandUuidForWindow(win) === uuid) {
         refreshWindow(win);
       }
     }
@@ -625,6 +689,16 @@ export const BrandBookmarks = {
 
   async shutdown() {
     this.cancelBrowserPlacesWait();
+    if (deferredCount) {
+      Services.obs.removeObserver(onDelayedStartup, delayedStartupTopic);
+      for (const win of Services.wm.getEnumerator("navigator:browser")) {
+        if (deferredWindows.has(win)) {
+          win.removeEventListener?.("unload", onDeferredUnload);
+        }
+      }
+      deferredWindows = new WeakSet();
+      deferredCount = 0;
+    }
     await ready?.catch(console.error);
     if (indexed) {
       PlacesUtils.observers.removeListener(events, placesChanged);

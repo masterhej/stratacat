@@ -260,6 +260,7 @@ export class BrandAgentNavigationAndWait {
     if (record.pendingAuthChallenge?.channelKey) {
       tracker.ignoreChannelKey(record.pendingAuthChallenge.channelKey);
     }
+    record.pendingAuthChallenge = null;
     record.activeNavigation = tracker;
     if (record.beforeUnloadOverrideTimer != null) {
       this._untrackTimer(record.beforeUnloadOverrideTimer);

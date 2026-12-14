@@ -489,7 +489,12 @@ export class BrandAgentDialogsAndAuth {
         return;
       }
       const proxy = readPropertyBagBool(subject, "proxy", false);
-      if (!proxy && !record.pendingAuthChallenge && /^https?:\/\//iu.test(currentUrl)) {
+      // An early prompt can precede the 401 channel. Never synthesize a
+      // challenge for the previous document while its replacement is loading.
+      const navigation = record.activeNavigation;
+      const pendingUrl = !navigation?.committed && navigation?.targetUrl;
+      const stale = pendingUrl && pendingUrl !== currentUrl;
+      if (!proxy && !record.pendingAuthChallenge && !stale && /^https?:\/\//iu.test(currentUrl)) {
         try {
           const originAttributes = bc?.originAttributes;
           record.pendingAuthChallenge = {
@@ -505,7 +510,7 @@ export class BrandAgentDialogsAndAuth {
       }
       this.recordBlockedPrompt(session, record, {
         type: "http_auth",
-        origin: record.pendingAuthChallenge?.origin || origin,
+        origin: record.pendingAuthChallenge?.origin || (stale ? extractUrlOrigin(pendingUrl) : origin),
         detail: String(data || (proxy ? "proxy_auth" : "http_auth")),
       });
     }

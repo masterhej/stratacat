@@ -1714,3 +1714,214 @@ func TestSessionAttachArgumentsHelpAndRoundTrip(t *testing.T) {
 		t.Fatalf("methods = %v, want %v", methods, wantMethods)
 	}
 }
+
+func TestManagementTokenPrecedence(t *testing.T) {
+	tmp := t.TempDir()
+	const fileToken = "file-management-token-12345"
+	tokenFile := filepath.Join(tmp, "management.token")
+	if err := os.WriteFile(tokenFile, []byte(fileToken+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("STRATACAT_SESSION_TOKEN", "ambient-session-token")
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", "")
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", tokenFile)
+	got, err := resolveManagementToken(options{session: browser.SessionHandle{Token: "ambient-session-token"}})
+	if err != nil || got != fileToken {
+		t.Fatalf("ambient session token precedence = %q, %v; want file token", got, err)
+	}
+
+	const envToken = "env-management-token-12345"
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", envToken)
+	got, err = resolveManagementToken(options{session: browser.SessionHandle{Token: "ambient-session-token"}})
+	if err != nil || got != envToken {
+		t.Fatalf("management env precedence = %q, %v; want env token", got, err)
+	}
+
+	const explicitToken = "explicit-management-token-12345"
+	got, err = resolveManagementToken(options{
+		session:       browser.SessionHandle{Token: explicitToken},
+		explicitToken: true,
+	})
+	if err != nil || got != explicitToken {
+		t.Fatalf("explicit token precedence = %q, %v; want explicit token", got, err)
+	}
+}
+
+func TestManagementRunCommandsUseTokenFileAndScrubOutput(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "ambient-session-token")
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", "")
+
+	const mgmtTok = "file-management-token-abcdef123456"
+	tmp := t.TempDir()
+	tokenFile := filepath.Join(tmp, "management.token")
+	if err := os.WriteFile(tokenFile, []byte(mgmtTok+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", tokenFile)
+
+	var mu sync.Mutex
+	var authTokens []string
+	var methods []string
+	socket := testserver.Start(t, runtimeDir, "mgmtcli", "mgmtprof", func(r testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		methods = append(methods, r.Method)
+		switch r.Method {
+		case "auth":
+			tok := r.String("token")
+			authTokens = append(authTokens, tok)
+			if tok != mgmtTok {
+				return nil, &protocol.Error{Code: -32001, Message: "bad management token"}
+			}
+			return map[string]bool{"ok": true}, nil
+		case "handoff.complete":
+			if r.String("handoff_id") == "ho-error" {
+				data := json.RawMessage(`{"agent_code":"internal_error","data":{"echo":"` + mgmtTok + `"}}`)
+				return nil, &protocol.Error{Code: -32000, Message: "handoff failed with " + mgmtTok, Data: data}
+			}
+			return map[string]any{"ok": true, "status": "returned", "echo": mgmtTok}, nil
+		case "session.force_stop":
+			if r.String("target_session_id") != "sess-target" {
+				return nil, &protocol.Error{Code: -32602, Message: "wrong target session"}
+			}
+			return map[string]any{"ok": true, "echo": mgmtTok}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	runCLI := func(args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), args, strings.NewReader(""), &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+
+	code, stdout, stderr := runCLI("--socket", socket, "--json", "handoff", "complete", "ho-1")
+	if code != 0 {
+		t.Fatalf("handoff complete exit %d: %s", code, stderr)
+	}
+	if strings.Contains(stdout, mgmtTok) {
+		t.Fatalf("handoff complete leaked management token in stdout: %s", stdout)
+	}
+	if !strings.Contains(stdout, "[redacted]") {
+		t.Fatalf("handoff complete did not scrub echoed management token: %s", stdout)
+	}
+
+	code, _, stderr = runCLI("--socket", socket, "--json", "handoff", "complete", "ho-error")
+	if code == 0 {
+		t.Fatal("expected handoff complete RPC failure")
+	}
+	if strings.Contains(stderr, mgmtTok) {
+		t.Fatalf("handoff complete leaked management token in stderr: %s", stderr)
+	}
+	if !strings.Contains(stderr, "[redacted]") {
+		t.Fatalf("handoff complete stderr was not scrubbed: %s", stderr)
+	}
+	var errorEnvelope struct {
+		Error struct {
+			Message string          `json:"message"`
+			Data    json.RawMessage `json:"data"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(stderr), &errorEnvelope); err != nil {
+		t.Fatalf("JSON error output is invalid after scrubbing: %v (%s)", err, stderr)
+	}
+	if strings.Contains(errorEnvelope.Error.Message, mgmtTok) {
+		t.Fatalf("structured error message leaked token: %q", errorEnvelope.Error.Message)
+	}
+	var errorData map[string]string
+	if err := json.Unmarshal(errorEnvelope.Error.Data, &errorData); err != nil {
+		t.Fatalf("structured error data is invalid JSON after scrubbing: %v (%s)", err, errorEnvelope.Error.Data)
+	}
+	if errorData["echo"] != "[redacted]" {
+		t.Fatalf("structured error data echo = %q, want [redacted]", errorData["echo"])
+	}
+
+	code, stdout, stderr = runCLI("--socket", socket, "--json", "session", "force-stop", "sess-target")
+	if code != 0 {
+		t.Fatalf("session force-stop exit %d: %s", code, stderr)
+	}
+	if strings.Contains(stdout, mgmtTok) {
+		t.Fatalf("session force-stop leaked management token in stdout: %s", stdout)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(authTokens) != 3 {
+		t.Fatalf("auth token count = %d, want 3; methods = %v", len(authTokens), methods)
+	}
+	for _, tok := range authTokens {
+		if tok != mgmtTok {
+			t.Fatalf("management command authenticated with %q, want token file value; tokens=%v", tok, authTokens)
+		}
+	}
+	for _, want := range []string{"handoff.complete", "session.force_stop"} {
+		found := false
+		for _, method := range methods {
+			found = found || method == want
+		}
+		if !found {
+			t.Fatalf("missing method %q in %v", want, methods)
+		}
+	}
+}
+
+func TestManagementRunCommandsRejectUnsafeTokenFiles(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "ambient-session-token")
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", "")
+
+	var mu sync.Mutex
+	serverHits := 0
+	socket := testserver.Start(t, runtimeDir, "mgmtsec", "mgmtsecprof", func(r testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		serverHits++
+		mu.Unlock()
+		return map[string]bool{"ok": true}, nil
+	})
+
+	tmp := t.TempDir()
+	secureFile := filepath.Join(tmp, "management.token")
+	if err := os.WriteFile(secureFile, []byte("file-management-token-abcdef123456\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	reject := func(path string) {
+		t.Helper()
+		t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", path)
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"--socket", socket, "--json", "handoff", "complete", "ho-1"}, strings.NewReader(""), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected token file %s to be rejected", path)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		insecureFile := filepath.Join(tmp, "insecure.token")
+		if err := os.WriteFile(insecureFile, []byte("file-management-token-abcdef123456\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(insecureFile, 0644); err != nil {
+			t.Fatal(err)
+		}
+		reject(insecureFile)
+	}
+
+	symlinkFile := filepath.Join(tmp, "management-link")
+	if err := os.Symlink(secureFile, symlinkFile); err != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatalf("create symlink: %v", err)
+		}
+	} else {
+		reject(symlinkFile)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if serverHits != 0 {
+		t.Fatalf("unsafe management token files reached server %d times", serverHits)
+	}
+}

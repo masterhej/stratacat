@@ -90,12 +90,8 @@ function runningHeadless() {
   return environmentFlag("MOZ_HEADLESS");
 }
 
-function disableBrowserBackupWhenUnattended(branch) {
-  if (!runningHeadless() &&
-      !environmentFlag("STRATACAT_ENABLE_AGENT") &&
-      !environmentFlag("BRANDBROWSER_ENABLE_AGENT")) {
-    return;
-  }
+// firefox.js can override branding defaults before browser glue starts.
+function disableBrowserBackupByDefault(branch) {
   for (const pref of [
     "browser.backup.enabled",
     "browser.backup.archive.enabled",
@@ -131,7 +127,7 @@ export const BrandBrowserGlue = {
     if (!Services.prefs.prefIsLocked("stratacat.agent.enabled")) {
       branch.setBoolPref("stratacat.agent.enabled", false);
     }
-    disableBrowserBackupWhenUnattended(branch);
+    disableBrowserBackupByDefault(branch);
     for (const [name, value] of Object.entries(IMMUTABLE_LOCKS)) {
       if (name === "xpinstall.signatures.required" && Cu.isInAutomation) {
         continue;

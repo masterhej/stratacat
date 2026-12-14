@@ -71,6 +71,13 @@ function constantTimeTokenMatch(supplied, expected) {
   }
 }
 
+function sessionExpiredError() {
+  const error = new Error("Agent session has expired");
+  error.rpcCode = -32001;
+  error.agentCode = "session_expired";
+  return error;
+}
+
 function randomToken() {
   return Array.from(crypto.getRandomValues(new Uint8Array(32)),
     byte => byte.toString(16).padStart(2, "0")).join("");
@@ -324,6 +331,9 @@ class AgentClientConnection {
     let targetBrandAllowed = true;
     if (this.authenticated && params.session_token != null && method !== "session.attach") {
       const tokenSession = BrandAgentManager.sessionForToken(params.session_token);
+      if (!tokenSession && BrandAgentManager.expiredTokenMatchesSession?.(params.session_id, params.session_token)) {
+        throw sessionExpiredError();
+      }
       if (!tokenSession || typeof params.session_id !== "string" || tokenSession.id !== params.session_id) {
         const error = new Error("Invalid per-session token");
         error.rpcCode = -32001;
@@ -438,6 +448,8 @@ class AgentClientConnection {
           sendEvent: event => this.send({ jsonrpc: "2.0", method: "agent.event", params: event }),
         });
         matched = true;
+      } else if (BrandAgentManager.isExpiredSessionToken?.(token)) {
+        throw sessionExpiredError();
       } else {
         const acl = this.server.matchClientAclTokenSync?.(token) ?? null;
         if (acl) {

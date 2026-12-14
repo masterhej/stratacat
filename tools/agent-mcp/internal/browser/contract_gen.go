@@ -5,7 +5,7 @@ import "encoding/json"
 
 const (
 	ProtocolVersion = "1.2"
-	ServerVersion   = "1.2.1"
+	ServerVersion   = "1.2.2"
 )
 
 type ToolAnnotations struct {
@@ -2157,6 +2157,14 @@ var ErrorCatalog = map[string]ErrorMeta{
 		CLIExit:     3,
 		Hint:        "Start a new session with session.start.",
 		Description: "Referenced session_id does not exist or has already ended.",
+	},
+	"session_expired": {
+		Code:        "session_expired",
+		RPCCode:     -32001,
+		Retryable:   false,
+		CLIExit:     3,
+		Hint:        "Start a new session with session.start and use its session_id and session_token.",
+		Description: "The session reached its idle timeout or maximum lifetime.",
 	},
 	"session_lost": {
 		Code:        "session_lost",

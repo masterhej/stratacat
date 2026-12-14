@@ -748,8 +748,21 @@ export class BrandAgentSessionService {
   async attachSession({ session_id, session_token } = {}, meta = {}) {
     const sid = String(session_id ?? "");
     const existing = this.registry.getSession(sid);
+    if (existing && !this.registry.isTerminalSession(existing) && existing.expiresAt <= this._now()) {
+      this.expireSession(sid).catch(() => {});
+    }
     if (!existing || this.registry.isTerminalSession(existing)) {
+      if (existing?.status === "expired" || existing?.stopReason === "expired") {
+        this.registry.recordExpiredSession(existing);
+      }
       const recovered = this.registry.recoveredSessions.get(sid);
+      if (recovered && Number(recovered.expiresAt) <= this._now()) {
+        this.registry.recordExpiredSession(recovered);
+        this.registry.recoveredSessions.delete(sid);
+      }
+      if (this.registry.expiredTokenMatchesSession(sid, session_token)) {
+        throw agentError("session_expired", "Agent session has expired", { rpcCode: -32001 });
+      }
       if (recovered && Number(recovered.expiresAt) > this._now()) {
         const providedHash = sha256HexString(String(session_token ?? ""));
         if (!constantTimeEqual(recovered.tokenHash, providedHash)) {
@@ -796,13 +809,20 @@ export class BrandAgentSessionService {
             }
             return { ok: true, recovered: false, ...this.sessionStatus(sid) };
           }
-          throw agentError("session_not_found", "Unknown or expired agent session");
+          if (this.registry.expiredTokenMatchesSession(sid, session_token)) {
+            throw agentError("session_expired", "Agent session has expired", { rpcCode: -32001 });
+          }
+          throw agentError("session_not_found", "Unknown agent session");
         }
         brandRecord = this._validateBrandForSession(brandRecord.uuid, meta, { lostOnUnavailable: true });
         assertCapacity();
 
         this.registry.recoveredSessions.delete(sid);
         const now = this._now();
+        if (Number(recovered.expiresAt) <= now) {
+          this.registry.recordExpiredSession(recovered);
+          throw agentError("session_expired", "Agent session has expired", { rpcCode: -32001 });
+        }
         const savedPatterns = Array.isArray(recovered.requestedOriginPatterns) && recovered.requestedOriginPatterns.length
           ? recovered.requestedOriginPatterns
           : recovered.requestedNarrowOrigins && Array.isArray(recovered.allowedOrigins) && recovered.allowedOrigins.length
@@ -868,7 +888,7 @@ export class BrandAgentSessionService {
           ...this.sessionStatus(sid),
         };
       }
-      throw agentError("session_not_found", "Unknown or expired agent session");
+      throw agentError("session_not_found", "Unknown agent session");
     }
 
     if (!constantTimeEqual(existing.token, session_token)) {
@@ -886,10 +906,7 @@ export class BrandAgentSessionService {
         });
       }
     }
-    if (existing.expiresAt <= this._now()) {
-      this.expireSession(existing.id).catch(() => {});
-      throw agentError("session_not_found", "Agent session has expired");
-    }
+    this.requireSession(sid);
     this.bindConnectionToSession(existing.id, meta.connectionId ?? null, { sendEvent: meta.sendEvent });
     this.touchSession(existing);
     return {
@@ -901,14 +918,11 @@ export class BrandAgentSessionService {
 
   requireSession(sessionId) {
     const session = this.registry.getSession(sessionId);
-    if (!session || this.registry.isTerminalSession(session)) {
-      throw agentError("session_not_found", "Unknown or expired agent session");
-    }
-    if (numberOrZero(session.expiresAt) <= this._now()) {
+    if (session && !this.registry.isTerminalSession(session) && numberOrZero(session.expiresAt) <= this._now()) {
       this.expireSession(session.id).catch(() => {});
-      throw agentError("session_not_found", "Unknown or expired agent session");
+      throw agentError("session_expired", "Agent session has expired", { rpcCode: -32001 });
     }
-    return session;
+    return this.registry.requireSession(sessionId);
   }
 
   touchSession(session) {
@@ -1205,7 +1219,8 @@ export class BrandAgentSessionService {
     if (!session || this.registry.isTerminalSession(session)) {
       return { ok: true };
     }
-    return this.stopSessionRecord(session, { keepTabs: "handed_off", reason: "expired" });
+    this.registry.recordExpiredSession(session);
+    return this.stopSessionRecord(session, { keepTabs: "handed_off", reason: "expired", finalStatus: "expired" });
   }
 
   stopSessionRecord(session, options = {}) {
@@ -1407,7 +1422,9 @@ export class BrandAgentSessionService {
       const parsed = JSON.parse(new TextDecoder("utf-8").decode(raw));
       const now = this._now();
       for (const entry of parsed?.sessions ?? []) {
-        if (entry?.id && entry.tokenHash && entry.brandUuid && Number(entry.expiresAt) > now) {
+        if (entry?.id && entry.tokenHash && Number(entry.expiresAt) <= now) {
+          this.registry.recordExpiredSession(entry);
+        } else if (entry?.id && entry.tokenHash && entry.brandUuid && Number(entry.expiresAt) > now) {
           this.registry.recoveredSessions.set(String(entry.id), entry);
         }
       }

@@ -12,6 +12,7 @@ import {
   classifyResourceType,
   formatBlockAttribution,
   httpAuthTarget,
+  isNonFatalNavigationError,
   nsResultName,
   parseWwwAuthenticate,
 } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
@@ -577,17 +578,27 @@ export class BrandAgentNetworkObserver {
     } catch {}
     const nsStatus = channel.status ?? 0;
     const netError = !isSuccessNsResult(nsStatus) ? nsResultName(nsStatus) : null;
-    record.network?.recordFinished({ key, status, bytes, netError });
     const hasTrackedNav = this._docChannelTracker.has(key);
     const trackedNav = hasTrackedNav ? this._docChannelTracker.get(key) : undefined;
     if (hasTrackedNav) {
       this._docChannelTracker.delete(key);
     }
-    if (numberOrZero(info?.externalContentPolicyType) === TYPE_DOCUMENT && netError &&
-        netError !== "NS_BINDING_ABORTED" && netError !== "NS_ERROR_ABORT" &&
-        !record.activeNavigation?.blocked &&
-        (!hasTrackedNav || trackedNav === record.activeNavigation)) {
-      record.activeNavigation?.noteNetError(netError);
+    const isDoc = numberOrZero(info?.externalContentPolicyType) === TYPE_DOCUMENT;
+    const tracker = isDoc && (!hasTrackedNav || trackedNav === record.activeNavigation)
+      ? record.activeNavigation : null;
+    const effectiveStatus = status || tracker?.httpStatus || 0;
+    const isTransition = netError === "NS_BINDING_REDIRECTED" ||
+      ((netError === "NS_ERROR_NET_EMPTY_RESPONSE" || netError === "NS_ERROR_NET_ERROR_RESPONSE") &&
+        effectiveStatus >= 400);
+    record.network?.recordFinished({ key, status, bytes, netError: isTransition ? null : netError });
+    if (!tracker) {
+      return;
+    }
+    if (status > 0 && tracker.httpStatus == null) {
+      tracker.noteResponseStatus(status);
+    }
+    if (netError && !tracker.blocked && !isNonFatalNavigationError(netError, effectiveStatus)) {
+      tracker.noteNetError(netError);
     }
   }
 

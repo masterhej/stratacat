@@ -1,4 +1,4 @@
-# Stratacat 1.2.1 - pinned upstream Mozilla Firefox ESR baseline (CYBER FRACTURE)
+# Stratacat 1.2.2 - pinned upstream Mozilla Firefox ESR baseline (CYBER FRACTURE)
 UPSTREAM_PRODUCT=firefox
 UPSTREAM_VERSION=153.9.0esr
 UPSTREAM_TAG=FIREFOX_153_9_0esr_RELEASE

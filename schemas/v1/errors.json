@@ -106,6 +106,14 @@
       "description": "Referenced session_id does not exist or has already ended."
     },
     {
+      "code": "session_expired",
+      "rpc_code": -32001,
+      "retryable": false,
+      "cli_exit": 3,
+      "hint": "Start a new session with session.start and use its session_id and session_token.",
+      "description": "The session reached its idle timeout or maximum lifetime."
+    },
+    {
       "code": "session_lost",
       "rpc_code": -32000,
       "retryable": true,

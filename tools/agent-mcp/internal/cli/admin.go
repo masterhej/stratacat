@@ -17,7 +17,7 @@ import (
 )
 
 func resolveManagementToken(o options) (string, error) {
-	if o.session.Token != "" {
+	if o.explicitToken && o.session.Token != "" {
 		return o.session.Token, nil
 	}
 	if tok := os.Getenv("STRATACAT_MANAGEMENT_TOKEN"); tok != "" {
@@ -125,7 +125,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		networkJSON := fs.String("network", "", "JSON object for network route")
 		localeJSON := fs.String("locale", "", "JSON object for locale defaults")
 		privacyJSON := fs.String("privacy", "", "JSON object for privacy settings")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -176,7 +176,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		fileLong := fs.String("file", "", "Path to declarative brands YAML or JSON file")
 		prune := fs.Bool("prune", false, "Delete existing non-default brands absent from the file")
 		dryRun := fs.Bool("dry-run", false, "Report create/update/delete decisions without changing brands")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -205,7 +205,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 	case "update":
 		patchRaw := fs.String("patch", "", "JSON patch object")
 		fromFile := fs.String("from-file", "", "Path to JSON patch file")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -241,7 +241,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 	case "clone":
 		copyCookies := fs.Bool("copy-cookies", false, "Copy container cookies into the cloned brand")
 		ackRaw := fs.String("provenance-ack", "", "JSON provenance_ack object when copying VPN cookies")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -262,7 +262,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 
 	case "delete":
 		confirm := fs.String("confirm", "", "Exact brand name confirmation")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -281,7 +281,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		destPath := fs.String("path", "", "Destination archive path (0600)")
 		include := fs.String("include", "config", "Comma-separated sections: config,cookies,storage")
 		origins := fs.String("origins", "", "Comma-separated origins for storage export")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -306,7 +306,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		srcPath := fs.String("path", "", "Source archive path")
 		rename := fs.String("rename", "", "Optional replacement brand name")
 		ackRaw := fs.String("provenance-ack", "", "Optional JSON provenance_ack object")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -334,7 +334,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 
 	case "policy add-origin", "policy remove-origin":
 		list := fs.String("list", "navigate_allow", "Allowlist: navigate_allow or frame_allow")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -355,7 +355,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		destPath := fs.String("path", "", "Destination file path (0600)")
 		format := fs.String("format", "json", "Format: json or netscape")
 		domains := fs.String("domains", "", "Optional comma-separated domain globs")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -380,7 +380,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		overwrite := fs.Bool("overwrite", false, "Overwrite existing matching cookies")
 		persist := fs.Bool("persist-session-cookies", false, "Convert session cookies to persistent cookies")
 		ackRaw := fs.String("provenance-ack", "", "Optional JSON provenance_ack object")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -412,7 +412,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 	case "storage export":
 		destPath := fs.String("path", "", "Destination file path (0600)")
 		origins := fs.String("origins", "", "Comma-separated HTTPS origins")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -434,7 +434,7 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		srcPath := fs.String("path", "", "Source storage JSON file")
 		overwrite := fs.Bool("overwrite", false, "Overwrite existing keys")
 		ackRaw := fs.String("provenance-ack", "", "Optional JSON provenance_ack object")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -623,7 +623,7 @@ func runCatalogCommand(ctx context.Context, sub string, args []string, o options
 	switch sub {
 	case "backup":
 		destPath := fs.String("path", "", "Optional destination backup SQLite path")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -636,7 +636,7 @@ func runCatalogCommand(ctx context.Context, sub string, args []string, o options
 		return callManagementRPC(ctx, o, "catalog.backup", params, out, seenTokens)
 	case "restore":
 		srcPath := fs.String("path", "", "Source SQLite backup file path")
-		if err := parseFlags(fs, args); err != nil {
+		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
 			}
@@ -671,7 +671,7 @@ func runAuditCommand(ctx context.Context, sub string, args []string, o options, 
 	clientName := fs.String("client", "", "Filter by client name")
 	since := fs.String("since", "", "Filter ISO-8601 start timestamp")
 	limit := fs.Int("limit", 100, "Maximum entries to return")
-	if err := parseFlags(fs, args); err != nil {
+	if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printHelp()
 		}

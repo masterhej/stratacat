@@ -2,7 +2,7 @@
 // Do not edit directly. Run: node scripts/gen-agent-contract.mjs
 
 export const CONTRACT_PROTOCOL_VERSION = "1.2";
-export const CONTRACT_SERVER_VERSION = "1.2.1";
+export const CONTRACT_SERVER_VERSION = "1.2.2";
 
 export const CONTRACT_RPC_METHODS = Object.freeze([
   "audit.query",
@@ -3495,6 +3495,14 @@ export const CONTRACT_ERROR_CATALOG = Object.freeze({
     "cli_exit": 3,
     "hint": "Start a new session with session.start.",
     "description": "Referenced session_id does not exist or has already ended."
+  },
+  "session_expired": {
+    "code": "session_expired",
+    "rpc_code": -32001,
+    "retryable": false,
+    "cli_exit": 3,
+    "hint": "Start a new session with session.start and use its session_id and session_token.",
+    "description": "The session reached its idle timeout or maximum lifetime."
   },
   "session_lost": {
     "code": "session_lost",
