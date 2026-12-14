@@ -1,0 +1,71 @@
+name: Security Scans & Patch Integrity
+
+on:
+  schedule:
+    - cron: '45 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scans
+  cancel-in-progress: true
+
+jobs:
+  osv-and-govulncheck:
+    name: OSV-Scanner & govulncheck
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Run govulncheck on Go modules
+        run: |
+          go version
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck -C tools/vpn-bridge ./...
+          govulncheck -C tools/agent-mcp ./...
+
+      - name: Run OSV-Scanner
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        with:
+          scan-args: |-
+            --recursive
+            ./tools
+
+  upstream-patch-check:
+    name: Zero-Fuzz Upstream Patch Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore cached Firefox ESR download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/downloads
+          key: esr-tarball-${{ hashFiles('upstream.lock') }}
+
+      - name: Fetch & verify pinned Firefox ESR tarball
+        run: |
+          set -euo pipefail
+          source upstream.lock
+          mkdir -p build/downloads
+          if [[ ! -f "build/downloads/$UPSTREAM_TARBALL" ]]; then
+            curl --fail --location --silent --show-error --retry 3 -o "build/downloads/$UPSTREAM_TARBALL.part" "$UPSTREAM_URL"
+            echo "$UPSTREAM_SHA256  build/downloads/$UPSTREAM_TARBALL.part" | sha256sum -c -
+            mv -f "build/downloads/$UPSTREAM_TARBALL.part" "build/downloads/$UPSTREAM_TARBALL"
+          fi
+
+      - name: Verify full patch series applies cleanly at fuzz=0
+        run: ./scripts/apply-patches.sh --check

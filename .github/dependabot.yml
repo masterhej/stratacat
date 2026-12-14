@@ -3,7 +3,7 @@ updates:
   - package-ecosystem: gomod
     directory: /tools/vpn-bridge
     schedule:
-      interval: daily
+      interval: weekly
     groups:
       security-updates:
         applies-to: security-updates
@@ -18,7 +18,7 @@ updates:
   - package-ecosystem: gomod
     directory: /tools/agent-mcp
     schedule:
-      interval: daily
+      interval: weekly
     groups:
       security-updates:
         applies-to: security-updates

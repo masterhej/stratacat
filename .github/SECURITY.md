@@ -14,10 +14,10 @@ CYBER FRACTURE provides security fixes for the following Stratacat release line.
 
 Stratacat tracks upstream browser vulnerabilities continuously through a tiered zero-trust automation pipeline:
 
-- **Day-0 Firefox ESR releases (Tier 1 — Cryptographically Verified):** Polled every 6 hours from Mozilla `product-details` and verified offline against Mozilla's pinned Release Engineering PGP key (`config/mozilla-release.asc`, primary fingerprint `14F2 6682 D091 6CDD 81E3 7B6D 61B7 B526 D98F 0353`) before opening an update pull request with MFSA CVE summaries, automatic pruning of upstreamed `patches/backports/`, and a zero-fuzz `apply-patches.sh --check` run.
+- **Day-0 Firefox ESR releases (Tier 1: Cryptographically Verified):** Polled daily from Mozilla `product-details` and verified offline against Mozilla's pinned Release Engineering PGP key (`config/mozilla-release.asc`, primary fingerprint `14F2 6682 D091 6CDD 81E3 7B6D 61B7 B526 D98F 0353`) before opening an update pull request with MFSA CVE summaries, automatic pruning of upstreamed `patches/backports/`, and a zero-fuzz `apply-patches.sh --check` run.
 - **Bundled extensions (Tier 1 — Signed AMO):** `uBlock Origin` and `LocalCDN` updates are verified via Mozilla AMO API v5 (`https://addons.mozilla.org` + SHA-256) and opened as reviewed PRs.
 - **Out-of-band Rapid-Release CVEs & downstream forks (Tier 2 — Zero-Trust Triage):** Daily harvesters watch Mozilla Rapid-Release advisories (`mozilla/foundation-security-advisories`), Tor BaseBrowser, Konform Browser, LibreWolf, and Mullvad Browser. Third-party fork patches are **never** auto-merged; only official `critical`/`high` commits fetched directly from `mozilla-firefox/firefox` that apply cleanly at `--fuzz=0` may stage Draft PRs for human review.
-- **Dependency updates:** Dependabot monitors Go module and GitHub Actions dependencies for security updates.
+- **Dependency & patch integrity scans:** Dependabot monitors Go module and GitHub Actions dependencies weekly, and a weekly workflow runs `OSV-Scanner`, `govulncheck` (on current stable Go), and zero-fuzz `apply-patches.sh --check` verification.
 
 ## Reporting a vulnerability
 
