@@ -90,14 +90,18 @@ type InlineSecret struct {
 	SeedEnv     string   `json:"seed_env,omitempty"`
 	Argv        []string `json:"argv,omitempty"`
 	Origins     []string `json:"origins,omitempty"`
+	Length      int      `json:"length,omitempty"`
+	Rotate      bool     `json:"rotate,omitempty"`
+	Username    string   `json:"username,omitempty"`
 }
 
 // Broker resolves credentials from operator-configured local sources without
 // exposing secret values to the LLM. Command execution is exact-argv only and
 // never involves a shell.
 type Broker struct {
-	ConfigPath       string
-	SecretDirs       []string
+	ConfigPath         string
+	GeneratedVaultPath string
+	SecretDirs         []string
 	KeePassXCBin     string
 	KeePassXCDB      string
 	EnvAllowlist     []string
@@ -123,8 +127,9 @@ func DefaultBroker() *Broker {
 		bin = "keepassxc-cli"
 	}
 	return &Broker{
-		ConfigPath:       DefaultConfigPath(),
-		SecretDirs:       dirs,
+		ConfigPath:         DefaultConfigPath(),
+		GeneratedVaultPath: DefaultGeneratedVaultPath(),
+		SecretDirs:         dirs,
 		KeePassXCBin:     bin,
 		KeePassXCDB:      strings.TrimSpace(os.Getenv("STRATACAT_KEEPASSXC_DB")),
 		EnvAllowlist:     commaList(os.Getenv("STRATACAT_SECRET_ENV_ALLOW")),
@@ -416,6 +421,11 @@ func (b *Broker) ResolveInline(ctx context.Context, secret InlineSecret, field, 
 			return "", &Error{Code: "invalid_params", Message: "inline secret field must be password, username, or totp"}
 		}
 	}
+	src := strings.ToLower(strings.TrimSpace(secret.Source))
+	if src == "generate" {
+		val, _, err := b.ResolveGenerated(secret, requestedField, targetOrigin)
+		return val, err
+	}
 	// Inline origins are fail-closed: absent or mismatched origins are always
 	// secret_origin_mismatch, and this check precedes all secret backend access.
 	if len(secret.Origins) == 0 || !MatchOrigin(targetOrigin, secret.Origins) {
@@ -438,7 +448,7 @@ func (b *Broker) ResolveInline(ctx context.Context, secret InlineSecret, field, 
 		Argv:          append([]string(nil), secret.Argv...),
 		TOTPSecretEnv: secret.SeedEnv,
 	}
-	switch strings.ToLower(strings.TrimSpace(secret.Source)) {
+	switch src {
 	case "env":
 		return b.resolveInlineEnv(secret, requestedField)
 	case "file":
@@ -1077,6 +1087,35 @@ func normalizedBrandKey(value string) string {
 		}
 	}
 	return out.String()
+}
+
+// normalizeOrigin canonicalizes an http/https origin string into
+// "scheme://host" or "scheme://host:port" (omitting default ports 80/443),
+// returning "" if raw is not a valid bare http/https origin.
+func normalizeOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return ""
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := u.Port()
+	if port != "" && ((scheme == "https" && port == "443") || (scheme == "http" && port == "80")) {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
 }
 
 // MatchOrigin validates targetOrigin against operator-configured allowed_origins.

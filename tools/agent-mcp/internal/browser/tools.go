@@ -22,7 +22,7 @@ type Schema struct {
 	Type                 string              `json:"type"`
 	Properties           map[string]Property `json:"properties"`
 	Required             []string            `json:"required,omitempty"`
-	AdditionalProperties bool                `json:"additionalProperties"`
+	AdditionalProperties bool                `json:"additionalProperties,omitempty"`
 }
 
 type Tool struct {
@@ -41,6 +41,43 @@ type Tool struct {
 
 // Tools is the single generated MCP surface described by schemas/v1.
 var Tools = GeneratedTools
+
+var coreToolSet = map[string]bool{
+	"list_brands":           true,
+	"session_start":         true,
+	"session_stop":          true,
+	"open_tab":              true,
+	"list_tabs":             true,
+	"close_tab":             true,
+	"navigate":              true,
+	"observe":               true,
+	"extract":               true,
+	"snapshot":              true,
+	"find":                  true,
+	"click":                 true,
+	"batch_actions":         true,
+	"fill_secret":           true,
+	"upload_file":           true,
+	"wait_for":              true,
+	"handle_dialog":         true,
+	"request_human_handoff": true,
+	"handoff_wait":          true,
+	"screenshot":            true,
+}
+
+// ToolsForToolset returns the exposed tool list for "all" (default) or "core".
+func ToolsForToolset(toolset string) []Tool {
+	if toolset != "core" {
+		return Tools
+	}
+	out := make([]Tool, 0, len(coreToolSet))
+	for _, t := range Tools {
+		if coreToolSet[t.Name] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 // Short aliases keep callers using either canonical or abbreviated names working
 // while tools/list exposes only the canonical generated names.

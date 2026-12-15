@@ -19,6 +19,19 @@ import { BrandAgentManager } from "resource:///modules/brandbrowser/BrandAgentMa
 const DEFAULT_MAX_NODES = 400;
 const SNAPSHOT_DIFF_CACHE_LIMIT = 4;
 const snapshotTextEncoder = new TextEncoder();
+const refCountersByTopBC = new WeakMap();
+
+function refCountersFor(topBC, fallback) {
+  if (topBC && typeof topBC === "object") {
+    let counters = refCountersByTopBC.get(topBC);
+    if (!counters) {
+      counters = { nextElementIndex: 1, nextFrameIndex: 1 };
+      refCountersByTopBC.set(topBC, counters);
+    }
+    return counters;
+  }
+  return fallback;
+}
 
 function appendLimited(target, items, limit) {
   if (Array.isArray(items) && target.length < limit) {
@@ -200,6 +213,11 @@ export class BrandAgentParent extends JSWindowActorParent {
     this._lastSnapshotHash = "";
     this._lastSnapshotGen = 0;
     this._snapshotCache = new Map();
+    this._fallbackRefCounters = { nextElementIndex: 1, nextFrameIndex: 1 };
+  }
+
+  _refCounters() {
+    return refCountersFor(this.topBrowsingContext, this._fallbackRefCounters);
   }
 
   get topBrowsingContext() {
@@ -227,9 +245,10 @@ export class BrandAgentParent extends JSWindowActorParent {
   }
 
 
-  _describeBlockedFrame(childContext, descriptor = null) {
+  _describeBlockedFrame(childContext, descriptor = null, { reason = null, hint = null } = {}) {
     const global = childContext?.currentWindowGlobal;
-    const spec = global?.documentURI?.spec || descriptor?.src || "";
+    const docSpec = global?.documentURI?.spec || "";
+    const spec = (docSpec && docSpec !== "about:blank") ? docSpec : (descriptor?.src || descriptor?.hostSrc || docSpec || "");
     const sandboxed = spec === "about:srcdoc" && global?.documentPrincipal?.isNullPrincipal;
     let origin = sandboxed ? "null" : "opaque";
     let sanitizedUrl = null;
@@ -246,13 +265,45 @@ export class BrandAgentParent extends JSWindowActorParent {
         }
       }
     } catch {}
+    const effectiveReason = reason ?? (sandboxed ? "sandboxed_srcdoc" : "origin_not_allowed");
+    const effectiveHint = hint ?? (effectiveReason === "frame_not_allowed"
+      ? "Add origin to frame_allow and navigate_allow via brand policy."
+      : "Add origin to navigate_allow via brand policy (frame_allow permits rendering only).");
     return {
-      ref: descriptor?.ref ?? "",
+      ref: descriptor?.ref ?? descriptor?.hostRef ?? "",
       origin,
-      reason: sandboxed ? "sandboxed_srcdoc" : "origin_not_allowed",
-      hint: "Add origin to navigate_allow via brand policy (frame_allow permits rendering only).",
+      reason: effectiveReason,
+      hint: effectiveHint,
       sanitizedUrl,
     };
+  }
+
+  _blockedSubframePolicy(childContext, hostSrc, hasSrcdoc = false) {
+    if (hasSrcdoc || !/^https?:\/\//iu.test(String(hostSrc ?? ""))) {
+      return null;
+    }
+    const docSpec = String(childContext?.currentWindowGlobal?.documentURI?.spec ?? "");
+    if (docSpec && docSpec !== "about:blank" && !docSpec.startsWith("about:neterror")) {
+      return null;
+    }
+    if (typeof BrandAgentManager.isSubframeUrlAllowed !== "function") {
+      return null;
+    }
+    const policy = BrandAgentManager.isSubframeUrlAllowed(this.manager, hostSrc);
+    if (!policy) return null;
+    if (!policy.renderAllowed) {
+      return {
+        reason: "frame_not_allowed",
+        hint: "Add origin to frame_allow and navigate_allow via brand policy.",
+      };
+    }
+    if (!policy.domAllowed) {
+      return {
+        reason: "origin_not_allowed",
+        hint: "Add origin to navigate_allow via brand policy (frame_allow permits rendering only).",
+      };
+    }
+    return null;
   }
 
   /**
@@ -286,7 +337,12 @@ export class BrandAgentParent extends JSWindowActorParent {
       });
     }
     const seenContexts = new Set([rootBC]);
-    let nextFrameIndex = Math.max(1, ...Array.from(seed.keys()).map(k => Number(k) + 1));
+    const refCounters = this._refCounters();
+    let nextFrameIndex = Math.max(
+      refCounters.nextFrameIndex,
+      1,
+      ...Array.from(seed.keys()).map(k => Number(k) + 1),
+    );
 
     const visit = async (bc, parentIdx, parentActor) => {
       for (const child of Array.from(bc?.children ?? [])) {
@@ -304,20 +360,57 @@ export class BrandAgentParent extends JSWindowActorParent {
         }
         if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
           if (blockedOut || blockedSrcsOut) {
-            const { sanitizedUrl, ...entry } = this._describeBlockedFrame(child);
+            let descriptor = null;
+            const docSpec = String(child.currentWindowGlobal?.documentURI?.spec ?? "");
+            if (!docSpec || docSpec === "about:blank") {
+              try {
+                const parentInfo = frames.get(parentIdx);
+                const bound = await parentActor._query("BindFrameElement", {
+                  browsingContextId: child.id ?? 0,
+                  frameIndex: parentIdx,
+                  expectedSnapshotGen: parentInfo?.snapshotGen ?? snapshotGen,
+                  firstElementIndex: 1,
+                  leaseEpoch,
+                });
+                if (bound?.outcome === "ready") {
+                  descriptor = bound;
+                }
+              } catch {}
+            }
+            const policyOverride = descriptor
+              ? this._blockedSubframePolicy(child, descriptor.hostSrc, descriptor.hasSrcdoc)
+              : null;
+            const { sanitizedUrl, ...entry } = this._describeBlockedFrame(child, descriptor, policyOverride ?? {});
             if (blockedOut && blockedOut.length < 16) blockedOut.push(entry);
             if (sanitizedUrl) blockedSrcsOut?.push(sanitizedUrl);
           }
           continue;
         }
         let frameIndex = null;
+        let reusedFrameIndex = null;
         for (const [idx, info] of seed.entries()) {
           if (info.browsingContext === child && info.actor === childActor && info.hostRef &&
               (!info.innerWindowId || info.innerWindowId === child.currentWindowGlobal?.innerWindowId)) {
-            frames.set(idx, info);
-            frameIndex = idx;
+            const seedBlocked = this._blockedSubframePolicy(child, info.hostSrc, info.hasSrcdoc);
+            if (seedBlocked) {
+              if (blockedOut || blockedSrcsOut) {
+                const { sanitizedUrl, ...entry } = this._describeBlockedFrame(child, info, seedBlocked);
+                if (blockedOut && blockedOut.length < 16) blockedOut.push(entry);
+                if (sanitizedUrl) blockedSrcsOut?.push(sanitizedUrl);
+              }
+              frameIndex = -1;
+              break;
+            }
+            reusedFrameIndex = idx;
+            if (!leaseEpoch || !info.leaseEpoch || info.leaseEpoch === leaseEpoch) {
+              frames.set(idx, info);
+              frameIndex = idx;
+            }
             break;
           }
+        }
+        if (frameIndex === -1) {
+          continue;
         }
         if (frameIndex == null) {
           const parentInfo = frames.get(parentIdx);
@@ -339,7 +432,21 @@ export class BrandAgentParent extends JSWindowActorParent {
           if (bound?.outcome !== "ready" || !bound.hostRef) {
             continue;
           }
-          frameIndex = nextFrameIndex++;
+          // When AgentContentPolicy rejects an unauthorized cross-origin iframe,
+          // Gecko keeps the frame at about:blank with the parent's principal.
+          // Detect that via the host iframe's src so blocked frames are always
+          // reported and never falsely counted in frames.ok.
+          const blockedPolicy = this._blockedSubframePolicy(child, bound.hostSrc, bound.hasSrcdoc);
+          if (blockedPolicy) {
+            if (blockedOut || blockedSrcsOut) {
+              const { sanitizedUrl, ...entry } = this._describeBlockedFrame(child, bound, blockedPolicy);
+              if (blockedOut && blockedOut.length < 16) blockedOut.push(entry);
+              if (sanitizedUrl) blockedSrcsOut?.push(sanitizedUrl);
+            }
+            continue;
+          }
+          frameIndex = reusedFrameIndex ?? nextFrameIndex++;
+          refCounters.nextFrameIndex = Math.max(refCounters.nextFrameIndex, frameIndex + 1, nextFrameIndex);
           const parentOffset = parentInfo?.rootOffset ?? { x: 0, y: 0 };
           frames.set(frameIndex, {
             frameIndex,
@@ -348,7 +455,10 @@ export class BrandAgentParent extends JSWindowActorParent {
             browsingContextId: child.id ?? 0,
             parentFrameIndex: parentIdx,
             snapshotGen,
+            leaseEpoch,
             hostRef: bound.hostRef,
+            hostSrc: bound.hostSrc ?? "",
+            hasSrcdoc: Boolean(bound.hasSrcdoc),
             rootOffset: {
               x: parentOffset.x + numberOrZero(bound.box?.x ?? bound.box?.left),
               y: parentOffset.y + numberOrZero(bound.box?.y ?? bound.box?.top),
@@ -361,13 +471,17 @@ export class BrandAgentParent extends JSWindowActorParent {
       }
     };
     await visit(rootBC, 0, this);
+    refCounters.nextFrameIndex = Math.max(refCounters.nextFrameIndex, nextFrameIndex);
     return new ImmutableFrameMap(frames);
   }
 
   _adoptDiscoveredFrames(discovered) {
     for (const [idx, info] of discovered?.entries?.() ?? []) {
       const existing = this._frames.get(idx);
-      if (existing && (idx === 0 || (existing.snapshotGen ?? 0) >= (info?.snapshotGen ?? 0))) {
+      if (existing && (idx === 0 || (
+        (existing.snapshotGen ?? 0) >= (info?.snapshotGen ?? 0) &&
+        (existing.leaseEpoch ?? 0) >= (info?.leaseEpoch ?? 0)
+      ))) {
         continue;
       }
       this._frames.set(idx, { ...info, rootOffset: { ...(info.rootOffset ?? { x: 0, y: 0 }) } });
@@ -414,7 +528,23 @@ export class BrandAgentParent extends JSWindowActorParent {
           !BrandAgentManager.isWindowAuthorized(this.manager)) {
         return { outcome: "lease_revoked", detail: "Document is outside this lease" };
       }
-      return await this.sendQuery(`BrandAgent:${command}`, { ...args, jobOwnerId: this.agentJobOwnerId });
+      const counters = this._refCounters();
+      const payload = {
+        ...args,
+        jobOwnerId: this.agentJobOwnerId,
+        ...(handoffReadOk ? {} : { minElementIndex: counters.nextElementIndex }),
+      };
+      const response = await this.sendQuery(`BrandAgent:${command}`, payload);
+      if (response && typeof response === "object" && Object.hasOwn(response, "_nextElementIndex")) {
+        const nextIdx = Number(response._nextElementIndex);
+        if (Number.isSafeInteger(nextIdx) && nextIdx > counters.nextElementIndex) {
+          counters.nextElementIndex = nextIdx;
+        }
+        const cleaned = { ...response };
+        delete cleaned._nextElementIndex;
+        return cleaned;
+      }
+      return response;
     } catch (ex) {
       if (isExpectedActorLookupError(ex)) {
         return { outcome: args.ref || args.scope_ref ? "stale_ref" : "navigated", detail: ex?.message ?? String(ex) };
@@ -625,7 +755,7 @@ export class BrandAgentParent extends JSWindowActorParent {
     return annotations;
   }
 
-  _collectTree(snapshotGen, frames, interactiveOnly, maxNodes, scopeFrame = null, scopeRef = null, leaseEpoch = 0) {
+  async _collectTree(snapshotGen, frames, interactiveOnly, maxNodes, scopeFrame = null, scopeRef = null, leaseEpoch = 0) {
     const budget = Number.isSafeInteger(maxNodes)
       ? Math.max(0, Math.min(maxNodes, 3000))
       : DEFAULT_MAX_NODES;
@@ -645,8 +775,11 @@ export class BrandAgentParent extends JSWindowActorParent {
       frames.set(parent.frameIndex, parent);
       ancestor = parent;
     }
+    const refCounters = this._refCounters();
     const frameIndex = scopeFrame?.frameIndex ?? 0;
-    return (scopeFrame?.actor ?? this)._collectSnapshotFrame({
+    const nextFrameStart = Math.max(frameIndex + 1, refCounters.nextFrameIndex);
+    const snapshotCounter = { nextFrameIndex: nextFrameStart, remaining: traversalBudget, previousGen: this._lastSnapshotGen };
+    const collected = await (scopeFrame?.actor ?? this)._collectSnapshotFrame({
       frameIndex,
       scopeFrame,
       scopeRef,
@@ -657,9 +790,11 @@ export class BrandAgentParent extends JSWindowActorParent {
       clip: null,
       interactiveOnly,
       details: { blockers: [], hidden_controls: [], blocked_frames: [] },
-      counter: { nextFrameIndex: frameIndex + 1, remaining: traversalBudget, previousGen: this._lastSnapshotGen },
+      counter: snapshotCounter,
       frames,
     });
+    refCounters.nextFrameIndex = Math.max(refCounters.nextFrameIndex, snapshotCounter.nextFrameIndex);
+    return collected;
   }
 
   async _collectSnapshotFrame({
@@ -759,9 +894,12 @@ export class BrandAgentParent extends JSWindowActorParent {
           throw ex;
         }
       }
-      if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
+      const blockedPolicy = descriptor
+        ? this._blockedSubframePolicy(childContext, descriptor.src, descriptor.src === "about:srcdoc")
+        : null;
+      if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager) || blockedPolicy) {
         if (details.blocked_frames.length < 16) {
-          const { sanitizedUrl, ...entry } = this._describeBlockedFrame(childContext, descriptor);
+          const { sanitizedUrl, ...entry } = this._describeBlockedFrame(childContext, descriptor, blockedPolicy ?? {});
           details.blocked_frames.push(entry);
         }
         truncated = true;
@@ -921,6 +1059,7 @@ export class BrandAgentParent extends JSWindowActorParent {
     if (action === "scroll" && params.ref == null && params.x == null && params.y == null) {
       localParams.useViewportCenter = true;
     }
+    let preparedInnerWindowId = 0;
     if (mouseActions.has(action)) {
       const prepareArgs = action == "drag"
         ? { ref: params.from_ref ?? null, x: params.from_x, y: params.from_y, expectedSnapshotGen: context.snapshotGen ?? 0, leaseEpoch: context.leaseEpoch ?? 0 }
@@ -929,6 +1068,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       if (prepared.outcome != "ready") {
         return prepared;
       }
+      preparedInnerWindowId = numberOrZero(prepared.inner_window_id);
       const chain = await this._verifyAncestorHitChain(frameInfo, prepared.x, prepared.y, context.leaseEpoch ?? 0);
       if (chain.outcome != "ready") {
         return chain;
@@ -971,6 +1111,13 @@ export class BrandAgentParent extends JSWindowActorParent {
     }
     const result = await targetActor._query(command, localParams);
     if (result?.outcome == "stale_ref") {
+      // If PrepareTarget succeeded and the click/action triggered immediate navigation
+      // that tore down the actor mid-reply, treat the completed action as done so
+      // effects capture the navigation instead of misreporting stale_ref.
+      const currentInner = numberOrZero(frameInfo?.browsingContext?.currentWindowGlobal?.innerWindowId);
+      if (preparedInnerWindowId && currentInner && currentInner !== preparedInnerWindowId) {
+        return { outcome: "done", detail: "" };
+      }
       return { outcome: "stale_ref" };
     }
     return result ?? { outcome: "input_failed", detail: "no response from content actor" };
@@ -1144,11 +1291,7 @@ export class BrandAgentParent extends JSWindowActorParent {
     if (params.scope_ref || effectiveFrames !== "allowed") {
       const frame = params.scope_ref ? this._currentFrame(params.scope_ref) : { actor: this, frameIndex: 0 };
       if (!frame) return { outcome: "stale_ref" };
-      const local = await query(frame, params);
-      if (params.format === "compact" && local.compact_forms != null) {
-        local.forms_compact = local.compact_forms;
-      }
-      return local;
+      return query(frame, params);
     }
 
     const blocked = [];
@@ -1157,6 +1300,8 @@ export class BrandAgentParent extends JSWindowActorParent {
     });
     this._adoptDiscoveredFrames(discovered);
     const textual = mode === "text" || mode === "markdown";
+    const compactForms = mode === "forms" && params.format === "compact";
+    const childParams = compactForms ? { ...params, format: "json" } : params;
     const cursor = params.cursor ?? params.offset ?? 0;
     let remaining = params.max_chars ?? 20000;
     let total = 0;
@@ -1166,7 +1311,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       const separator = textual && merged && total > 0 ? 1 : 0;
       const offset = Math.max(0, cursor - total - separator);
       const local = await query(frame, {
-        ...params, max_chars: Math.max(1, remaining), ...(textual ? { cursor: offset } : {}),
+        ...childParams, max_chars: Math.max(1, remaining), ...(textual ? { cursor: offset } : {}),
       });
       if (local.outcome && local.outcome !== "done") {
         if (!merged || local.outcome === "lease_revoked") return local;
@@ -1230,8 +1375,11 @@ export class BrandAgentParent extends JSWindowActorParent {
       merged.truncated = true;
       merged.next_cursor = merged.next_offset = cursor + (merged[mode]?.length ?? 0);
     }
-    if (params.format === "compact" && merged.forms) {
-      merged.forms_compact = merged.compact_forms = formatCompactForms(merged.forms);
+    if (compactForms && merged.forms) {
+      merged.forms_compact = formatCompactForms(merged.forms);
+      delete merged.forms;
+      delete merged.compact_forms;
+      merged.total_chars = merged.forms_compact.length;
     }
     if (blocked.length) merged.blocked_frames = blocked;
     return merged;
@@ -1502,6 +1650,19 @@ export class BrandAgentParent extends JSWindowActorParent {
 
   collectEffects(params = {}, context = {}) {
     return this._routeEffects("CollectEffects", params, context);
+  }
+
+  async collectNavigationEffects(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch {
+      return { outcome: "lease_revoked" };
+    }
+    return this._query("CollectNavigationEffects", {
+      frameIndex: 0,
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+      leaseEpoch: context.leaseEpoch ?? 0,
+    });
   }
 
   disarmEffects(params = {}, context = {}) {

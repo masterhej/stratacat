@@ -344,17 +344,21 @@
       "session": true,
       "sensitive_fields": ["secret_value"],
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
-      "description": "Fill an input from an operator-configured secret alias or allowlisted local secret source (env, confined file, KeePassXC, TOTP, or opt-in command) without exposing the credential value to the model or logs.",
+      "description": "Fill password/credential inputs from a secret alias, local source, or generated password vault (source='generate') without exposing secrets to the model or logs.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
-        "ref": { "type": "string", "description": "Target input ref.", "examples": ["@e12"] },
+        "ref": { "type": "string", "description": "Target input ref (or use refs for multiple matching fields).", "examples": ["@e12"] },
+        "refs": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 4, "description": "Multiple target input refs to fill with the same credential in one call (e.g. Password and Confirm password)." },
         "secret_ref": { "type": "string", "description": "Operator-configured secret alias from ~/.config/stratacat/secrets.json (e.g. 'acme/yelp').", "examples": ["acme/yelp"] },
         "secret": {
           "type": "object",
-          "description": "Inline local secret source descriptor resolved inside the bot process (requires operator allowlist env configuration).",
+          "description": "Inline local secret source descriptor. Use source='generate' with a name to generate and store a new password in the local mode-0600 vault with zero env setup.",
           "properties": {
-            "source": { "type": "string", "enum": ["env", "file", "keepassxc", "totp", "command"], "description": "Local secret backend." },
-            "name": { "type": "string", "description": "Environment variable name when source='env' (must match STRATACAT_SECRET_ENV_ALLOW)." },
+            "source": { "type": "string", "enum": ["generate", "env", "file", "keepassxc", "totp", "command"], "description": "Local secret backend (use 'generate' for new sign-up passwords)." },
+            "name": { "type": "string", "description": "Credential name for source='generate' (reused across matching fields on the same origin) or env var name for source='env'." },
+            "length": { "type": "integer", "minimum": 12, "maximum": 128, "description": "Generated password length (default 24) when source='generate'." },
+            "rotate": { "type": "boolean", "description": "Force generating a fresh password when source='generate' even if name already exists." },
+            "username": { "type": "string", "description": "Optional account username/email metadata saved alongside a generated password." },
             "path": { "type": "string", "description": "File path under STRATACAT_SECRET_DIRS when source='file'." },
             "field": { "type": "string", "enum": ["password", "username", "totp"], "description": "Field to extract from JSON/KV file or KeePassXC entry." },
             "entry": { "type": "string", "description": "KeePassXC entry path (e.g. 'Stratacat/<brand>/<site>')." },
@@ -364,7 +368,7 @@
             "password_env": { "type": "string", "description": "Optional env var holding KeePassXC database master password." },
             "seed_env": { "type": "string", "description": "Env var holding base32 TOTP seed when source='totp'." },
             "argv": { "type": "array", "items": { "type": "string" }, "description": "Argv vector when source='command' (disabled unless STRATACAT_SECRET_COMMAND_ALLOW explicitly permits executable)." },
-            "origins": { "type": "array", "items": { "type": "string" }, "description": "Allowed target origins for this secret (required unless provided by secrets.json)." }
+            "origins": { "type": "array", "items": { "type": "string" }, "description": "Allowed target origins (required for env/file/keepassxc/totp/command; optional for generate, which binds to the target tab origin)." }
           },
           "required": ["source"]
         },
@@ -374,13 +378,19 @@
         "expected_origin": { "type": "string", "internal": true, "description": "Internal origin assertion verified atomically before filling." },
         "secret_value": { "type": "string", "internal": true, "description": "Internal resolved credential value supplied only by the local secret broker (redacted everywhere)." }
       },
-      "required": ["tab_id", "ref"],
+      "required": ["tab_id"],
       "outputSchema": {
         "type": "object",
         "properties": {
           "outcome": { "type": "string" },
           "length": { "type": "integer" },
-          "field_type": { "type": "string" }
+          "field_type": { "type": "string" },
+          "filled": { "type": "integer" },
+          "generated": { "type": "boolean" },
+          "created": { "type": "boolean" },
+          "secret_name": { "type": "string" },
+          "origin": { "type": "string" },
+          "vault_path": { "type": "string" }
         }
       }
     },

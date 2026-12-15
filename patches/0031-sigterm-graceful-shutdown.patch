@@ -1,20 +1,36 @@
 diff --git a/widget/gtk/nsAppShell.cpp b/widget/gtk/nsAppShell.cpp
-index e4d645a..2ebe8c3 100644
+index e4d645a..f682532 100644
 --- a/widget/gtk/nsAppShell.cpp
 +++ b/widget/gtk/nsAppShell.cpp
-@@ -64,6 +64,8 @@ LazyLogModule gWidgetCompositorLog("WidgetCompositor");
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include <sys/types.h>
++#include <signal.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
+@@ -21,7 +22,9 @@
+ #include "mozilla/StaticPrefs_widget.h"
+ #include "mozilla/WidgetUtils.h"
+ #include "nsIPowerManagerService.h"
++#include "nsIAppStartup.h"
+ #include "nsIObserverService.h"
++#include "nsServiceManagerUtils.h"
+ #include "mozilla/Preferences.h"
+ #ifdef MOZ_ENABLE_DBUS
+ #  include <gio/gio.h>
+@@ -64,8 +67,22 @@ LazyLogModule gWidgetCompositorLog("WidgetCompositor");
  
  static GPollFunc sPollFunc;
  
 +static bool sTermSignalHandlerRequested = false;
 +static bool sTermSignalHandlerInstalled = false;
++static volatile sig_atomic_t sTermQuitPending = 0;
++static bool sTermQuitInitiated = false;
  nsAppShell* nsAppShell::sAppShell = nullptr;
  
- // Wrapper function to disable hang monitoring while waiting in poll().
-@@ -167,6 +169,13 @@ gboolean nsAppShell::EventProcessorCallback(GIOChannel* source,
- }
- 
- nsAppShell::~nsAppShell() {
++static void RestoreDefaultTermSignalHandler() {
 +  if (sTermSignalHandlerInstalled) {
 +    struct sigaction act = {};
 +    act.sa_handler = SIG_DFL;
@@ -22,10 +38,62 @@ index e4d645a..2ebe8c3 100644
 +    sigaction(SIGTERM, &act, nullptr);
 +    sTermSignalHandlerInstalled = false;
 +  }
++}
++
+ // Wrapper function to disable hang monitoring while waiting in poll().
+ static gint PollWrapper(GPollFD* aUfds, guint aNfsd, gint aTimeout) {
+   if (aTimeout == 0) {
+@@ -150,23 +167,38 @@ gboolean nsAppShell::EventProcessorCallback(GIOChannel* source,
+                                             gpointer data) {
+   nsAppShell* self = static_cast<nsAppShell*>(data);
+ 
+-  unsigned char c;
+-  [[maybe_unused]] ssize_t _ = read(self->mPipeFDs[0], &c, 1);
+-  switch (c) {
+-    case NOTIFY_TOKEN:
+-      self->NativeEventCallback();
+-      break;
+-    case QUIT_TOKEN:
++  unsigned char c = 0;
++  ssize_t n = read(self->mPipeFDs[0], &c, 1);
++  if (n > 0 && c == NOTIFY_TOKEN) {
++    self->NativeEventCallback();
++  }
++  if ((n > 0 && c == QUIT_TOKEN) || sTermQuitPending) {
++    sTermQuitPending = 0;
++    bool initiatedQuit = false;
++    if (!sTermQuitInitiated) {
++      sTermQuitInitiated = true;
++      if (nsCOMPtr<nsIAppStartup> appStartup =
++              do_GetService("@mozilla.org/toolkit/app-startup;1")) {
++        bool userAllowedQuit = true;
++        nsresult rv = appStartup->Quit(nsIAppStartup::eForceQuit, 0,
++                                       &userAllowedQuit);
++        initiatedQuit = NS_SUCCEEDED(rv) && userAllowedQuit;
++      }
++    }
++    // Restore default SIGTERM handling once graceful shutdown is underway
++    // so a subsequent SIGTERM can terminate immediately if teardown stalls.
++    RestoreDefaultTermSignalHandler();
++    if (!initiatedQuit) {
+       self->Exit();
+-      break;
+-    default:
+-      NS_ASSERTION(false, "wrong token");
+-      break;
++    }
++  } else if (n > 0 && c != NOTIFY_TOKEN) {
++    NS_ASSERTION(false, "wrong token");
+   }
+   return TRUE;
+ }
+ 
+ nsAppShell::~nsAppShell() {
++  RestoreDefaultTermSignalHandler();
    sAppShell = nullptr;
  
  #ifdef MOZ_ENABLE_DBUS
-@@ -424,15 +433,21 @@ void nsAppShell::StopDBusListening() {
+@@ -424,15 +456,22 @@ void nsAppShell::StopDBusListening() {
  
  void nsAppShell::TermSignalHandler(int signo) {
    if (signo != SIGTERM) {
@@ -33,6 +101,7 @@ index e4d645a..2ebe8c3 100644
      return;
    }
 -  sAppShell->ScheduleQuitEvent();
++  sTermQuitPending = 1;
 +  nsAppShell* shell = sAppShell;
 +  if (shell) {
 +    shell->ScheduleQuitEvent();
@@ -51,7 +120,7 @@ index e4d645a..2ebe8c3 100644
      return;
    }
  
-@@ -443,11 +458,12 @@ void nsAppShell::InstallTermSignalHandler() {
+@@ -443,11 +482,12 @@ void nsAppShell::InstallTermSignalHandler() {
    if (NS_WARN_IF(sigaction(SIGTERM, nullptr, &oldact) != 0)) {
      return;
    }
@@ -67,12 +136,15 @@ index e4d645a..2ebe8c3 100644
  }
  
  nsresult nsAppShell::Init() {
-@@ -558,6 +574,9 @@ nsresult nsAppShell::Init() {
+@@ -558,6 +598,12 @@ nsresult nsAppShell::Init() {
    g_source_unref(source);
  
    sAppShell = this;
 +  if (sTermSignalHandlerRequested) {
 +    InstallTermSignalHandler();
++  }
++  if (sTermQuitPending) {
++    ScheduleQuitEvent();
 +  }
  
    return nsBaseAppShell::Init();

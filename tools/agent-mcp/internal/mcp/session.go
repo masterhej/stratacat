@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,8 +50,13 @@ type session struct {
 	bootConn *client.Client
 	// sessionConn is authenticated with pinnedSessionToken when MCP starts pre-scoped.
 	sessionConn *client.Client
-	stopping    bool
-	closed      bool
+	// mgmtConn is authenticated with STRATACAT_MANAGEMENT_TOKEN[_FILE] when configured.
+	mgmtConn  *client.Client
+	mgmtToken string
+	stopping        bool
+	closed          bool
+	protocolVersion string
+	toolset         string
 
 	eventsBySession   map[string][]bufferedNotification
 	eventSeqBySession map[string]uint64
@@ -430,6 +436,126 @@ func (s *session) connectInternal(ctx context.Context, requireBootstrap bool, pr
 	return conn, !usePinned, nil
 }
 
+func readMCPManagementToken() (string, error) {
+	if tok := strings.TrimSpace(os.Getenv("STRATACAT_MANAGEMENT_TOKEN")); tok != "" {
+		return tok, nil
+	}
+	if tokFile := strings.TrimSpace(os.Getenv("STRATACAT_MANAGEMENT_TOKEN_FILE")); tokFile != "" {
+		info, err := os.Lstat(tokFile)
+		if err != nil {
+			return "", &secrets.Error{Code: "not_found", Message: fmt.Sprintf("read STRATACAT_MANAGEMENT_TOKEN_FILE: %v", err)}
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", &secrets.Error{Code: "symlink_rejected", Message: "refusing symlink management token file"}
+		}
+		if !info.Mode().IsRegular() {
+			return "", &secrets.Error{Code: "invalid_params", Message: "management token file must be a regular file"}
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			return "", &secrets.Error{
+				Code:    "unauthorized_scope",
+				Message: fmt.Sprintf("management token file has insecure permissions %04o (must be 0600)", info.Mode().Perm()),
+			}
+		}
+		b, err := os.ReadFile(tokFile)
+		if err != nil {
+			return "", &secrets.Error{Code: "not_found", Message: fmt.Sprintf("read STRATACAT_MANAGEMENT_TOKEN_FILE: %v", err)}
+		}
+		if tok := strings.TrimSpace(string(b)); tok != "" {
+			return tok, nil
+		}
+	}
+	return "", nil
+}
+
+func (s *session) connectManagement(ctx context.Context) (*client.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tok, err := readMCPManagementToken()
+	if err != nil {
+		return nil, err
+	}
+	if tok == "" {
+		return nil, &secrets.Error{
+			Code:    "unauthorized_scope",
+			Message: "management tool requires STRATACAT_MANAGEMENT_TOKEN or STRATACAT_MANAGEMENT_TOKEN_FILE (with Stratacat launched with --agent-management)",
+		}
+	}
+	s.mu.Lock()
+	if s.closed || s.stopping {
+		s.mu.Unlock()
+		return nil, errors.New("MCP session is shut down")
+	}
+	s.rememberTokenLocked(tok)
+	if connAlive(s.mgmtConn) && s.mgmtToken == tok {
+		c := s.mgmtConn
+		s.mu.Unlock()
+		return c, nil
+	}
+	s.mu.Unlock()
+
+	s.dialMu.Lock()
+	defer s.dialMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed || s.stopping {
+		s.mu.Unlock()
+		return nil, errors.New("MCP session is shut down")
+	}
+	if connAlive(s.mgmtConn) && s.mgmtToken == tok {
+		c := s.mgmtConn
+		s.mu.Unlock()
+		return c, nil
+	}
+	old := s.mgmtConn
+	s.mgmtConn = nil
+	s.mgmtToken = ""
+	target := s.target
+	s.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+
+	conn, err := client.Connect(ctx, target, tok)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.closed || s.stopping {
+		s.mu.Unlock()
+		conn.Close()
+		return nil, errors.New("MCP session is shut down")
+	}
+	s.mgmtConn = conn
+	s.mgmtToken = tok
+	s.mu.Unlock()
+	return conn, nil
+}
+
+func (s *session) setProtocolVersion(v string) {
+	s.mu.Lock()
+	s.protocolVersion = v
+	s.mu.Unlock()
+}
+
+func (s *session) getProtocolVersion() string {
+	s.mu.Lock()
+	v := s.protocolVersion
+	s.mu.Unlock()
+	if v == "" {
+		return latestVersion
+	}
+	return v
+}
+
+func (s *session) getToolset() string {
+	s.mu.Lock()
+	ts := s.toolset
+	s.mu.Unlock()
+	return ts
+}
+
 func (s *session) activeToken() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -575,6 +701,18 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		delete(args, selectorParam)
 	}
 
+	if tool.AuthTier == "management" {
+		conn, err := s.connectManagement(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var result json.RawMessage
+		if err := conn.Call(ctx, tool.Method, args, &result); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
+
 	needBootstrap := !tool.Session
 	conn, usingBootstrap, err := s.connect(ctx, needBootstrap, targetHandle.Token)
 	if err != nil {
@@ -695,6 +833,11 @@ func (s *session) shutdown() error {
 			s.sessionConn.Close()
 			s.sessionConn = nil
 		}
+		if s.mgmtConn != nil {
+			s.mgmtConn.Close()
+			s.mgmtConn = nil
+		}
+		s.mgmtToken = ""
 		s.mu.Unlock()
 	}()
 

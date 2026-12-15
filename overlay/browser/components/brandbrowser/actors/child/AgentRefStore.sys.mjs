@@ -20,6 +20,7 @@ export class AgentRefStore {
     this.usedElementIndices = new Set();
     this.nextLocalElementIndex = 1;
     this.leaseEpoch = 0;
+    this.jobOwnerId = 0;
     this._unregisterToken = {};
     this.registry = typeof FinalizationRegistry === "function"
       ? new FinalizationRegistry(record => this._reclaimFinalizedRef(record))
@@ -28,7 +29,6 @@ export class AgentRefStore {
 
   _reclaimFinalizedRef(record) {
     const refKey = typeof record === "string" ? record : record?.refKey;
-    const elementIndex = typeof record === "string" ? parseFrameRef(record)?.elementIndex : record?.elementIndex;
     if (!refKey) {
       return;
     }
@@ -36,37 +36,28 @@ export class AgentRefStore {
     if (entry && !entry.weak?.deref?.()) {
       this.stableRefs.delete(refKey);
     }
-    if (!Number.isSafeInteger(elementIndex)) {
-      return;
-    }
-    let stillUsed = false;
-    for (const candidate of this.stableRefs.values()) {
-      if (candidate.elementIndex === elementIndex && candidate.weak?.deref?.()) {
-        stillUsed = true;
-        break;
-      }
-    }
-    if (!stillUsed) {
-      for (const generation of this.refs.values()) {
-        for (const candidate of generation.values()) {
-          if (candidate.elementIndex === elementIndex && candidate.weak?.deref?.()) {
-            stillUsed = true;
-            break;
-          }
-        }
-        if (stillUsed) {
-          break;
-        }
-      }
-    }
-    if (!stillUsed) {
-      this.usedElementIndices.delete(elementIndex);
-    }
+    // Never reclaim elementIndex from usedElementIndices: monotonic indices
+    // guarantee a stale ref can never alias a newly minted element.
   }
 
-  ensureRefState(leaseEpoch = 0) {
+  ensureRefState(leaseEpoch = 0, { minElementIndex = 0, jobOwnerId = 0 } = {}) {
     if (!Number.isSafeInteger(this.nextLocalElementIndex) || this.nextLocalElementIndex < 1) {
       this.nextLocalElementIndex = 1;
+    }
+    const floor = Number(minElementIndex);
+    if (Number.isSafeInteger(floor) && floor > this.nextLocalElementIndex) {
+      this.nextLocalElementIndex = floor;
+    }
+    const owner = numberOrZero(jobOwnerId);
+    if (owner > 0) {
+      if (this.jobOwnerId && owner !== this.jobOwnerId) {
+        try { this.registry?.unregister?.(this._unregisterToken); } catch {}
+        this._unregisterToken = {};
+        this.refs.clear();
+        this.stableRefs.clear();
+        this.elementIds = new WeakMap();
+      }
+      this.jobOwnerId = owner;
     }
     const epoch = numberOrZero(leaseEpoch);
     if (epoch > 0) {
@@ -78,9 +69,9 @@ export class AgentRefStore {
         this._unregisterToken = {};
         this.refs.clear();
         this.stableRefs.clear();
-        this.elementIds = new WeakMap();
-        this.usedElementIndices.clear();
-        this.nextLocalElementIndex = 1;
+        // Keep elementIds for the same session/document so surviving elements
+        // retain their refs across a human handoff, while never resetting
+        // nextLocalElementIndex or reusing removed element indices.
       }
       this.leaseEpoch = epoch;
     }
@@ -150,7 +141,7 @@ export class AgentRefStore {
   }
 
   mintOnDemandRef(element, frameIndex = 0, expectedSnapshotGen = 0, firstElementIndex = 0, leaseEpoch = 0) {
-    this.ensureRefState(leaseEpoch);
+    this.ensureRefState(leaseEpoch, { minElementIndex: firstElementIndex });
     let elementIndex = this.elementIds.get(element);
     if (elementIndex === undefined) {
       let candidate = Math.max(this.nextLocalElementIndex, Number(firstElementIndex) || 1);
@@ -165,6 +156,8 @@ export class AgentRefStore {
       elementIndex = candidate;
       this.nextLocalElementIndex = candidate + 1;
       this.elementIds.set(element, elementIndex);
+    } else if (elementIndex >= this.nextLocalElementIndex) {
+      this.nextLocalElementIndex = elementIndex + 1;
     }
     this.usedElementIndices.add(elementIndex);
     let genMap = this.refs.get(expectedSnapshotGen);
@@ -203,6 +196,7 @@ export class AgentRefStore {
     this.elementIds = new WeakMap();
     this.nextLocalElementIndex = 1;
     this.leaseEpoch = 0;
+    this.jobOwnerId = 0;
   }
 }
 

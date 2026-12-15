@@ -561,8 +561,7 @@ export const CONTRACT_METHOD_META = Object.freeze({
       "secret_value"
     ],
     "required": [
-      "tab_id",
-      "ref"
+      "tab_id"
     ]
   },
   "input.fill_http_auth": {
@@ -2204,8 +2203,7 @@ export const CONTRACT_METHOD_SCHEMAS = Object.freeze({
     "session": true,
     "required": [
       "session_id",
-      "tab_id",
-      "ref"
+      "tab_id"
     ],
     "properties": {
       "tab_id": {
@@ -2213,6 +2211,14 @@ export const CONTRACT_METHOD_SCHEMAS = Object.freeze({
       },
       "ref": {
         "type": "string"
+      },
+      "refs": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 4,
+        "items": {
+          "type": "string"
+        }
       },
       "secret_ref": {
         "type": "string"
@@ -2226,6 +2232,7 @@ export const CONTRACT_METHOD_SCHEMAS = Object.freeze({
           "source": {
             "type": "string",
             "enum": [
+              "generate",
               "env",
               "file",
               "keepassxc",
@@ -2234,6 +2241,17 @@ export const CONTRACT_METHOD_SCHEMAS = Object.freeze({
             ]
           },
           "name": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "minimum": 12,
+            "maximum": 128
+          },
+          "rotate": {
+            "type": "boolean"
+          },
+          "username": {
             "type": "string"
           },
           "path": {

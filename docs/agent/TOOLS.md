@@ -477,14 +477,15 @@
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
-- **Description:** Fill an input from an operator-configured secret alias or allowlisted local secret source (env, confined file, KeePassXC, TOTP, or opt-in command) without exposing the credential value to the model or logs.
+- **Description:** Fill password/credential inputs from a secret alias, local source, or generated password vault (source='generate') without exposing secrets to the model or logs.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | :---: | --- | --- |
 | `tab_id` | string | yes |  | Target tab identifier. |
-| `ref` | string | yes |  | Target input ref. |
+| `ref` | string | no |  | Target input ref (or use refs for multiple matching fields). |
+| `refs` | array | no |  | Multiple target input refs to fill with the same credential in one call (e.g. Password and Confirm password). |
 | `secret_ref` | string | no |  | Operator-configured secret alias from ~/.config/stratacat/secrets.json (e.g. 'acme/yelp'). |
-| `secret` | object | no |  | Inline local secret source descriptor resolved inside the bot process (requires operator allowlist env configuration). |
+| `secret` | object | no |  | Inline local secret source descriptor. Use source='generate' with a name to generate and store a new password in the local mode-0600 vault with zero env setup. |
 | `field` | string (`password`, `username`, `totp`) | no | `"password"` | Secret field to resolve and fill. |
 | `submit` | boolean | no | `false` | Press Enter after filling the secret. |
 

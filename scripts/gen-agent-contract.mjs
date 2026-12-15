@@ -196,28 +196,98 @@ function goAnyLiteral(value) {
   return "nil";
 }
 
-function renderGoPropertyInline(p, indent = "\t\t\t") {
+const SELF_EXPLANATORY_MCP_PROPS = new Set([
+  "session_id", "brand", "tab_id", "ref", "from_ref", "to_ref", "scope_ref",
+  "url", "url_pattern", "x", "y", "from_x", "from_y", "to_x", "to_y",
+  "delta_x", "delta_y", "width", "height", "timeout_ms", "timeout_s",
+  "wait_timeout_s", "max_bytes", "max_chars", "max_nodes", "max_actions",
+  "max_events", "cursor", "offset", "limit", "since", "since_seq",
+  "selector", "text", "value", "values", "label", "index", "key", "button",
+  "click_count", "modifiers", "clear", "checked", "date", "path", "paths",
+  "format", "mode", "frames", "settle", "settle_ms", "title", "name",
+  "reason", "message", "handoff_id", "dialog_id", "download_id", "asset_id",
+  "asset_ids", "id", "pattern", "list", "action", "steps", "method", "headers",
+  "body", "cache", "state", "in", "load", "dialog", "new_tab", "download",
+  "any_of", "role", "roles", "fields", "viewport", "device", "user_agent",
+  "timezone", "accept_language", "geo", "delay_ms", "drop", "if_ok", "submit",
+  "cancel", "force", "include_images", "include_boxes", "interactive_only",
+  "viewport_only", "diff_from_gen", "full_page", "annotate", "quality",
+  "max_width", "padding", "save_to", "block_media", "wait_until", "expression",
+  "world", "allow_sensitive_reads", "response_type", "request_id",
+  "network_idle_ms", "continue_on_error", "snapshot_after", "press_sequentially",
+  "mode_budgets", "match", "exclude_background", "status_min", "status_max",
+  "resource_type", "url_substring", "level", "client_name", "client_id",
+  "purpose", "if_busy", "idle_ttl_s", "hard_ttl_s", "ttl_s", "ttl_ms",
+  "orphan_grace_s", "allowed_origins", "extra_origins", "extra_ttl_s",
+  "dialog_policy", "claim_shared_tabs", "on_error_screenshot", "trace",
+  "notify", "include_observation", "outcome", "release_to", "target",
+  "landscape", "print_background", "scale", "paper_width", "paper_height",
+  "margins", "session_token", "field", "length", "rotate", "username",
+  "database", "keyfile", "keyfile_env", "password_env", "seed_env", "argv",
+  "origins", "entry", "filter", "include_bodies", "max_body_bytes",
+  "direction", "capture_id", "max_entries", "include_headers", "all_tabs",
+  "window_id", "brand_uuid", "prompt_text", "accept",
+]);
+
+function compactSentence(text, maxLen = 96) {
+  const s = String(text ?? "").replace(/\s+/gu, " ").trim();
+  if (s.length <= maxLen) return s;
+  const firstPeriod = s.indexOf(". ");
+  if (firstPeriod > 15 && firstPeriod + 1 <= maxLen) {
+    return s.slice(0, firstPeriod + 1);
+  }
+  const cut = s.slice(0, maxLen - 1);
+  const lastSpace = cut.lastIndexOf(" ");
+  const trimmed = (lastSpace > 20 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\s]+$/u, "");
+  return trimmed.endsWith(".") ? trimmed : `${trimmed}.`;
+}
+
+function compactOutputSchemaForMCP(schema) {
+  if (!schema || typeof schema !== "object") return null;
+  if (schema.type !== "object" || !schema.properties || typeof schema.properties !== "object") {
+    return { type: schema.type ?? "object" };
+  }
+  const props = {};
+  for (const [k, v] of Object.entries(schema.properties)) {
+    if (!v || typeof v !== "object") {
+      props[k] = {};
+      continue;
+    }
+    if (v.type === "array") {
+      props[k] = { type: "array" };
+    } else if (v.type) {
+      props[k] = { type: v.type };
+    } else {
+      props[k] = {};
+    }
+  }
+  return { type: "object", properties: props };
+}
+
+function renderGoPropertyInline(p, indent = "\t\t\t", propName = "", depth = 0) {
   const parts = [];
   if (p.type) parts.push(`Type: ${goStr(p.type)}`);
-  if (p.description) parts.push(`Description: ${goStr(p.description)}`);
+  const omitDesc = depth >= 1 || SELF_EXPLANATORY_MCP_PROPS.has(propName);
+  if (p.description && !omitDesc) {
+    parts.push(`Description: ${goStr(compactSentence(p.description, 72))}`);
+  }
   if (Array.isArray(p.enum) && p.enum.length) {
     parts.push(`Enum: []string{${p.enum.map(goStr).join(", ")}}`);
   }
   if (p.default !== undefined) {
     parts.push(`Default: ${goAnyLiteral(p.default)}`);
   }
-  if (Array.isArray(p.examples) && p.examples.length) {
-    parts.push(`Examples: []any{${p.examples.map(goAnyLiteral).join(", ")}}`);
-  }
   if (p.items && typeof p.items === "object") {
-    parts.push(`Items: &Property{${renderGoPropertyInline(p.items, indent)}}`);
+    parts.push(`Items: &Property{${renderGoPropertyInline(p.items, indent, "", depth + 1)}}`);
   }
-  if (p.properties && typeof p.properties === "object") {
+  if (p.properties && typeof p.properties === "object" && depth < 2) {
     const subEntries = Object.entries(p.properties)
       .filter(([, v]) => !v.internal)
-      .map(([k, v]) => `${indent}\t${goStr(k)}: {${renderGoPropertyInline(v, indent + "\t")}},`)
+      .map(([k, v]) => `${indent}\t${goStr(k)}: {${renderGoPropertyInline(v, indent + "\t", k, depth + 1)}},`)
       .join("\n");
-    parts.push(`Properties: map[string]Property{\n${subEntries}\n${indent}}`);
+    if (subEntries) {
+      parts.push(`Properties: map[string]Property{\n${subEntries}\n${indent}}`);
+    }
   }
   if (Array.isArray(p.required) && p.required.length) {
     parts.push(`Required: []string{${p.required.map(goStr).join(", ")}}`);
@@ -242,13 +312,10 @@ function generateGo({ errorsDoc, securityDoc, methods }) {
     const selectorParams = [];
     if (m.session) {
       if (!propsObj.session_id) {
-        propsObj.session_id = { type: "string", description: "Optional explicit session_id (defaults to the active session)." };
+        propsObj.session_id = { type: "string" };
       }
       if (!propsObj.brand) {
-        propsObj.brand = {
-          type: "string",
-          description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server.",
-        };
+        propsObj.brand = { type: "string" };
         selectorParams.push("brand");
       }
     }
@@ -258,12 +325,13 @@ function generateGo({ errorsDoc, securityDoc, methods }) {
     const propsEntries = Object.entries(propsObj);
     const propsBlock = propsEntries.length
       ? `map[string]Property{\n${propsEntries
-          .map(([k, v]) => `\t\t\t${goStr(k)}: {${renderGoPropertyInline(v, "\t\t\t")}},`)
+          .map(([k, v]) => `\t\t\t${goStr(k)}: {${renderGoPropertyInline(v, "\t\t\t", k, 0)}},`)
           .join("\n")}\n\t\t}`
       : "map[string]Property{}";
     const ann = m.annotations ?? {};
     const annExpr = `&ToolAnnotations{ReadOnlyHint: ${Boolean(ann.readOnlyHint)}, DestructiveHint: ${Boolean(ann.destructiveHint)}, IdempotentHint: ${Boolean(ann.idempotentHint)}}`;
-    const outSchema = m.outputSchema ? `json.RawMessage(${goStr(JSON.stringify(m.outputSchema))})` : "nil";
+    const compactOut = compactOutputSchemaForMCP(m.outputSchema);
+    const outSchema = compactOut ? `json.RawMessage(${goStr(JSON.stringify(compactOut))})` : "nil";
     const sens = (m.sensitive_fields ?? []).length
       ? `[]string{${m.sensitive_fields.map(goStr).join(", ")}}`
       : "nil";
@@ -320,9 +388,9 @@ const (
 )
 
 type ToolAnnotations struct {
-\tReadOnlyHint    bool \`json:"readOnlyHint"\`
-\tDestructiveHint bool \`json:"destructiveHint"\`
-\tIdempotentHint  bool \`json:"idempotentHint"\`
+\tReadOnlyHint    bool \`json:"readOnlyHint,omitempty"\`
+\tDestructiveHint bool \`json:"destructiveHint,omitempty"\`
+\tIdempotentHint  bool \`json:"idempotentHint,omitempty"\`
 }
 
 type MethodMeta struct {

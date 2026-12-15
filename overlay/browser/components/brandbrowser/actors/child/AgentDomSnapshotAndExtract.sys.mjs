@@ -220,7 +220,7 @@ const CONTENT_KEYS = new Set([
   "ariaLabel", "validation_message", "described_by", "hint", "placeholder", "message", "files",
   "pattern", "accept", "min", "max", "minlength", "maxlength", "step", "autocomplete", "controls",
   "headings", "textSample", "iframeSrcs", "messages", "errors", "notices", "cookie_names",
-  "markdown", "caption", "rows",
+  "markdown", "caption", "rows", "context",
 ]);
 
 function scrub(result, secrets) {
@@ -688,6 +688,90 @@ function coversViewport(el, win) {
   return area >= w * h * 0.4;
 }
 
+function actionRowContext(el, ownName) {
+  const stopTags = new Set(["html", "body", "main", "form", "ul", "ol", "table", "tbody", "thead", "tfoot"]);
+  const itemTags = new Set(["li", "tr", "article", "section", "fieldset", "dd"]);
+  const itemRoles = new Set(["row", "listitem", "article", "region", "group", "option", "menuitem"]);
+  const clean = raw => {
+    let text = compactText(raw, 240);
+    if (ownName && text.includes(ownName)) {
+      text = text.split(ownName).join(" ");
+    }
+    text = text.replace(/\s+/gu, " ").replace(/^[\s|·•—–\-:;,]+|[\s|·•—–\-:;,]+$/gu, "").trim();
+    return compactText(text, 72);
+  };
+  let fallback = "";
+  let ancestor = parentOf(el);
+  for (let depth = 0; ancestor && depth < 6; depth++, ancestor = parentOf(ancestor)) {
+    const tag = ancestor.localName?.toLowerCase() ?? "";
+    if (stopTags.has(tag)) break;
+    const role = explicitRole(ancestor);
+    const isItem = itemTags.has(tag) || itemRoles.has(role);
+    const rawText = safeVisibleText(ancestor, 280, { maxNodes: 80 });
+    const ctx = clean(rawText);
+    if (isItem && ctx) {
+      return ctx;
+    }
+    if (!fallback && ctx && rawText.length <= 300) {
+      fallback = ctx;
+    }
+  }
+  return fallback;
+}
+
+function sanitizedLinkPath(el) {
+  const raw = String(el?.href || el?.getAttribute?.("href") || "").trim();
+  if (!raw || raw.startsWith("#") || /^javascript:/iu.test(raw)) return "";
+  try {
+    const u = new URL(raw, el?.ownerDocument?.URL || "http://localhost");
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.pathname.slice(0, 80);
+    }
+  } catch {}
+  return "";
+}
+
+function disambiguateDuplicateActions(actions, actionElements) {
+  const counts = new Map();
+  for (const action of actions) {
+    const key = `${action.role}\0${action.name}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const dupGroups = new Map();
+  for (let i = 0; i < actions.length; i++) {
+    const action = actions[i];
+    const key = `${action.role}\0${action.name}`;
+    if ((counts.get(key) ?? 0) <= 1) continue;
+    const el = actionElements[i];
+    const ctx = actionRowContext(el, action.name);
+    if (ctx) {
+      action.context = ctx;
+    }
+    if (!dupGroups.has(key)) dupGroups.set(key, []);
+    dupGroups.get(key).push({ action, el });
+  }
+  for (const group of dupGroups.values()) {
+    const seenCtx = new Map();
+    for (const item of group) {
+      const c = item.action.context ?? "";
+      seenCtx.set(c, (seenCtx.get(c) ?? 0) + 1);
+    }
+    let ordinal = 1;
+    for (const { action, el } of group) {
+      const c = action.context ?? "";
+      if ((seenCtx.get(c) ?? 0) > 1) {
+        const pathHint = sanitizedLinkPath(el);
+        if (pathHint) {
+          action.context = c ? compactText(`${c} (${pathHint})`, 80) : pathHint;
+        } else {
+          action.context = c ? `${c} #${ordinal}` : `#${ordinal}`;
+        }
+      }
+      ordinal++;
+    }
+  }
+}
+
 function actionInfo(el, mint, linked = false) {
   const flags = [];
   if (isEffectivelyDisabled(el)) flags.push("disabled");
@@ -706,7 +790,9 @@ function messageKind(el) {
   const role = explicitRole(el);
   const live = role === "alert" || role === "status" || ["assertive", "polite"].includes(el.getAttribute("aria-live"));
   const tokens = el.id + " " + el.className;
-  if (!live && !/error|danger|invalid|toast|success|notice|notification|alert/iu.test(tokens)) return null;
+  const errToken = /(?:^|[\s_-])(?:err|error|danger|invalid)(?:[\s_-]|$)/iu.test(tokens);
+  const okToken = /(?:^|[\s_-])(?:ok|toast|success|notice|notification|alert)(?:[\s_-]|$)/iu.test(tokens);
+  if (!live && !errToken && !okToken) return null;
   if (!live && (["html", "body", "main", "button", "a", "input", "select", "textarea", "label", "form"].includes(el.localName) ||
       isControlCandidate(el))) {
     return null;
@@ -715,7 +801,7 @@ function messageKind(el) {
       isControlCandidate(el)) {
     return role === "alert" ? "errors" : "notices";
   }
-  if (/error|danger|invalid/iu.test(tokens) || role === "alert" && !/success|notice/iu.test(tokens)) return "errors";
+  if (errToken || role === "alert" && !/success|notice/iu.test(tokens)) return "errors";
   return "notices";
 }
 
@@ -969,6 +1055,67 @@ export class AgentDomSnapshotAndExtract {
     return { outcome: "done" };
   }
 
+  collectNavigationEffects({ frameIndex = 0, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    const start = Date.now();
+    const deadline = start + 60;
+    this.ensureRefState(leaseEpoch);
+    const win = this.win;
+    const doc = win?.document;
+    const root = doc?.body ?? doc?.documentElement;
+    if (!root) return { outcome: "navigated" };
+    const mint = el => this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, 1, leaseEpoch);
+    const secrets = collectSecrets(doc);
+    const result = {
+      outcome: "done",
+      url: doc.location?.href ?? "",
+      title: doc.title ?? "",
+      ready_state: doc.readyState ?? "",
+      headings: [],
+      textSample: safeVisibleText(root, 1500, { maxNodes: 384 }).slice(0, 1500),
+      iframeSrcs: [],
+      markers: {},
+      otpInputs: [],
+      forms: [],
+      invalid: [],
+      errors: [],
+      notices: [],
+    };
+    const seenInvalid = new Set();
+    let visited = 0;
+    for (const el of elements(root, 1024)) {
+      if (visited && visited % 32 === 0 && Date.now() >= deadline) break;
+      visited++;
+      challengeSignals(el, result);
+      const tag = el.localName;
+      if (tag === "form" && result.forms.length < 16 && rendered(el)) {
+        result.forms.push({ ref: mint(el) });
+      }
+      if (result.headings.length < 5 && /^h[123]$/u.test(tag) && rendered(el)) {
+        const headingText = messageText(el);
+        if (headingText) result.headings.push(headingText);
+      }
+      if (result.invalid.length < 32 && isFormField(el) && hasInvalidMarker(el) && !seenInvalid.has(el) && rendered(el)) {
+        seenInvalid.add(el);
+        result.invalid.push({
+          ref: mint(el),
+          name: accessibleName(el),
+          message: passiveValidationMessage(el),
+        });
+      }
+      const kind = messageKind(el);
+      if (kind && rendered(el)) {
+        const text = messageText(el);
+        if (text) {
+          const category = isSuccessNotice(text) ? "notices" : kind;
+          if (result[category].length < 15 && !result[category].includes(text)) {
+            result[category].push(text);
+          }
+        }
+      }
+    }
+    return scrub(result, secrets);
+  }
+
   collectObserveSignals({
     scope_ref, max_actions = 25, include_images = true, frameIndex = parseFrameRef(scope_ref)?.frameIndex ?? 0, expectedSnapshotGen = 0, leaseEpoch = 0,
   } = {}) {
@@ -1003,6 +1150,7 @@ export class AgentDomSnapshotAndExtract {
       }
     }
     let generic = null;
+    const actionElements = [];
     for (const el of observeElements(searchRoot, links.nodes, deadline)) {
       challengeSignals(el, signals);
       const tag = el.localName;
@@ -1039,8 +1187,10 @@ export class AgentDomSnapshotAndExtract {
         addLinks(action, linked, mint);
         occlusion.check(el, action);
         signals.actions.push(action);
+        actionElements.push(el);
       }
     }
+    disambiguateDuplicateActions(signals.actions, actionElements);
     if (!signals.consent && generic) signals.consent = occlusion.add(generic, GENERIC_CONSENT);
     signals.forms = [...forms.values()];
     signals.blockers = [...occlusion.blockers.values()];
@@ -1187,8 +1337,15 @@ export class AgentDomSnapshotAndExtract {
       if (kind === "forms") {
         const mint = el => this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, 1, leaseEpoch);
         const groups = extractForms(root, mint, secrets, occlusionPass(this.win, mint), format === "compact");
-        result.forms = entriesWithinBudget(scrub(groups, secrets), limit);
-        if (format === "compact") result.compact_forms = formatCompactForms(result.forms);
+        const budgeted = entriesWithinBudget(scrub(groups, secrets), limit);
+        if (format === "compact") {
+          result.forms_compact = formatCompactForms(budgeted);
+          if (modes.length === 1) {
+            totalChars = result.forms_compact.length;
+          }
+        } else {
+          result.forms = budgeted;
+        }
         continue;
       }
       const selector = { links: "a[href]", tables: "table" }[kind];
@@ -2018,9 +2175,16 @@ export class AgentDomSnapshotAndExtract {
       return { outcome: "not_found" };
     }
     const hostRef = this._mintOnDemandRef(found, frameIndex, expectedSnapshotGen, firstElementIndex, leaseEpoch);
+    let hostSrc = "";
+    try {
+      hostSrc = String(found.src || found.getAttribute?.("src") || "");
+    } catch {}
+    const hasSrcdoc = Boolean(found.hasAttribute?.("srcdoc"));
     return {
       outcome: "ready",
       hostRef,
+      hostSrc,
+      hasSrcdoc,
       box: elementBox(found),
       inner_window_id: this.innerWindowId,
       principal_origin: this.principalOrigin,

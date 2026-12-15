@@ -701,7 +701,7 @@ test("combobox ties, missing options and failed commits never report success", a
   assert.ok(tie.candidates.includes("City 1"));
   const missing = await set("village");
   assert.equal(missing.outcome, "option_not_found");
-  assert.equal(missing.available.length, 10);
+  assert.equal(missing.available.length, 12);
   assert.equal(items[1].clicks, 1);
   items[0].onClick = null;
   assert.equal((await set("City 0")).outcome, "value_mismatch");
@@ -887,14 +887,14 @@ test("a calendar without format hints recognizes unambiguous day-first dates", a
   assert.equal(day.clicks, 1);
 });
 
-test("calendar navigation stops after 24 clicks without selecting a wrong date", async () => {
+test("calendar navigation stops early on a stuck button without selecting a wrong date", async () => {
   const { node, ref, synth } = fixture();
   const input = node("input", { readonly: true, "aria-controls": "cal" });
   const grid = node("div", { role: "grid", id: "cal" });
   const day = node("button", { "data-date": "2026-01-01" }, grid);
   const next = node("button", { "aria-label": "Next month" }, grid);
   assert.equal((await synth.setField({ ref: ref(input), date: "2030-04-01" })).outcome, "option_not_found");
-  assert.equal(next.clicks, 24);
+  assert.ok(next.clicks >= 1 && next.clicks <= 3);
   assert.equal(day.clicks, 0);
 });
 

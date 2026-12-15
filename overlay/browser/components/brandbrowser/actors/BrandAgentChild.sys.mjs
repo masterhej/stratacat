@@ -90,48 +90,61 @@ export class BrandAgentChild extends JSWindowActorChild {
     if (!allowHandoffRead && (!args.jobOwnerId || this.browsingContext?.top?.agentJobOwnerId !== args.jobOwnerId)) {
       return { outcome: "lease_revoked" };
     }
-    if (!allowHandoffRead && args.leaseEpoch) {
-      this.refStore.ensureRefState(args.leaseEpoch);
+    if (!allowHandoffRead && (args.leaseEpoch || args.minElementIndex || args.jobOwnerId)) {
+      this.refStore.ensureRefState(args.leaseEpoch, {
+        minElementIndex: args.minElementIndex,
+        jobOwnerId: args.jobOwnerId,
+      });
     }
     registerContentPolicy();
     this._ensureConsoleCapture();
+    const attachHighWater = value => {
+      if (args.minElementIndex && value && typeof value === "object" && !Array.isArray(value)) {
+        return { ...value, _nextElementIndex: this.refStore.nextLocalElementIndex };
+      }
+      return value;
+    };
+    const finish = result => (result && typeof result.then === "function"
+      ? result.then(attachHighWater)
+      : attachHighWater(result));
     switch (message.name) {
-      case "BrandAgent:CaptureSnapshot": return this.captureSnapshot(args);
-      case "BrandAgent:CollectObserveSignals": return this.collectObserveSignals(args);
-      case "BrandAgent:ArmEffects": return this.armEffects(args);
-      case "BrandAgent:CollectEffects": return this.collectEffects(args);
+      case "BrandAgent:CaptureSnapshot": return finish(this.captureSnapshot(args));
+      case "BrandAgent:CollectObserveSignals": return finish(this.collectObserveSignals(args));
+      case "BrandAgent:ArmEffects": return finish(this.armEffects(args));
+      case "BrandAgent:CollectEffects": return finish(this.collectEffects(args));
+      case "BrandAgent:CollectNavigationEffects": return finish(this.collectNavigationEffects(args));
       case "BrandAgent:DisarmEffects": return this.disarmEffects();
-      case "BrandAgent:SetField": return this.inputSynthesizer.setField(args);
-      case "BrandAgent:ResolveUploadTarget": return this.inputSynthesizer.resolveUploadTarget(args);
-      case "BrandAgent:ExtractPage": return this.extractPage(args);
+      case "BrandAgent:SetField": return finish(this.inputSynthesizer.setField(args));
+      case "BrandAgent:ResolveUploadTarget": return finish(this.inputSynthesizer.resolveUploadTarget(args));
+      case "BrandAgent:ExtractPage": return finish(this.extractPage(args));
       case "BrandAgent:CancelFetch": return this.cancelFetch(args);
       case "BrandAgent:FetchPage": return this.fetchPage(args);
       case "BrandAgent:SnapshotMetadata": return this.snapshotMetadata(args);
       case "BrandAgent:ArmPickerObserver": return this.armPickerObserver(args);
       case "BrandAgent:ClearPickerObserver": this.clearPickerObserver(args); return { outcome: "done" };
-      case "BrandAgent:PrepareTarget": return this.prepareTarget(args);
-      case "BrandAgent:VerifyFrameHit": return this.verifyFrameHit(args);
+      case "BrandAgent:PrepareTarget": return finish(this.prepareTarget(args));
+      case "BrandAgent:VerifyFrameHit": return finish(this.verifyFrameHit(args));
       case "BrandAgent:ProjectFrameBox": return this.projectFrameBox(args);
-      case "BrandAgent:Click": return this.click(args);
-      case "BrandAgent:Hover": return this.hover(args);
-      case "BrandAgent:Drag": return this.drag(args);
-      case "BrandAgent:Scroll": return this.scroll(args);
-      case "BrandAgent:Fill": return this.fill(args);
-      case "BrandAgent:PressSequentially": return this.pressSequentially(args);
-      case "BrandAgent:InsertText": return this.insertText(args);
-      case "BrandAgent:PressKey": return this.pressKey(args);
-      case "BrandAgent:SelectOption": return this.selectOption(args);
+      case "BrandAgent:Click": return finish(this.click(args));
+      case "BrandAgent:Hover": return finish(this.hover(args));
+      case "BrandAgent:Drag": return finish(this.drag(args));
+      case "BrandAgent:Scroll": return finish(this.scroll(args));
+      case "BrandAgent:Fill": return finish(this.fill(args));
+      case "BrandAgent:PressSequentially": return finish(this.pressSequentially(args));
+      case "BrandAgent:InsertText": return finish(this.insertText(args));
+      case "BrandAgent:PressKey": return finish(this.pressKey(args));
+      case "BrandAgent:SelectOption": return finish(this.selectOption(args));
       case "BrandAgent:DirectUpload": return this.directUpload(args);
       case "BrandAgent:InspectRef": return this.inspectRef(args);
       case "BrandAgent:PageState": return this.pageState(args);
       case "BrandAgent:DetectChallenge": return { outcome: "ready", challenge: detectChallengeInDocument(this.win?.document) };
-      case "BrandAgent:MatchSelector": return this.matchSelector(args);
-      case "BrandAgent:FindElements": return this.findElements(args);
+      case "BrandAgent:MatchSelector": return finish(this.matchSelector(args));
+      case "BrandAgent:FindElements": return finish(this.findElements(args));
       case "BrandAgent:ScrollDimensions": return this.scrollDimensions(args);
       case "BrandAgent:EvaluateScript": return this.evaluateScript(args);
       case "BrandAgent:InspectSecretTarget": return this.inspectSecretTarget(args);
       case "BrandAgent:FillSecretValue": return this.fillSecretValue(args);
-      case "BrandAgent:BindFrameElement": return this.bindFrameElement(args);
+      case "BrandAgent:BindFrameElement": return finish(this.bindFrameElement(args));
       case "BrandAgent:ReleaseInput": return this.releaseInput(args);
       default: return undefined;
     }
@@ -149,6 +162,7 @@ export class BrandAgentChild extends JSWindowActorChild {
   collectObserveSignals(args) { return this.domSnapshotAndExtract.collectObserveSignals(args); }
   armEffects(args) { return this.domSnapshotAndExtract.armEffects(args); }
   collectEffects(args) { return this.domSnapshotAndExtract.collectEffects(args); }
+  collectNavigationEffects(args) { return this.domSnapshotAndExtract.collectNavigationEffects(args); }
   disarmEffects() { return this._domSnapshotAndExtract?.disarmEffects() ?? { outcome: "done" }; }
   extractPage(args) { return this.domSnapshotAndExtract.extractPage(args); }
   fetchPage(args) { return this.domSnapshotAndExtract.fetchPage(args); }

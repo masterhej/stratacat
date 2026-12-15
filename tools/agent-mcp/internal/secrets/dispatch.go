@@ -81,12 +81,27 @@ func resolveCredential(ctx context.Context, broker *Broker, secretRef string, in
 	return broker.Resolve(ctx, secretRef, field, origin)
 }
 
+func jsonStringSlice(raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, nil
+	}
+	var out []string
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ExecuteFillSecret runs the atomic two-phase fill_secret flow (#12, #50):
 //  1. Reject any caller-supplied secret_value, target_nonce, or expected_origin.
 //  2. Call input.inspect_secret_target to obtain the current origin and a one-shot target_nonce.
-//  3. Verify allowed_origins/origins & resolve the secret locally via Broker.
+//  3. Verify allowed_origins/origins & resolve (or generate and vault) the secret locally via Broker.
 //  4. Register the resolved secret with the scrubber immediately.
 //  5. Call input.fill_secret with target_nonce, expected_origin, and secret_value.
+//
+// Supports either a single `ref` or `refs` (up to 4 targets, e.g. Password +
+// Confirm password in one call).
 func ExecuteFillSecret(
 	ctx context.Context,
 	broker *Broker,
@@ -106,7 +121,20 @@ func ExecuteFillSecret(
 		}
 	}
 	tabID := strings.TrimSpace(jsonString(args["tab_id"]))
-	ref := strings.TrimSpace(jsonString(args["ref"]))
+	singleRef := strings.TrimSpace(jsonString(args["ref"]))
+	multiRefs, refsErr := jsonStringSlice(args["refs"])
+	if refsErr != nil {
+		return nil, &Error{Code: "invalid_params", Message: "fill_secret refs must be an array of element refs"}
+	}
+	var targets []string
+	if singleRef != "" {
+		targets = append(targets, singleRef)
+	}
+	for _, r := range multiRefs {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			targets = append(targets, trimmed)
+		}
+	}
 	secretRef, inline, err := credentialSource(args)
 	if err != nil {
 		return nil, err
@@ -115,8 +143,11 @@ func ExecuteFillSecret(
 	field := normalizeField(outerField)
 	submit := jsonBool(args["submit"])
 
-	if tabID == "" || ref == "" {
-		return nil, &Error{Code: "invalid_params", Message: "fill_secret requires tab_id and ref"}
+	if tabID == "" || len(targets) == 0 {
+		return nil, &Error{Code: "invalid_params", Message: "fill_secret requires tab_id and ref (or refs)"}
+	}
+	if len(targets) > 4 {
+		return nil, &Error{Code: "invalid_params", Message: "fill_secret accepts at most 4 refs per call"}
 	}
 	if field == "" {
 		return nil, &Error{Code: "invalid_params", Message: "fill_secret field must be password, username, or totp"}
@@ -133,50 +164,104 @@ func ExecuteFillSecret(
 		}
 	}
 
-	// Phase 1: inspect target element and mint single-use 128-bit target_nonce.
-	inspectParams := cloneParams(args, "session_id", "session_token", "tab_id", "ref")
-	inspectRaw, err := call(ctx, "input.inspect_secret_target", inspectParams)
-	if err != nil {
-		return nil, err
-	}
-	var inspected struct {
-		Origin      string `json:"origin"`
-		InputType   string `json:"input_type"`
-		IsSensitive bool   `json:"is_sensitive"`
-		TargetNonce string `json:"target_nonce"`
-	}
-	if err := json.Unmarshal(inspectRaw, &inspected); err != nil || inspected.Origin == "" || inspected.TargetNonce == "" {
-		return nil, &Error{Code: "secret_target_invalid", Message: "browser did not return a valid secret target inspection"}
-	}
-	if field == "password" && !inspected.IsSensitive && inspected.InputType != "password" {
-		return nil, &Error{
-			Code:    "secret_target_invalid",
-			Message: "password secrets can only be injected into password or sensitive credential inputs",
+	isGenerated := inline != nil && strings.EqualFold(strings.TrimSpace(inline.Source), "generate")
+	var secretVal string
+	var resolvedOrigin string
+	var genMeta *GeneratedResult
+	var lastResp json.RawMessage
+
+	for i, ref := range targets {
+		// Phase 1: inspect target element and mint single-use 128-bit target_nonce.
+		inspectParams := cloneParams(args, "session_id", "session_token", "tab_id")
+		inspectParams["ref"] = marshalParam(ref)
+		inspectRaw, err := call(ctx, "input.inspect_secret_target", inspectParams)
+		if err != nil {
+			return nil, err
 		}
+		var inspected struct {
+			Origin      string `json:"origin"`
+			InputType   string `json:"input_type"`
+			IsSensitive bool   `json:"is_sensitive"`
+			TargetNonce string `json:"target_nonce"`
+		}
+		if err := json.Unmarshal(inspectRaw, &inspected); err != nil || inspected.Origin == "" || inspected.TargetNonce == "" {
+			return nil, &Error{Code: "secret_target_invalid", Message: "browser did not return a valid secret target inspection"}
+		}
+		if field == "password" && !inspected.IsSensitive && inspected.InputType != "password" {
+			return nil, &Error{
+				Code:    "secret_target_invalid",
+				Message: "password secrets can only be injected into password or sensitive credential inputs",
+			}
+		}
+
+		if i == 0 {
+			resolvedOrigin = inspected.Origin
+			if isGenerated {
+				val, meta, gerr := broker.ResolveGenerated(*inline, field, inspected.Origin)
+				if gerr != nil {
+					return nil, gerr
+				}
+				secretVal = val
+				genMeta = &meta
+			} else {
+				// Verify origin policy BEFORE resolving secret value (#12).
+				val, rerr := resolveCredential(ctx, broker, secretRef, inline, field, inspected.Origin)
+				if rerr != nil {
+					return nil, rerr
+				}
+				secretVal = val
+			}
+			if record != nil && secretVal != "" {
+				record(secretVal)
+			}
+		} else if normalizeOrigin(inspected.Origin) != normalizeOrigin(resolvedOrigin) {
+			return nil, &Error{
+				Code:    "secret_origin_mismatch",
+				Message: "all fill_secret refs must belong to the same origin",
+			}
+		}
+
+		// Phase 2: inject secret atomically using the one-shot target_nonce + expected_origin.
+		fillParams := cloneParams(args, "session_id", "session_token", "tab_id")
+		fillParams["ref"] = marshalParam(ref)
+		if secretRef != "" {
+			fillParams["secret_ref"] = marshalParam(secretRef)
+		}
+		fillParams["field"] = marshalParam(field)
+		fillParams["submit"] = marshalParam(submit && i == len(targets)-1)
+		fillParams["target_nonce"] = marshalParam(inspected.TargetNonce)
+		fillParams["expected_origin"] = marshalParam(inspected.Origin)
+		fillParams["secret_value"] = marshalParam(secretVal)
+
+		resp, err := call(ctx, "input.fill_secret", fillParams)
+		if err != nil {
+			return nil, err
+		}
+		lastResp = resp
 	}
 
-	// Verify origin policy BEFORE resolving secret value (#12). Inline secrets
-	// additionally fail closed when origins are absent.
-	secretVal, err := resolveCredential(ctx, broker, secretRef, inline, field, inspected.Origin)
+	if genMeta == nil && len(targets) == 1 {
+		return lastResp, nil
+	}
+	var merged map[string]any
+	if err := json.Unmarshal(lastResp, &merged); err != nil || merged == nil {
+		return lastResp, nil
+	}
+	if len(targets) > 1 {
+		merged["filled"] = len(targets)
+	}
+	if genMeta != nil {
+		merged["generated"] = true
+		merged["created"] = genMeta.Created
+		merged["secret_name"] = genMeta.Name
+		merged["origin"] = genMeta.Origin
+		merged["vault_path"] = genMeta.VaultPath
+	}
+	out, err := json.Marshal(merged)
 	if err != nil {
-		return nil, err
+		return lastResp, nil
 	}
-	if record != nil && secretVal != "" {
-		record(secretVal)
-	}
-
-	// Phase 2: inject secret atomically using the one-shot target_nonce + expected_origin.
-	fillParams := cloneParams(args, "session_id", "session_token", "tab_id", "ref")
-	if secretRef != "" {
-		fillParams["secret_ref"] = marshalParam(secretRef)
-	}
-	fillParams["field"] = marshalParam(field)
-	fillParams["submit"] = marshalParam(submit)
-	fillParams["target_nonce"] = marshalParam(inspected.TargetNonce)
-	fillParams["expected_origin"] = marshalParam(inspected.Origin)
-	fillParams["secret_value"] = marshalParam(secretVal)
-
-	return call(ctx, "input.fill_secret", fillParams)
+	return json.RawMessage(out), nil
 }
 
 // ExecuteFillHTTPAuth intercepts input.fill_http_auth when a secret_ref or

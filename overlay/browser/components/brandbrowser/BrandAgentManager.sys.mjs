@@ -483,7 +483,7 @@ for (const [alias, prop] of [
 }
 
 bindDelegates(BrandAgentManager, policyEnforcer, [
-  "shouldLoad", "shouldProcess", "asyncOnChannelRedirect", "isWindowAuthorized", ["_mayLoadDocument", "mayLoadDocument"],
+  "shouldLoad", "shouldProcess", "asyncOnChannelRedirect", "isWindowAuthorized", "isSubframeUrlAllowed", ["_mayLoadDocument", "mayLoadDocument"],
 ]);
 bindDelegates(BrandAgentManager, registry, [
   "isExpiredSessionToken", "isExpiredSessionId", "expiredTokenMatchesSession",

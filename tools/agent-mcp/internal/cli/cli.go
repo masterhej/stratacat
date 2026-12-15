@@ -267,6 +267,15 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return flag.ErrHelp
 		}
 		return runTraceCommand(args[0], args[1:], o, out)
+	} else if name == "secret" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent secret list|show [name]"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent secret list|show [name] [--origin URL] [--brand NAME] [--json]")
+			return flag.ErrHelp
+		}
+		return runSecretCommand(args[0], args[1:], o, out)
 	} else if name == "handoff" && len(args) > 0 &&
 		(args[0] == "request" || args[0] == "status" || args[0] == "wait" || args[0] == "complete") {
 		name, args = name+" "+args[0], args[1:]
@@ -370,6 +379,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		}, o.compact)
 
 	case "mcp", "discover":
+		var toolset string
+		if name == "mcp" {
+			fs.StringVar(&toolset, "toolset", "all", "MCP toolset to advertise: all (51 tools) or core (20 core browsing tools)")
+		}
 		if err := parseFlags(fs, args); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
@@ -380,7 +393,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return invalidParamsError(fmt.Errorf("%s takes no positional arguments", name))
 		}
 		if name == "mcp" {
-			return mcp.Serve(ctx, in, out, mcp.Options{Target: o.target, Session: o.session})
+			if toolset != "all" && toolset != "core" {
+				return invalidParamsError(fmt.Errorf("invalid --toolset %q (expected all or core)", toolset))
+			}
+			return mcp.Serve(ctx, in, out, mcp.Options{Target: o.target, Session: o.session, Toolset: toolset})
 		}
 		if o.target.Socket != "" || o.target.Profile != "" || o.target.Instance != "" || client.AgentSocketEnv() != "" {
 			found, err := o.target.Resolve()

@@ -448,7 +448,9 @@ export function errorMessageText(element, max = 160) {
 }
 
 export function passiveValidationMessage(element) {
-  return errorMessageText(element) || compactText(element?.validationMessage);
+  return errorMessageText(element)
+    || compactText(element?.validationMessage)
+    || (hasInvalidMarker(element) ? describedByText(element, 160) : "");
 }
 
 export function imagePreviewMeta(element) {

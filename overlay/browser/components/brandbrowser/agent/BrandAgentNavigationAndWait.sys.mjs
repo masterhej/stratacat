@@ -723,32 +723,59 @@ export class BrandAgentNavigationAndWait {
       }
 
       if (!leased()) return { outcome: "lease_revoked" };
+      let after = pageIdentity(record);
+      const didNavigate = navigated || after.url !== baseline.url || after.innerWindowId !== baseline.innerWindowId;
+      if (didNavigate && !dialogs().length) {
+        const navSignals = await this._boundedProbe(
+          () => this._actorForTab(record)?.collectNavigationEffects?.({}, context),
+          Math.max(250, Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now())),
+        );
+        if (!leased() || navSignals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
+        if (navSignals && (!navSignals.outcome || navSignals.outcome === "done")) {
+          dom = navSignals;
+        }
+        after = pageIdentity(record);
+        if (navSignals?.title && !after.title) {
+          after.title = navSignals.title;
+        }
+        if (navSignals?.url && (!after.url || after.url === "about:blank")) {
+          after.url = navSignals.url;
+        }
+      }
       const challenge = await (challengeScan ?? scan());
       if (!leased()) return { outcome: "lease_revoked" };
       const pendingDialogs = dialogs();
-      const after = pageIdentity(record);
       attachDelta(result, baseline, after);
       const net = (record.network?.completedSince?.(baseline.netCompletionSeq, {
         excludeBackground: true, limit: 5,
       }) ?? []).map(({ id, method, path, url, status, type, error }) => ({
         id, method, path: sanitizeNetworkPath(path ?? url), status, type, ...(error ? { error } : {}),
       }));
+      const isBenignAuxRequest = item => {
+        const reqPath = String(item?.path ?? "");
+        const reqType = String(item?.type ?? "").toLowerCase();
+        return reqType === "icon" || /(?:^|\/)(?:favicon\.ico|apple-touch-icon[^/]*\.png)$/iu.test(reqPath);
+      };
       const pendingRequests = inFlight();
       const newTabs = session.events?.tabDeltaSince?.(baseline.eventSeq)?.newTabs ?? [];
       const downloads = Array.from(session.downloads?.values?.() ?? [])
         .filter(item => item.gen > baseline.downloadsGen && (!item.tab_id || item.tab_id === record.id))
         .map(({ id, filename, state }) => ({ id, filename, state }));
       const errors = dom.errors?.length ? dom.errors : net
-        .filter(item => item.status >= 400 || item.error)
+        .filter(item => (item.status >= 400 || item.error) && !isBenignAuxRequest(item))
         .map(item => item.error ? `${item.error} ${item.path}` : `HTTP ${item.status} ${item.path}`);
+      const urlChanged = baseline.url !== after.url;
+      const serverValidationError = didNavigate && Boolean(dom.invalid?.length || dom.errors?.length);
       const classified = classifyActionEffects({
         ...dom, errors, challenge, pendingDialogs, newTabs, downloads, pendingRequests,
-        navigated: navigated || after.url !== baseline.url || after.innerWindowId !== baseline.innerWindowId,
+        navigated: didNavigate,
+        url_changed: urlChanged,
+        server_validation_error: serverValidationError,
       });
       const page = classifyPage({ ...after, ...documentSignals(record), ...dom, challenge });
       const effects = {
         verdict: classified.verdict, next: classified.next,
-        url_changed: baseline.url !== after.url, url: after.url, title: after.title,
+        url_changed: urlChanged, url: after.url, title: after.title,
         gen: record.snapshotGen ?? 0, kind: page.kind, needs_human: page.needs_human,
         elapsed_ms: this._now() - start,
       };

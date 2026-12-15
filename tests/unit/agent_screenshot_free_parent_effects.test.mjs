@@ -178,9 +178,9 @@ test("forms default to allowed frames, text defaults to top and pages across fra
   };
   top.extract = child.extract = extract;
   const forms = await top.extractPage({ mode: "forms", format: "compact" }, context);
-  assert.equal(forms.forms.length, 2);
+  assert.equal(forms.forms, undefined);
+  assert.equal(forms.compact_forms, undefined);
   assert.match(forms.forms_compact, /@e9[\s\S]*@f1e9/);
-  assert.equal(forms.forms_compact, forms.compact_forms);
   assert.equal(forms.blocked_frames.length, 2);
   const queries = calls.filter(c => c.command === "ExtractPage");
   assert.ok(queries[1].args.max_chars < queries[0].args.max_chars);

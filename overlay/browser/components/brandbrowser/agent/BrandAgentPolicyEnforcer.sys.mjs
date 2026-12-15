@@ -602,6 +602,25 @@ export class BrandAgentPolicyEnforcer {
     return principal.originNoSuffix === parsedUrlOrigin;
   }
 
+  isSubframeUrlAllowed(global, url) {
+    const context = global?.browsingContext;
+    const top = context?.top ?? context;
+    const owner = numberOrZero(top?.agentJobOwnerId);
+    const session = this.registry.getSessionByJobOwnerId(owner);
+    if (!session || session.policyInvalid || !this.registry.isLeaseCurrent(session.jobOwnerId)) {
+      return { renderAllowed: false, domAllowed: false };
+    }
+    const found = this.registry.findTabByBrowsingContext(top);
+    const record = found?.session === session ? found.record : null;
+    if (!record) {
+      return { renderAllowed: false, domAllowed: false };
+    }
+    return {
+      renderAllowed: this.isSubframeAllowedForTab(session, record, url),
+      domAllowed: this.isDomAccessAllowedForTab(session, record, url),
+    };
+  }
+
   async modifyBrandPolicyOrigin(action, { brand, pattern, list = "navigate_allow" } = {}, meta = {}) {
     const hasManagementScope =
       meta?.internal === true ||

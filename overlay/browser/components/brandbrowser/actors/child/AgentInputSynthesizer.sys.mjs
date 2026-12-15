@@ -74,8 +74,8 @@ function humanRequired() {
 function sensitiveField(ref) {
   return {
     outcome: "invalid_params",
-    detail: "Sensitive fields cannot be set directly; use fill_secret.",
-    hint: "Call fill_secret with a configured secret_ref or local secret source.",
+    detail: "Sensitive fields cannot be set directly; use fill_secret (or fill_secret with source='generate' for new sign-up passwords).",
+    hint: "Call fill_secret with a configured secret_ref, local secret source, or {source:'generate', name:'...'} for a new password.",
     try: [{ tool: "fill_secret", ref }],
   };
 }
@@ -1271,7 +1271,26 @@ export class AgentInputSynthesizer {
     const matches = options.filter((option, i) => !disabled(option) &&
       (requested.has(option.value) || i === index || (label !== undefined && option.label === label)));
     if (!matches.length && !(select.multiple && Array.isArray(values) && !values.length)) {
-      return { outcome: "no_matching_option", selected_values: Array.from(select.selectedOptions ?? [], option => option.value) };
+      const available = options
+        .filter(option => !disabled(option))
+        .filter(option => {
+          const lbl = compactText(option.label || option.text);
+          const val = String(option.value ?? "");
+          if (!lbl && !val) return false;
+          return !(val === "" && /^(?:select|choose)\b/iu.test(lbl));
+        })
+        .map(option => {
+          const lbl = compactText(option.label || option.text);
+          const val = String(option.value ?? "");
+          return val && lbl && val !== lbl ? `${lbl} (${val})` : (lbl || val);
+        })
+        .slice(0, 25);
+      return {
+        outcome: "no_matching_option",
+        detail: "No enabled option matched.",
+        available,
+        selected_values: Array.from(select.selectedOptions ?? [], option => option.value),
+      };
     }
     if (select.multiple) {
       for (const option of options) {
@@ -1331,7 +1350,9 @@ export class AgentInputSynthesizer {
       return opened.length === 1 ? opened[0] : null;
     };
     let popup = find();
+    let didOpen = false;
     if (!popup) {
+      didOpen = true;
       const click = await this.click({ ref, expectedSnapshotGen, leaseEpoch });
       if (stale()) {
         return { failure: { outcome: "stale_ref" } };
@@ -1356,7 +1377,66 @@ export class AgentInputSynthesizer {
       return { failure: humanRequired() };
     }
     this._popupByTrigger.set(element, new WeakRef(popup));
-    return { popup, find };
+    return { popup, find, didOpen };
+  }
+
+  async _dismissPopup(target, popup, find = null) {
+    const active = () => {
+      const current = find?.() ?? popup;
+      return current?.isConnected && isElementVisible(current) ? current : null;
+    };
+    let openPopup = active();
+    if (!openPopup) {
+      return;
+    }
+    const { element, ref, expectedSnapshotGen, leaseEpoch } = target;
+    try {
+      await this.pressKey({ ref, key: "Escape", expectedSnapshotGen, leaseEpoch });
+    } catch {}
+    await this._nextFrame(this.win);
+    openPopup = active();
+    if (!openPopup) {
+      return;
+    }
+    // Dispatch an outside mousedown/mouseup (e.g. React-Select portals listen
+    // for document mousedown outside the trigger and listbox) and blur.
+    try {
+      const win = this.win;
+      const box = elementBox(openPopup);
+      const triggerBox = elementBox(element);
+      const candidates = [
+        [2, 2],
+        [Math.max(2, (win?.innerWidth ?? 1280) - 4), 2],
+        [2, Math.max(2, (win?.innerHeight ?? 800) - 4)],
+      ];
+      const inside = (b, x, y) => x >= b.left && x <= b.left + b.width && y >= b.top && y <= b.top + b.height;
+      const outside = candidates.find(([x, y]) => !inside(box, x, y) && !inside(triggerBox, x, y));
+      if (outside) {
+        const [ox, oy] = outside;
+        this._synthesizeMouse("mousedown", ox, oy, this._mouseData({ button: "left", clickCount: 1, buttons: 1 }));
+        this._synthesizeMouse("mouseup", ox, oy, this._mouseData({ button: "left", clickCount: 1, buttons: 0 }));
+      }
+    } catch {}
+    try {
+      element.blur?.();
+    } catch {}
+    await this._nextFrame(this.win);
+    openPopup = active();
+    if (!openPopup) {
+      return;
+    }
+    // Final fallback: click an explicit Close/Cancel button inside the popup dialog.
+    const closeBtn = Array.from(openPopup.querySelectorAll?.(BUTTONS) ?? []).find(btn =>
+      /^(?:close|cancel|dismiss)\b|^[×✕]$/iu.test(accessibleName(btn)) &&
+      isElementVisible(btn) && !disabled(btn) && !isElementInsideChallenge(btn));
+    if (closeBtn) {
+      const closeRef = this._mint(closeBtn, target);
+      if (closeRef) {
+        try {
+          await this.click({ ref: closeRef, expectedSnapshotGen, leaseEpoch });
+        } catch {}
+      }
+    }
   }
 
   async _selectCombo(target, { label, value, values, index }) {
@@ -1373,8 +1453,16 @@ export class AgentInputSynthesizer {
       return opened.failure;
     }
     let { popup } = opened;
+    const readOptions = container => Array.from(container?.querySelectorAll?.("[role='option'], [role='menuitem']") ?? [])
+      .filter(el => isElementVisible(el) && !disabled(el));
+    const readNames = opts => opts.map(el => accessibleName(el) || compactText(el.innerText ?? el.textContent));
+    // Capture the unfiltered option list BEFORE typing a search filter so
+    // failed lookups still report the real choices even when filtering yields 0 hits.
+    const initialNames = readNames(readOptions(popup)).filter(Boolean);
     const search = [element, ...element.querySelectorAll("input"), ...popup.querySelectorAll("input")]
       .find(el => isEditableElement(el) && isElementVisible(el) && !disabled(el));
+    const beforeSearchValue = search ? String(search.value ?? "") : "";
+    let filteredApplied = false;
     if (search && query) {
       if (isElementInsideChallenge(search)) {
         return humanRequired();
@@ -1386,14 +1474,17 @@ export class AgentInputSynthesizer {
         ref: search === element ? ref : this._mint(search, target), text: query, expectedSnapshotGen, leaseEpoch,
       });
       if (filtered.outcome !== "done") {
+        if (opened.didOpen) {
+          await this._dismissPopup(target, popup, opened.find);
+        }
         return filtered;
       }
+      filteredApplied = true;
       popup = opened.find() ?? popup;
       this._popupByTrigger.set(element, new WeakRef(popup));
     }
-    const options = Array.from(popup.querySelectorAll("[role='option'], [role='menuitem']"))
-      .filter(el => isElementVisible(el) && !disabled(el));
-    const names = options.map(el => accessibleName(el) || compactText(el.innerText ?? el.textContent));
+    const options = readOptions(popup);
+    const names = readNames(options);
     const needle = query.toLowerCase();
     let matches = [];
     if (Number.isInteger(index)) {
@@ -1410,10 +1501,43 @@ export class AgentInputSynthesizer {
       }
     }
     if (!matches.length) {
-      return { outcome: "option_not_found", detail: "No enabled option matched.", available: names.slice(0, 10) };
+      let available = names.filter(Boolean);
+      if (!available.length) {
+        available = initialNames;
+      }
+      if (!available.length && filteredApplied && search) {
+        try {
+          await this.fill({
+            ref: search === element ? ref : this._mint(search, target), text: beforeSearchValue, expectedSnapshotGen, leaseEpoch,
+          });
+          popup = opened.find() ?? popup;
+          available = readNames(readOptions(popup)).filter(Boolean);
+        } catch {}
+      } else if (filteredApplied && search) {
+        try {
+          await this.fill({
+            ref: search === element ? ref : this._mint(search, target), text: beforeSearchValue, expectedSnapshotGen, leaseEpoch,
+          });
+        } catch {}
+      }
+      if (opened.didOpen) {
+        await this._dismissPopup(target, popup, opened.find);
+      }
+      return { outcome: "option_not_found", detail: "No enabled option matched.", available: available.slice(0, 25) };
     }
     if (matches.length > 1) {
-      return { outcome: "ambiguous_option", detail: "Multiple options matched equally well.", candidates: matches.slice(0, 10).map(i => names[i]) };
+      const candidates = matches.slice(0, 10).map(i => names[i]);
+      if (filteredApplied && search) {
+        try {
+          await this.fill({
+            ref: search === element ? ref : this._mint(search, target), text: beforeSearchValue, expectedSnapshotGen, leaseEpoch,
+          });
+        } catch {}
+      }
+      if (opened.didOpen) {
+        await this._dismissPopup(target, popup, opened.find);
+      }
+      return { outcome: "ambiguous_option", detail: "Multiple options matched equally well.", candidates };
     }
     const option = options[matches[0]];
     const name = names[matches[0]];
@@ -1503,65 +1627,176 @@ export class AgentInputSynthesizer {
       return opened.failure;
     }
     const { element, expectedSnapshotGen, leaseEpoch } = target;
+    const targetYear = Number(iso.slice(0, 4));
+    const targetMonthNum = Number(iso.slice(5, 7));
+    const targetYm = iso.slice(0, 7);
+    const monthsDiff = ym => {
+      const y = Number(ym.slice(0, 4));
+      const m = Number(ym.slice(5, 7));
+      return (targetYear - y) * 12 + (targetMonthNum - m);
+    };
     const click = node => {
       const nodeRef = this._mint(node, target);
       return nodeRef
         ? this.click({ ref: nodeRef, expectedSnapshotGen, leaseEpoch })
         : Promise.resolve({ outcome: "stale_ref" });
     };
-    for (let moves = 0; moves <= 24; moves++) {
-      const grid = opened.find() ?? (opened.popup.isConnected && isElementVisible(opened.popup) ? opened.popup : null);
-      if (!grid) {
-        break;
+    // Fast trusted click for repeated month/year calendar buttons once the
+    // calendar is already visible in viewport, avoiding 6x RAF waits per step.
+    const stepClick = async (node, prevYm, readGrid) => {
+      if (!node?.isConnected || !isElementVisible(node) || disabled(node)) {
+        return { outcome: "not_interactable" };
       }
-      if (isElementInsideChallenge(grid)) {
+      if (isElementInsideChallenge(node)) {
         return humanRequired();
       }
-      const cells = Array.from(grid.querySelectorAll("[data-date], [aria-label]"))
-        .filter(isElementVisible)
-        .map(node => ({ node, date: calendarDate(node.getAttribute("data-date"), format) ??
-          calendarDate(node.getAttribute("aria-label"), format) }))
-        .filter(cell => cell.date);
-      const match = cells.find(cell => cell.date === iso && !disabled(cell.node));
-      if (match) {
-        const result = await click(match.node);
-        if (result.outcome !== "done") {
-          return result;
+      const win = this.win;
+      const rect = elementBox(node);
+      if (rect.width <= 0 || rect.height <= 0) {
+        return click(node);
+      }
+      const x = clamp(rect.left + rect.width / 2, 0, Math.max(0, (win?.innerWidth ?? 1280) - 1));
+      const y = clamp(rect.top + rect.height / 2, 0, Math.max(0, (win?.innerHeight ?? 800) - 1));
+      if (this._occlusionInfo(node, x, y)) {
+        return click(node);
+      }
+      try {
+        this._synthesizeMouse("mousemove", x, y, this._mouseData({ buttons: 0 }));
+        this._synthesizeMouse("mousedown", x, y, this._mouseData({ button: "left", clickCount: 1, buttons: 1 }));
+        this._synthesizeMouse("mouseup", x, y, this._mouseData({ button: "left", clickCount: 1, buttons: 0 }));
+      } catch {
+        return click(node);
+      }
+      await Promise.resolve();
+      const updated = readGrid();
+      if (!updated || updated.ym === prevYm) {
+        await this._nextFrame(win);
+      }
+      return { outcome: "done" };
+    };
+    const findCalendarContainer = grid => {
+      let container = grid;
+      for (let depth = 0; depth < 3 && container.parentElement; depth++) {
+        if (container.matches(DIALOG) || container.parentElement.matches(FIELD_BOUNDARY)) {
+          break;
         }
-        const committed = calendarDate(element.value, format) === iso ||
-          match.node.getAttribute("aria-selected") === "true";
-        return { outcome: committed ? "done" : "value_mismatch", value_after: outboundValue(element) };
+        container = container.parentElement;
       }
-      if (!cells.length || moves === 24) {
-        break;
-      }
-      const month = cells[Math.floor(cells.length / 2)].date.slice(0, 7);
-      if (iso.startsWith(month)) {
-        break;
-      }
-      const direction = iso < month ? /\bprev(?:ious)?\b/iu : /\bnext\b/iu;
-      const findNavigation = container => Array.from(container.querySelectorAll(BUTTONS)).find(button => {
+      return container;
+    };
+    const findNavButton = (grid, directionRe, yearOnly) => {
+      const test = container => Array.from(container.querySelectorAll(BUTTONS)).find(button => {
         const name = accessibleName(button);
-        return direction.test(name) && !/\byear\b/iu.test(name) && isElementVisible(button) && !disabled(button);
+        const isYear = /\byear\b/iu.test(name);
+        return directionRe.test(name) && (yearOnly ? isYear : !isYear) && isElementVisible(button) && !disabled(button);
       });
       let container = grid;
-      let nav = findNavigation(container);
+      let nav = test(container);
       for (let depth = 0; !nav && depth < 3 && container.parentElement; depth++) {
         if (container.matches(DIALOG) || container.parentElement.matches(FIELD_BOUNDARY)) {
           break;
         }
         container = container.parentElement;
-        nav = findNavigation(container);
+        nav = test(container);
       }
+      return nav;
+    };
+    const readGridState = () => {
+      const grid = opened.find() ?? (opened.popup.isConnected && isElementVisible(opened.popup) ? opened.popup : null);
+      if (!grid) return null;
+      const cells = Array.from(grid.querySelectorAll("[data-date], [aria-label]"))
+        .filter(isElementVisible)
+        .map(node => ({ node, date: calendarDate(node.getAttribute("data-date"), format) ??
+          calendarDate(node.getAttribute("aria-label"), format) }))
+        .filter(cell => cell.date);
+      const ym = cells.length ? cells[Math.floor(cells.length / 2)].date.slice(0, 7) : "";
+      return { grid, cells, ym };
+    };
+    const failAndClose = async result => {
+      if (opened.didOpen) {
+        await this._dismissPopup(target, opened.popup, opened.find);
+      }
+      return result;
+    };
+
+    // Fast path: if the calendar provides native year/month <select> dropdowns, use them first.
+    const initial = readGridState();
+    if (initial?.grid && !isElementInsideChallenge(initial.grid)) {
+      const container = findCalendarContainer(initial.grid);
+      const selects = Array.from(container.querySelectorAll("select")).filter(s => isElementVisible(s) && !disabled(s));
+      for (const sel of selects) {
+        const opts = Array.from(sel.options ?? []);
+        const yearOpt = opts.find(o => !disabled(o) && (String(o.value).trim() === String(targetYear) || compactText(o.label) === String(targetYear)));
+        if (yearOpt && opts.some(o => /^\d{4}$/u.test(String(o.value || o.label).trim()))) {
+          await this._selectNative(sel, { value: yearOpt.value });
+          await this._nextFrame(this.win);
+        }
+      }
+    }
+
+    const MAX_MOVES = 360;
+    let stuckMoves = 0;
+    let lastYm = "";
+    for (let moves = 0; moves <= MAX_MOVES; moves++) {
+      if (leaseEpoch && this._leaseEpoch && this._leaseEpoch !== leaseEpoch) {
+        return { outcome: "stale_ref" };
+      }
+      const state = readGridState();
+      if (!state) {
+        break;
+      }
+      const { grid, cells, ym: month } = state;
+      if (isElementInsideChallenge(grid)) {
+        return humanRequired();
+      }
+      const match = cells.find(cell => cell.date === iso && !disabled(cell.node));
+      if (match) {
+        const result = await click(match.node);
+        if (result.outcome !== "done") {
+          return failAndClose(result);
+        }
+        const committed = calendarDate(element.value, format) === iso ||
+          match.node.getAttribute("aria-selected") === "true";
+        if (!committed) {
+          return failAndClose({ outcome: "value_mismatch", value_after: outboundValue(element) });
+        }
+        return { outcome: "done", value_after: outboundValue(element) };
+      }
+      if (!cells.length || moves === MAX_MOVES || !month) {
+        break;
+      }
+      if (iso.startsWith(month)) {
+        break;
+      }
+      if (moves > 0) {
+        const prevDist = lastYm ? Math.abs(monthsDiff(lastYm)) : Infinity;
+        const currDist = Math.abs(monthsDiff(month));
+        if (month === lastYm || currDist >= prevDist) {
+          stuckMoves++;
+          if (stuckMoves >= 2) {
+            break;
+          }
+        } else {
+          stuckMoves = 0;
+        }
+      }
+      lastYm = month;
+      const dist = monthsDiff(month);
+      const direction = dist < 0 ? /\bprev(?:ious)?\b/iu : /\bnext\b/iu;
+      let nav = Math.abs(dist) >= 12 ? findNavButton(grid, direction, true) : null;
+      nav ??= findNavButton(grid, direction, false);
       if (!nav) {
         break;
       }
-      const result = await click(nav);
+      const result = await stepClick(nav, month, readGridState);
       if (result.outcome !== "done") {
-        return result;
+        return failAndClose(result);
       }
     }
-    return { outcome: "option_not_found", detail: "No enabled cell for the requested date was found within 24 months." };
+    return failAndClose({
+      outcome: "option_not_found",
+      detail: `No enabled cell for ${iso} was found in the calendar picker.`,
+    });
   }
 
   _verifiedFileList(fileList) {

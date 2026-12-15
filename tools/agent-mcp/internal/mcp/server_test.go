@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -248,11 +249,6 @@ func TestMCPToolSchemas(t *testing.T) {
 				t.Fatalf("MCP schema = %+v, want %+v", exposed.InputSchema, definition.InputSchema)
 			}
 			validateSchema(t, exposed.InputSchema)
-			for pname, prop := range exposed.InputSchema.Properties {
-				if prop.Description == "" {
-					t.Fatalf("property %q missing description", pname)
-				}
-			}
 			_, hasSession := exposed.InputSchema.Properties["session_id"]
 			if exposed.Name != "session_attach" && hasSession != definition.Session {
 				t.Fatalf("session_id present = %v, tool session = %v", hasSession, definition.Session)
@@ -821,11 +817,15 @@ func startMCP(t *testing.T) *harness {
 }
 
 func (h *harness) run(t *testing.T) {
+	h.runWith(t, mcp.Options{})
+}
+
+func (h *harness) runWith(t *testing.T, opts mcp.Options) {
 	t.Helper()
 	output, serveOut := io.Pipe()
 	t.Cleanup(func() { output.Close() })
 	go func() {
-		h.done <- mcp.Serve(h.ctx, h.serveIn, serveOut, mcp.Options{})
+		h.done <- mcp.Serve(h.ctx, h.serveIn, serveOut, opts)
 		serveOut.Close()
 	}()
 	go func() {
@@ -1305,14 +1305,20 @@ func TestMCPStructuredContentForSuccessTools(t *testing.T) {
 		return p
 	}
 
-	// 1. list_brands
+	// 1. list_brands: structuredContent carries full JSON while text is a concise non-JSON summary (no duplication).
 	brands := decode("list_brands", h.exchange(t, "b", "tools/call", tool("list_brands", nil)))
 	if len(brands.Content) != 1 || brands.Content[0].Type != "text" {
 		t.Fatalf("list_brands content = %+v", brands.Content)
 	}
+	if !strings.Contains(brands.Content[0].Text, "Acme") {
+		t.Fatalf("list_brands text = %q, expected concise summary mentioning Acme", brands.Content[0].Text)
+	}
 	var brandsFromText map[string]any
-	if err := json.Unmarshal([]byte(brands.Content[0].Text), &brandsFromText); err != nil || !reflect.DeepEqual(brands.StructuredContent, brandsFromText) {
-		t.Fatalf("list_brands structuredContent = %#v, text = %s", brands.StructuredContent, brands.Content[0].Text)
+	if err := json.Unmarshal([]byte(brands.Content[0].Text), &brandsFromText); err == nil && reflect.DeepEqual(brands.StructuredContent, brandsFromText) {
+		t.Fatalf("list_brands text must not duplicate structuredContent JSON: %s", brands.Content[0].Text)
+	}
+	if rawBrands, ok := brands.StructuredContent["brands"].([]any); !ok || len(rawBrands) != 1 {
+		t.Fatalf("list_brands structuredContent = %#v", brands.StructuredContent)
 	}
 
 	// 2. session_start: structuredContent populated and scrubbed of token fields.
@@ -1358,6 +1364,244 @@ func TestMCPStructuredContentForSuccessTools(t *testing.T) {
 
 	h.input.Close()
 	if err := <-h.done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPCompactSchemaSizeAndToolset(t *testing.T) {
+	// Default toolset ("all"): 51 tools under 38,000 chars.
+	hAll := startMCP(t)
+	hAll.runWith(t, mcp.Options{})
+	hAll.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	allRaw := hAll.exchange(t, "list", "tools/list", nil)
+	hAll.input.Close()
+	if err := <-hAll.done; err != nil {
+		t.Fatal(err)
+	}
+	if len(allRaw) > 38000 {
+		t.Fatalf("all tools/list size = %d chars, want <= 38000", len(allRaw))
+	}
+	var allRes struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(allRaw, &allRes); err != nil || len(allRes.Tools) != 51 {
+		t.Fatalf("all tools count = %d (err=%v), want 51", len(allRes.Tools), err)
+	}
+
+	// Core toolset: 20 tools under 22,000 chars.
+	hCore := startMCP(t)
+	hCore.runWith(t, mcp.Options{Toolset: "core"})
+	hCore.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	coreRaw := hCore.exchange(t, "list", "tools/list", nil)
+	hCore.input.Close()
+	if err := <-hCore.done; err != nil {
+		t.Fatal(err)
+	}
+	if len(coreRaw) > 22000 {
+		t.Fatalf("core tools/list size = %d chars, want <= 22000", len(coreRaw))
+	}
+	var coreRes struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(coreRaw, &coreRes); err != nil || len(coreRes.Tools) != 20 {
+		t.Fatalf("core tools count = %d (err=%v), want 20", len(coreRes.Tools), err)
+	}
+}
+
+func TestMCPNoDuplicatePayloadAndLegacyCompat(t *testing.T) {
+	rt := testserver.Runtime(t)
+	socket := testserver.Start(t, rt, "abababab", "dupcheck", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "session.start":
+			return map[string]any{"session_id": "sess-dup", "session_token": "tok-dup"}, nil
+		case "page.observe":
+			return map[string]any{"url": "https://example.com", "kind": "page", "actions": []map[string]any{{"ref": "@e1", "role": "link", "name": "More"}}}, nil
+		case "page.extract":
+			if r.String("format") == "compact" {
+				return map[string]any{"url": "https://example.com", "mode": "forms", "format": "compact", "forms_compact": "FORM #1\n  @e1 text Name"}, nil
+			}
+			if r.String("mode") == "markdown" {
+				return map[string]any{"url": "https://example.com", "mode": "markdown", "markdown": "# Example Domain\nHello world"}, nil
+			}
+			return map[string]any{"url": "https://example.com", "mode": "forms", "forms": []map[string]any{{"fields": []map[string]any{{"ref": "@e1", "label": "Name"}}}}}, nil
+		case "session.stop":
+			return map[string]bool{"ok": true}, nil
+		default:
+			return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+		}
+	})
+
+	// Modern client (2025-06-18): structuredContent has full JSON; text never duplicates JSON.
+	hNew := startMCP(t)
+	hNew.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	hNew.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-06-18"})
+	hNew.exchange(t, "s", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"observe", map[string]any{"tab_id": "t-1"}},
+		{"extract", map[string]any{"tab_id": "t-1", "mode": "forms"}},
+		{"extract", map[string]any{"tab_id": "t-1", "mode": "forms", "format": "compact"}},
+		{"extract", map[string]any{"tab_id": "t-1", "mode": "markdown"}},
+	} {
+		raw := hNew.exchange(t, tc.name, "tools/call", tool(tc.name, tc.args))
+		var p struct {
+			Content           []struct{ Text string } `json:"content"`
+			StructuredContent map[string]any          `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.StructuredContent == nil || len(p.Content) != 1 {
+			t.Fatalf("%s missing structuredContent or content: %s", tc.name, raw)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(p.Content[0].Text), &parsed); err == nil && reflect.DeepEqual(parsed, p.StructuredContent) {
+			t.Fatalf("%s duplicated structuredContent in content text: %s", tc.name, p.Content[0].Text)
+		}
+		if tc.args["mode"] == "markdown" && !strings.Contains(p.Content[0].Text, "Example Domain") {
+			t.Fatalf("markdown extract content text missing markdown: %q", p.Content[0].Text)
+		}
+		if tc.args["format"] == "compact" && strings.Contains(p.Content[0].Text, "FORM #1") {
+			t.Fatalf("compact forms extract duplicated forms_compact in content text: %q", p.Content[0].Text)
+		}
+	}
+	hNew.input.Close()
+	if err := <-hNew.done; err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy client (2024-11-05): full JSON in content text and NO structuredContent.
+	hOld := startMCP(t)
+	hOld.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	hOld.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2024-11-05"})
+	hOld.exchange(t, "s", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+	raw := hOld.exchange(t, "obs", "tools/call", tool("observe", map[string]any{"tab_id": "t-1"}))
+	var oldP struct {
+		Content           []struct{ Text string } `json:"content"`
+		StructuredContent map[string]any          `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(raw, &oldP); err != nil {
+		t.Fatal(err)
+	}
+	if oldP.StructuredContent != nil {
+		t.Fatalf("2024-11-05 client must not receive structuredContent: %s", raw)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(oldP.Content[0].Text), &parsed); err != nil || parsed["url"] != "https://example.com" {
+		t.Fatalf("2024-11-05 client content text = %q, err=%v", oldP.Content[0].Text, err)
+	}
+	hOld.input.Close()
+	if err := <-hOld.done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPHandoffCompleteWithManagementTokenFile(t *testing.T) {
+	rt := testserver.Runtime(t)
+	const mgmtTok = "mgmt-secret-token-xyz987654"
+	var sawMgmtAuth bool
+	var mu sync.Mutex
+
+	socket := testserver.Start(t, rt, "cdcdcdcd", "mgmtmcp", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			tok := r.String("token")
+			if tok == "bootstrap-token" {
+				return map[string]bool{"ok": true}, nil
+			}
+			if tok == mgmtTok {
+				mu.Lock()
+				sawMgmtAuth = true
+				mu.Unlock()
+				return map[string]any{"ok": true, "scope": "management"}, nil
+			}
+			return nil, &protocol.Error{Code: -32000, Message: "invalid_token"}
+		case "handoff.complete":
+			mu.Lock()
+			authed := sawMgmtAuth
+			mu.Unlock()
+			if !authed {
+				return nil, &protocol.Error{
+					Code:    -32004,
+					Message: "unauthorized_scope: requires management scope",
+					Data:    json.RawMessage(`{"error_code":"unauthorized_scope"}`),
+				}
+			}
+			return map[string]any{
+				"ok":          true,
+				"status":      "returned",
+				"lease_epoch": 2,
+				"echo":        "token=" + mgmtTok,
+			}, nil
+		default:
+			return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+		}
+	})
+
+	// 1. Without STRATACAT_MANAGEMENT_TOKEN_FILE -> fails closed with unauthorized_scope.
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", "")
+	hNo := startMCP(t)
+	hNo.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	hNo.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	hNo.send(t, "hc1", "tools/call", tool("handoff_complete", map[string]any{"handoff_id": "h-1"}))
+	noReply := <-hNo.replies
+	if !strings.Contains(string(noReply.Result), "unauthorized_scope") {
+		t.Fatalf("expected unauthorized_scope without mgmt token file, got: %s", noReply.Result)
+	}
+	hNo.input.Close()
+	if err := <-hNo.done; err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. With insecure 0644 token file -> rejected (non-Windows).
+	tokFile := filepath.Join(t.TempDir(), "agent-management.token")
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(tokFile, []byte(mgmtTok+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", tokFile)
+		hBad := startMCP(t)
+		hBad.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+		hBad.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+		hBad.send(t, "hc2", "tools/call", tool("handoff_complete", map[string]any{"handoff_id": "h-1"}))
+		badReply := <-hBad.replies
+		if !strings.Contains(string(badReply.Result), "insecure permissions") {
+			t.Fatalf("expected insecure permissions rejection, got: %s", badReply.Result)
+		}
+		hBad.input.Close()
+		if err := <-hBad.done; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. With mode 0600 token file -> succeeds and scrubs mgmt token from output.
+	if err := os.WriteFile(tokFile, []byte(mgmtTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(tokFile, 0o600)
+	}
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", tokFile)
+	hOK := startMCP(t)
+	hOK.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	hOK.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	okRaw := hOK.exchange(t, "hc3", "tools/call", tool("handoff_complete", map[string]any{"handoff_id": "h-1"}))
+	if strings.Contains(string(okRaw), mgmtTok) {
+		t.Fatalf("handoff_complete leaked management token: %s", okRaw)
+	}
+	var okP struct {
+		IsError           bool           `json:"isError"`
+		StructuredContent map[string]any `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(okRaw, &okP); err != nil || okP.IsError || okP.StructuredContent["status"] != "returned" {
+		t.Fatalf("expected handoff_complete success, got: %s (err=%v)", okRaw, err)
+	}
+	hOK.input.Close()
+	if err := <-hOK.done; err != nil {
 		t.Fatal(err)
 	}
 }

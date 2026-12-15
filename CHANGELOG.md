@@ -10,6 +10,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Minor releases (`1.x.0`):** Backward-compatible additive RPC methods, optional parameters, and new response fields. Protocol version bumps minor (`1.1` to `1.2`). Clients negotiate capabilities via `agent.info`.
 - **Major releases (`x.0.0`):** Breaking RPC schema, authentication, or CLI contract changes. Protocol version bumps major.
 
+## [Unreleased]
+
+### Added
+- **Generated password vault (`fill_secret` `source: "generate"` & CLI `stratacat-agent secret list|show`):** Bots can now generate and inject strong 24-character passwords during sign-up without any pre-configured operator secret environment variables. Generated credentials persist in a mode `0600` local vault (`$XDG_STATE_HOME/stratacat/agent/generated-secrets.json` or `STRATACAT_GENERATED_SECRETS_FILE`) scoped by `(brand, origin, name)`, reuse the exact password across matching fields (such as Password and Confirm password) unless `rotate: true` is passed, support filling multiple targets in one call via `refs: [...]`, remain hidden from model outputs and logs, and are retrievable by the owner via `stratacat-agent secret list` and `stratacat-agent secret show`.
+- **MCP `--toolset core|all` option:** Added `--toolset core` on `stratacat-agent mcp` to advertise the 20 core browsing tools (~17.3k chars, ~4.3k tokens) alongside the default 51-tool set.
+- **MCP management scope for `handoff_complete`:** MCP servers started with `STRATACAT_MANAGEMENT_TOKEN_FILE` (mode `0600` regular file, symlink-rejected) now authenticate management-scoped tools such as `handoff_complete` over a dedicated management connection while continuing to fail closed with `unauthorized_scope` when unset.
+
+### Fixed
+- **Monotonic non-recycled refs & handoff stability:** Switched per-tab ref counters (`refCountersByTopBC`) to strictly monotonic allocation across navigations and process swaps, stopped recycling indices on element GC, preserved same-session element ref numbers across human handoff `leaseEpoch` bumps while still rejecting stale cross-page or removed-element refs safely with `stale_ref` (never clicking a different element), and returned `done` when a legitimate click navigates mid-reply.
+- **Server-rendered validation errors & fast-navigation titles in `effects`:** Added child `collectNavigationEffects` after post-action navigations so server-rendered `aria-invalid`, `aria-describedby`, and `.err` messages report `verdict: "validation_error"` instead of `navigated`, and hydrated `effects.title` / `delta.title_after` from the child document when parent `contentTitle` IPC lags.
+- **Multi-year date picker navigation & clean popup dismissal:** Extended calendar widget walking up to 360 months (30 years) with year `<select>` / prev-next year button support, stuck-calendar early exit, and reliable popup dismissal (`Escape` / outside click / close button) on failure.
+- **Compact forms extraction (`format: "compact"`):** Omitted duplicate `forms` and `compact_forms` fields when `extract(mode="forms", format="compact")` is requested, cutting payload size by 60-68% vs default JSON.
+- **Actionable option errors (`option_not_found` / `ambiguous_option`):** Native `<select>` and searchable combobox errors now include up to 25 valid enabled options captured before search filtering, and searchable comboboxes restore the filter input and close their popup on failure.
+- **Blocked cross-origin `about:blank` iframe detection:** Detected cross-origin iframes blocked by `AgentContentPolicy` (left at `about:blank` with the parent principal) via host element `src` and `isSubframeUrlAllowed`, excluding them from `frames.ok` and reporting them in `frames.blocked` with `reason: "frame_not_allowed"`.
+- **Duplicate action row disambiguation in `observe`:** Added scrubbed row `context` exclusively on actions sharing an identical `(role, name)` pair (zero extra bytes on unique actions).
+- **Favicon 404 noise in `effects.errors`:** Excluded automatic `favicon.ico` / `apple-touch-icon` / `type: "icon"` 404s when synthesizing `effects.errors` while preserving them in `effects.net`.
+- **Compact MCP `tools/list` schema & zero payload duplication:** Reduced default 51-tool `tools/list` schema from 76.7k chars to 33.0k chars (-57%) without dropping tools or truncating descriptions, and eliminated `content[].text` / `structuredContent` JSON duplication (concise summaries or readable markdown in `content[].text` alongside full `structuredContent` on MCP `2025-06-18`/`2025-11-25`, full JSON in `content[].text` without `structuredContent` on `2024-11-05`).
+- **Hardened Linux GTK `SIGTERM` shutdown:** Updated `widget/gtk/nsAppShell.cpp` (`0031-sigterm-graceful-shutdown.patch`) to invoke `nsIAppStartup::Quit(nsIAppStartup::eForceQuit)` on `SIGTERM`, guard the non-blocking signal pipe with an async-signal-safe `sTermQuitPending` flag, and restore `SIG_DFL` once shutdown starts so a single `SIGTERM` closes GUI windows and exits reliably.
+
 ## [1.3.0] - 2026-12-15
 
 ### Added

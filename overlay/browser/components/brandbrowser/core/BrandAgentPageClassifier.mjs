@@ -653,11 +653,19 @@ export function classifyActionEffects(input = {}) {
     || (typeof pendingRequestCount === "number" && pendingRequestCount > 0)
     || (typeof pendingRequestCount !== "number" && pendingRequestItems.length > 0);
 
+  const serverValidationFailure = Boolean(input.server_validation_error || input.serverValidationError)
+    || (input.url_changed === false && (validationError || errors.length > 0))
+    || (input.urlChanged === false && (validationError || errors.length > 0));
+
   let verdict = "nothing_changed";
   if (challengeAppeared) {
     verdict = "challenge_appeared";
   } else if (dialogOpened) {
     verdict = "dialog_opened";
+  } else if (serverValidationFailure && validationError) {
+    verdict = "validation_error";
+  } else if (serverValidationFailure && errors.length > 0) {
+    verdict = "error_message";
   } else if (navigated) {
     verdict = "navigated";
   } else if (newTabs.length > 0) {
