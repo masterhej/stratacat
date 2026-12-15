@@ -141,6 +141,8 @@ export class BrandAgentSessionService {
       registry: this.registry,
       policyEnforcer: this.policyEnforcer,
       tabController: this.tabController,
+      touchSession: session => this.touchSession(session),
+      extendSessionForHandoff: (session, target) => this.extendSessionForHandoff(session, target),
       catalog,
       fileBroker,
       now,
@@ -1034,6 +1036,20 @@ export class BrandAgentSessionService {
     }
     renewSessionExpiry(session, { now: this._now() });
     this.rescheduleSessionExpiry(session);
+  }
+
+  extendSessionForHandoff(session, targetExpiresAt) {
+    if (!session || this.registry.isTerminalSession(session)) {
+      return;
+    }
+    const hardLimit = session.hardExpiresAt != null ? numberOrZero(session.hardExpiresAt) : Infinity;
+    const desired = Math.min(hardLimit, Math.max(numberOrZero(session.expiresAt), numberOrZero(targetExpiresAt)));
+    if (desired > numberOrZero(session.expiresAt)) {
+      session.expiresAt = desired;
+      session.lastActivityAt = this._now();
+      this.rescheduleSessionExpiry(session);
+      this.policyEnforcer.publishContentPolicies();
+    }
   }
 
   rescheduleSessionExpiry(session) {

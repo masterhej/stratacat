@@ -285,8 +285,13 @@ export class BrandAgentNetworkObserver {
     const { record } = found;
     const info = readChannelValue(() => channel.loadInfo);
     const isDoc = tracked?.isDoc ?? (numberOrZero(info?.externalContentPolicyType) === TYPE_DOCUMENT);
-    const current = tracked ? tracked.navigation === record.activeNavigation :
+    // Redirects can share a navigation tracker, and page-initiated loads can lack one.
+    const superseded = isDoc && record._lastDocChannelKey != null && record._lastDocChannelKey !== key;
+    // An early prompt can settle the navigation before its last document stops.
+    const latestDocument = isDoc && !record.activeNavigation && record._lastDocChannelKey === key;
+    const matchesNavigation = tracked ? tracked.navigation === record.activeNavigation :
       !record.activeNavigation?.staleChannelKeys?.has(key);
+    const current = !superseded && (latestDocument || matchesNavigation);
     return { record, info, isDoc, current, navigation: tracked?.navigation ?? null };
   }
 
@@ -367,6 +372,9 @@ export class BrandAgentNetworkObserver {
     this._rememberChannelEntry(key, found.record, startedEntry);
     if (isDoc) {
       found.record._lastDocChannelKey = key;
+      found.record.lastDocumentHeaders = null;
+      found.record.lastHttpStatus = null;
+      found.record.lastNetError = null;
       found.record.activeNavigation?.noteDocChannelStart?.(key);
     }
   }
@@ -628,17 +636,24 @@ export class BrandAgentNetworkObserver {
     this._rememberChannelEntry(key, record, entry);
     if (isDoc && status > 0 && current) {
       record.activeNavigation?.noteResponseStatus(status);
+      const docHeaders = {};
+      for (const name of ["cf-mitigated", "x-amzn-waf-action"]) {
+        const value = responseHeader(httpChan, responseHeaders, name);
+        if (typeof value === "string" && value.trim()) {
+          docHeaders[name] = value.trim();
+        }
+      }
+      record.lastDocumentHeaders = docHeaders;
+      record.lastHttpStatus = status;
+      record.lastNetError = null;
     }
-    // An early prompt may already have settled the navigation waiter.
-    // A same-channel ContinueDoAuthRetry reuses key when credentials succeed,
-    // so any non-401/407 response on the current document clears the challenge.
-    const latestDocument = !record.activeNavigation && record._lastDocChannelKey === key;
-    if (isDoc && status > 0 && status !== 401 && status !== 407 && (current || latestDocument) &&
+    // ContinueDoAuthRetry reuses the channel key when credentials succeed.
+    if (isDoc && status > 0 && status !== 401 && status !== 407 && current &&
         record.pendingAuthChallenge) {
       clearHttpAuthState(this.registry.getSession?.(record.ownerSessionId), record);
       this._notifyStatus();
     }
-    if (isDoc && status === 401 && (current || latestDocument)) {
+    if (isDoc && status === 401 && current) {
       let wwwAuth = "";
       try {
         wwwAuth = httpChan.getResponseHeader?.("WWW-Authenticate") ?? "";
@@ -734,12 +749,20 @@ export class BrandAgentNetworkObserver {
     const nsStatus = readChannelValue(() => channel.status) ?? 0;
     const netError = !isSuccessNsResult(nsStatus) ? nsResultName(nsStatus) : null;
     const tracker = isDoc && current ? record.activeNavigation : null;
-    const effectiveStatus = status || tracker?.httpStatus || 0;
+    const effectiveStatus = status || tracker?.httpStatus || (isDoc && current ? record.lastHttpStatus : 0) || 0;
     const isTransition = netError === "NS_BINDING_REDIRECTED" ||
       ((netError === "NS_ERROR_NET_EMPTY_RESPONSE" || netError === "NS_ERROR_NET_ERROR_RESPONSE") &&
         effectiveStatus >= 400);
     this.registry.untrackChannel(key);
     if (isDoc) {
+      if (current) {
+        if (netError && !isTransition) {
+          record.lastNetError = netError;
+        } else if (!netError && status > 0) {
+          record.lastHttpStatus = status;
+          record.lastNetError = null;
+        }
+      }
       found.navigation?.noteDocChannelStop?.(key);
       record.activeNavigation?.noteDocChannelStop?.(key);
     }

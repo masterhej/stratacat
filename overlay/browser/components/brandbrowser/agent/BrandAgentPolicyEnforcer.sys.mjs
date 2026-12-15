@@ -8,6 +8,7 @@ import { BrandAgentRegistry } from "resource:///modules/brandbrowser/agent/Brand
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import {
   intersectOriginPolicies,
+  isAllowedSrcdocSubframe,
   isAllowedSystemErrorPage,
   isDomAccessAllowed,
   isNavigationAllowed,
@@ -302,6 +303,7 @@ export class BrandAgentPolicyEnforcer {
         continue;
       }
       policies.set(session.jobOwnerId, {
+        userContextId: numberOrZero(session.userContextId),
         origins: Array.isArray(session.allowedOrigins) ? [...session.allowedOrigins] : [],
         frameAllow: Array.isArray(session.frameOrigins) ? [...session.frameOrigins] : [],
         allowKnownEmbeds: session.allowKnownEmbeds !== false,
@@ -444,7 +446,14 @@ export class BrandAgentPolicyEnforcer {
     const spec = uri?.spec ?? String(uri ?? "");
     const now = this._now();
     if (subdocument) {
-      return isSubframeAllowed(spec, policy, now);
+      if (isSubframeAllowed(spec, policy, now)) {
+        return true;
+      }
+      const triggeringPrincipal = info?.triggeringPrincipal ?? info?.loadingPrincipal;
+      const userContextId = triggeringPrincipal?.originAttributes?.userContextId;
+      return session.userContextId > 0 &&
+        (userContextId == null || numberOrZero(userContextId) === numberOrZero(session.userContextId)) &&
+        isAllowedSrcdocSubframe(spec, policy, info, now);
     }
     return isNavigationAllowed(spec, policy, now) ||
       isAllowedSystemErrorPage(spec, policy, info, now);
@@ -570,8 +579,15 @@ export class BrandAgentPolicyEnforcer {
     const url = global.documentURI?.spec;
     if (!record || !principal || principal.isSystemPrincipal ||
         principal.originAttributes?.privateBrowsingId ||
-        numberOrZero(principal.originAttributes?.userContextId) !== numberOrZero(session.userContextId) ||
-        !this.isDomAccessAllowedForTab(session, record, url)) {
+        numberOrZero(principal.originAttributes?.userContextId) !== numberOrZero(session.userContextId)) {
+      return false;
+    }
+    if (url === "about:srcdoc") {
+      return context !== top && session.userContextId > 0 && !principal.isNullPrincipal &&
+        /^https?:\/\//iu.test(String(principal.originNoSuffix ?? "")) &&
+        this.isDomAccessAllowedForTab(session, record, principal.originNoSuffix);
+    }
+    if (!this.isDomAccessAllowedForTab(session, record, url)) {
       return false;
     }
     if (url === "about:blank") {

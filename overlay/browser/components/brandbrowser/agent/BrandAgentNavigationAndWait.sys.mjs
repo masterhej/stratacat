@@ -14,6 +14,11 @@ import {
   detectChallengeFromSignals,
 } from "resource:///modules/brandbrowser/core/BrandAgentChallenges.mjs";
 import {
+  classifyPage,
+  classifyActionEffects,
+  sanitizeNetworkPath,
+} from "resource:///modules/brandbrowser/core/BrandAgentPageClassifier.mjs";
+import {
   TabNavigationTracker,
   formatBlockAttribution,
   matchUrlPattern,
@@ -24,9 +29,72 @@ import {
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 
 const WAIT_POLL_MS = 50;
+const EFFECT_POLL_MS = 40;
+const EFFECT_PROBE_TIMEOUT_MS = 250;
 const CHALLENGE_SCAN_TIMEOUT_MS = 250;
 const SECRET_NONCE_TTL_MS = 5000;
 const MAX_SECRET_NONCES = 64;
+
+const textEncoder = new TextEncoder();
+
+function byteLength(value) {
+  return textEncoder.encode(JSON.stringify(value)).byteLength;
+}
+
+function documentSignals(record) {
+  return {
+    http_status: record.lastHttpStatus,
+    response_headers: record.lastDocumentHeaders,
+    net_error: record.lastNetError,
+    webauthnBlocked: record.lastChallenge?.indicator === "webauthn_prompt",
+  };
+}
+
+function pageIdentity(record) {
+  return {
+    url: record.browser?.currentURI?.spec ?? record.url ?? "",
+    title: record.browser?.contentTitle ?? record.tab?.label ?? "",
+    innerWindowId: record.browser?.browsingContext?.currentWindowGlobal?.innerWindowId ?? 0,
+  };
+}
+
+function attachDelta(result, before, after) {
+  if (before.url !== after.url || before.title !== after.title) {
+    result.delta = {
+      url_before: before.url, url_after: after.url,
+      title_before: before.title, title_after: after.title,
+    };
+  }
+}
+
+function budgetObservation(observation, maxBytes) {
+  if (byteLength(observation) <= maxBytes) return observation;
+  observation.truncated = true;
+  // Find the longest prefix that fits without repeatedly encoding large lists.
+  for (const key of ["images", "actions", "messages", "forms", "blockers", "pending_dialogs", "kinds"]) {
+    const items = observation[key];
+    if (!items?.length) continue;
+    observation[key] = [];
+    if (byteLength(observation) > maxBytes) continue;
+    let low = 0;
+    let high = items.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      observation[key] = items.slice(0, mid);
+      if (byteLength(observation) <= maxBytes) low = mid;
+      else high = mid - 1;
+    }
+    observation[key] = items.slice(0, low);
+    return observation;
+  }
+  // Very small budgets can be smaller than the metadata alone.
+  for (const key of ["frames", "title", "url", "images", "pending_dialogs", "blockers",
+    "forms", "messages", "actions", "kinds", "ready_state", "challenge"]) {
+    delete observation[key];
+    if (byteLength(observation) <= maxBytes) break;
+  }
+  return observation;
+}
 
 export class BrandAgentNavigationAndWait {
   constructor({
@@ -39,6 +107,7 @@ export class BrandAgentNavigationAndWait {
     tabResolver = null,
     assertSessionMutable = null,
     onTabMutated = null,
+    uploadFiles = null,
     now = () => Date.now(),
     setTimer = (fn, ms) => setTimeout(fn, ms),
     clearTimer = id => clearTimeout(id),
@@ -71,6 +140,7 @@ export class BrandAgentNavigationAndWait {
       ? assertSessionMutable
       : () => {};
     this._onTabMutated = typeof onTabMutated === "function" ? onTabMutated : () => {};
+    this._uploadFiles = uploadFiles ?? (() => ({ outcome: "unsupported", detail: "File uploads are unavailable" }));
     this._now = now;
     this._setTimer = setTimer;
     this._clearTimer = clearTimer;
@@ -91,6 +161,30 @@ export class BrandAgentNavigationAndWait {
     if (id != null) {
       this._activeTimers.delete(id);
       this._clearTimer(id);
+    }
+  }
+
+  // Effect probes are best effort. A busy or disappearing content process
+  // must not hold the mutation queue past the observation deadline.
+  async _boundedProbe(query, timeoutMs) {
+    let timer;
+    try {
+      const pending = query();
+      if (!pending?.then) return pending;
+      if (timeoutMs <= 0) {
+        pending.catch(() => {});
+        return null;
+      }
+      return await Promise.race([
+        pending,
+        new Promise(resolve => {
+          timer = this._trackTimer(() => resolve(null), timeoutMs);
+        }),
+      ]);
+    } catch {
+      return null;
+    } finally {
+      this._untrackTimer(timer);
     }
   }
 
@@ -125,39 +219,36 @@ export class BrandAgentNavigationAndWait {
     text = "",
     webauthnBlocked = false,
     forceScan = false,
+    scanTimeoutMs = CHALLENGE_SCAN_TIMEOUT_MS,
   } = {}) {
     if (!session || !record) {
       return null;
     }
     let detected = null;
-    const actor = this._actorForTab(record);
-    if (forceScan && actor && typeof actor.detectChallenge === "function") {
-      let scanTimer = null;
-      try {
-        const res = await Promise.race([
-          actor.detectChallenge(this.actorContext(session, record)),
-          new Promise(resolve => {
-            scanTimer = this._trackTimer(() => resolve(null), CHALLENGE_SCAN_TIMEOUT_MS);
-          }),
-        ]);
-        if (res?.challenge) {
-          detected = res.challenge;
-        }
-      } catch {} finally {
-        this._untrackTimer(scanTimer);
+    if (forceScan && scanTimeoutMs > 0) {
+      const res = await this._boundedProbe(() => this._actorForTab(record)?.detectChallenge?.({
+        ...this.actorContext(session, record), snapshotGen: record.snapshotGen,
+      }), scanTimeoutMs);
+      if (res?.challenge && !res.challenge.passive && res.challenge.type !== "recaptcha_passive") {
+        detected = res.challenge;
       }
     }
     if (!detected) {
       const effectiveTitle = String(title || record.browser?.contentTitle || record.tab?.label || "");
       const effectiveText = String(text || "");
       const hasWebAuthn = Boolean(webauthnBlocked || record.lastChallenge?.indicator === "webauthn_prompt");
-      if (effectiveTitle || effectiveText || hasWebAuthn) {
+      if (effectiveTitle || effectiveText || hasWebAuthn || record.lastDocumentHeaders) {
         detected = detectChallengeFromSignals({
           title: effectiveTitle,
           textSample: effectiveText,
           webauthnBlocked: hasWebAuthn,
+          headers: record.lastDocumentHeaders ?? null,
         });
       }
+    }
+    if (record.state === "handoff" ||
+        this.registry.isLeaseCurrent?.(session.jobOwnerId, record.leaseEpoch ?? session.leaseEpoch, record.id) === false) {
+      return null;
     }
     if (detected) {
       record.lastChallenge = detected;
@@ -289,6 +380,10 @@ export class BrandAgentNavigationAndWait {
         browser.loadURI(uri, options);
         if (requestedUrl === "about:blank") {
           record.url = "about:blank";
+          record.lastDocumentHeaders = null;
+          record.lastHttpStatus = null;
+          record.lastNetError = null;
+          record.lastChallenge = null;
         }
       } else if (operation === "back") {
         browser.goBack();
@@ -402,8 +497,13 @@ export class BrandAgentNavigationAndWait {
     if (!actor) {
       throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
     }
+    // Leave room for the page classification added after capture.
+    const maxBytes = params.max_bytes ?? 24576;
+    const reserve = byteLength({ page_kind: "captcha_passive", needs_human: false });
+    const minimal = byteLength({ snapshot_gen: Number.MAX_SAFE_INTEGER, truncated: true });
     const snapshot = await actor.captureSnapshot({
       ...params,
+      max_bytes: maxBytes <= 80 ? maxBytes : Math.max(minimal, maxBytes - reserve),
       ...context,
       pending_dialogs: this.dialogsAndAuth.pendingDialogsForTab(session, record.id),
     });
@@ -413,11 +513,80 @@ export class BrandAgentNavigationAndWait {
     if (snapshot?.snapshot_gen != null) {
       record.snapshotGen = snapshot.snapshot_gen;
     }
-    return this.annotateChallenge(session, record, snapshot, {
-      title: snapshot?.title ?? "",
-      text: snapshot?.compact_tree ?? "",
-      forceScan: !snapshot?.challenge,
+    if (!snapshot || (snapshot.outcome && snapshot.outcome !== "done")) return snapshot;
+    await this.annotateChallenge(session, record, snapshot, {
+      title: snapshot.title ?? "",
+      text: snapshot.compact_tree ?? "",
+      forceScan: !snapshot.challenge,
     });
+    if (!snapshot.unchanged) {
+      const blockers = snapshot.blockers ?? [];
+      const page = classifyPage({
+        ...snapshot, ...documentSignals(record), textSample: snapshot.compact_tree,
+        modal: blockers.find(item => item.kind === "dialog"),
+        consent: blockers.find(item => item.kind === "consent" || item.kind === "cookie_banner"),
+      });
+      snapshot.page_kind = page.kind;
+      snapshot.needs_human = page.needs_human;
+    }
+    // A challenge discovered by the follow-up scan was not in the actor budget.
+    if (byteLength(snapshot) > maxBytes) {
+      snapshot.truncated = true;
+      const priority = ["challenge", "page_kind", "needs_human", "snapshot_gen", "truncated"];
+      const payload = new Set([
+        "hidden_controls", "blockers", "blocked_frames", "tree", "compact_tree",
+        "pending_dialogs", "title", "viewport", "url",
+        ...Object.keys(snapshot).filter(key => !priority.includes(key)),
+      ]);
+      for (const key of [...payload, ...priority]) {
+        if (!(key in snapshot)) continue;
+        delete snapshot[key];
+        if (byteLength(snapshot) <= maxBytes) break;
+      }
+    }
+    return snapshot;
+  }
+
+  async observePage(session, params = {}) {
+    const record = this._tab(session, params.tab_id);
+    if (params._allowDuringReturn !== true) this._assertSessionMutable(session, record);
+    if (record.state === "handoff") {
+      throw agentError("handoff_pending", "Tab is currently handed off to a human", {
+        tab_id: record.id, handoff_id: record.handoffId ?? null,
+      });
+    }
+    const actor = this._actorForTab(record);
+    if (!actor) throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
+    const context = { ...this.actorContext(session, record), snapshotGen: record.snapshotGen ?? 0 };
+    const raw = await actor.observePage(params, context);
+    if (record.state === "handoff" || !session.tabs.has(record.id) ||
+        this.registry.isLeaseCurrent?.(context.jobOwnerId, context.leaseEpoch, record.id) === false ||
+        (record.leaseEpoch ?? session.leaseEpoch) !== context.leaseEpoch) {
+      return { outcome: "lease_revoked" };
+    }
+    if (raw?.outcome && raw.outcome !== "done") return raw;
+    const pendingDialogs = this.dialogsAndAuth.pendingDialogsForTab(session, record.id);
+    const classified = classifyPage({
+      ...raw, ...documentSignals(record), pending_dialogs: pendingDialogs,
+    });
+    const { kind, kinds, needs_human, human_reason, challenge } = classified;
+    record.lastChallenge = challenge;
+    const errors = new Set(raw.errors ?? []);
+    const messages = Array.from(new Set([...errors, ...(raw.messages ?? [])]))
+      .filter(text => typeof text === "string" && text)
+      .slice(0, 10)
+      .map(text => ({ kind: errors.has(text) ? "error" : "notice", text }));
+    return budgetObservation({
+      url: raw.url ?? "", title: raw.title ?? "", ready_state: raw.ready_state ?? "",
+      snapshot_gen: context.snapshotGen, kind, kinds, needs_human,
+      ...(needs_human && human_reason ? { human_reason } : {}),
+      ...(challenge ? { challenge } : {}),
+      blockers: raw.blockers ?? [], forms: raw.forms ?? [],
+      frames: raw.frames ?? { ok: 1, blocked: raw.blocked_frames ?? [] },
+      actions: raw.actions ?? [], messages,
+      ...(params.include_images !== false ? { images: raw.images ?? [] } : {}),
+      pending_dialogs: pendingDialogs,
+    }, Math.max(256, params.max_bytes ?? 8192));
   }
 
   async findElements(session, params) {
@@ -476,17 +645,143 @@ export class BrandAgentNavigationAndWait {
     return this.annotateChallenge(session, record, res);
   }
 
+  async _withActionEffects(session, record, {
+    settle = "auto", settle_ms = undefined, defaultSettleMs = 0, ref = null, deadlineMs = Infinity,
+  } = {}, actionFn) {
+    const budgetMs = Math.min(5000, settle_ms ?? defaultSettleMs);
+    if (settle === "none" || budgetMs <= 0 || deadlineMs <= this._now()) return actionFn();
+
+    const actor = this._actorForTab(record);
+    const context = { ...this.actorContext(session, record), snapshotGen: record.snapshotGen ?? 0 };
+    const baseline = {
+      ...pageIdentity(record),
+      netGen: record.network?.gen ?? 0,
+      netCompletionSeq: record.network?.completionSeq ?? 0,
+      eventSeq: session.events?.seq ?? 0,
+      downloadsGen: session.downloadsGen ?? 0,
+    };
+    const leased = () => record.state !== "handoff" &&
+      this.registry.isLeaseCurrent?.(context.jobOwnerId, context.leaseEpoch, record.id) !== false;
+    const dialogs = () => this.dialogsAndAuth.pendingDialogsForTab?.(session, record.id) ?? [];
+    const inFlight = () => record.network?.countInFlight?.({
+      excludeBackground: true, startedAfterGen: baseline.netGen,
+    }) ?? 0;
+    let end = deadlineMs;
+    try {
+      const armed = await this._boundedProbe(() => actor?.armEffects?.({ ref }, context),
+        Math.min(EFFECT_PROBE_TIMEOUT_MS, budgetMs, deadlineMs - this._now()));
+      if (armed?.outcome === "lease_revoked" || !leased()) return { outcome: "lease_revoked" };
+      const result = await actionFn();
+      if (!result || (result.outcome !== "done" && !result._allowEffectsOnPartial)) return result;
+
+      const start = this._now();
+      end = Math.min(start + budgetMs, deadlineMs);
+      let idleSince = start;
+      let dom = {};
+      let navigated = false;
+      const scan = () => this.detectPageChallenge(session, record, {
+        forceScan: true,
+        scanTimeoutMs: dialogs().length ? 0 : Math.min(CHALLENGE_SCAN_TIMEOUT_MS, end - this._now()),
+      });
+      let challengeScan;
+      while (this._now() < end) {
+        if (!leased()) return { outcome: "lease_revoked" };
+        if (dialogs().length) break;
+        const current = pageIdentity(record);
+        const justNavigated = !navigated && (current.innerWindowId !== baseline.innerWindowId || current.url !== baseline.url);
+        if (justNavigated) {
+          navigated = true;
+          dom = {};
+        }
+        const signals = await this._boundedProbe(() => navigated
+          ? this._actorForTab(record)?.pageState?.({}, context)
+          : actor?.collectEffects?.({ ref }, context), end - this._now());
+        if (!leased() || signals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
+        if (navigated) {
+          if (["interactive", "complete"].includes(signals?.ready_state)) break;
+        } else if (signals?.outcome === "navigated") {
+          navigated = true;
+          dom = {};
+        } else if (signals) {
+          dom = signals;
+        }
+        if (dialogs().length) break;
+        const now = this._now();
+        const pending = inFlight();
+        if (pending) idleSince = null;
+        else idleSince ??= now;
+        if (!navigated && !pending) {
+          if (!dom.dom_changed && now - start >= 100 &&
+              (record.network?.completionSeq ?? 0) === baseline.netCompletionSeq) break;
+          if (now - (dom.lastMutationAt || start) >= 100 && now - idleSince >= 150) break;
+        }
+        if (now >= end) break;
+        // Use the final poll interval for the challenge scan even if a
+        // long-running request keeps the network busy for the entire window.
+        if (end - now <= EFFECT_POLL_MS) challengeScan = scan();
+        await new Promise(resolve => this._trackTimer(resolve, Math.min(EFFECT_POLL_MS, end - now)));
+      }
+
+      if (!leased()) return { outcome: "lease_revoked" };
+      const challenge = await (challengeScan ?? scan());
+      if (!leased()) return { outcome: "lease_revoked" };
+      const pendingDialogs = dialogs();
+      const after = pageIdentity(record);
+      attachDelta(result, baseline, after);
+      const net = (record.network?.completedSince?.(baseline.netCompletionSeq, {
+        excludeBackground: true, limit: 5,
+      }) ?? []).map(({ id, method, path, url, status, type, error }) => ({
+        id, method, path: sanitizeNetworkPath(path ?? url), status, type, ...(error ? { error } : {}),
+      }));
+      const pendingRequests = inFlight();
+      const newTabs = session.events?.tabDeltaSince?.(baseline.eventSeq)?.newTabs ?? [];
+      const downloads = Array.from(session.downloads?.values?.() ?? [])
+        .filter(item => item.gen > baseline.downloadsGen && (!item.tab_id || item.tab_id === record.id))
+        .map(({ id, filename, state }) => ({ id, filename, state }));
+      const errors = dom.errors?.length ? dom.errors : net
+        .filter(item => item.status >= 400 || item.error)
+        .map(item => item.error ? `${item.error} ${item.path}` : `HTTP ${item.status} ${item.path}`);
+      const classified = classifyActionEffects({
+        ...dom, errors, challenge, pendingDialogs, newTabs, downloads, pendingRequests,
+        navigated: navigated || after.url !== baseline.url || after.innerWindowId !== baseline.innerWindowId,
+      });
+      const page = classifyPage({ ...after, ...documentSignals(record), ...dom, challenge });
+      const effects = {
+        verdict: classified.verdict, next: classified.next,
+        url_changed: baseline.url !== after.url, url: after.url, title: after.title,
+        gen: record.snapshotGen ?? 0, kind: page.kind, needs_human: page.needs_human,
+        elapsed_ms: this._now() - start,
+      };
+      for (const [key, items] of Object.entries({
+        invalid: dom.invalid, errors: classified.errors, notices: classified.notices,
+        net, opened: dom.opened, new_tabs: newTabs, downloads, pending_dialogs: pendingDialogs,
+      })) {
+        if (items?.length) effects[key] = items;
+      }
+      if (classified.challenge) result.challenge = effects.challenge = classified.challenge;
+      if (dom.dom_churn) effects.dom_churn = dom.dom_churn;
+      if (pendingRequests) effects.pending_requests = pendingRequests;
+      result.effects = effects;
+      return result;
+    } finally {
+      await this._boundedProbe(() => actor?.disarmEffects?.({ ref }, context),
+        dialogs().length ? 0 : Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now()));
+    }
+  }
+
   async performInput(session, action, params, chooserGrant = null) {
     const record = this._tab(session, params.tab_id);
     const actor = this._actorForTab(record);
     if (!actor) {
       throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
     }
-    const before = {
-      url: record.browser?.currentURI?.spec ?? "",
-      title: record.browser?.contentTitle ?? "",
-    };
-    const result = await this.dialogsAndAuth.raceWithTabSignals(
+    const before = pageIdentity(record);
+    const result = await this._withActionEffects(session, record, {
+      settle: chooserGrant ? "none" : params.settle,
+      settle_ms: params.settle_ms,
+      defaultSettleMs: ["click", "press_key", "select_option"].includes(action) ? 1500 : 0,
+      ref: params.ref ?? params.from_ref,
+    }, () => this.dialogsAndAuth.raceWithTabSignals(
       session,
       record,
       () => actor.performInput(action, params, {
@@ -495,84 +790,90 @@ export class BrandAgentNavigationAndWait {
         snapshotGen: record.snapshotGen,
       }),
       { allowSuspended: true },
-    );
-    if (result?.outcome === "done") {
-      const after = {
-        url: record.browser?.currentURI?.spec ?? "",
-        title: record.browser?.contentTitle ?? "",
-      };
-      if (before.url !== after.url || before.title !== after.title) {
-        result.delta = {
-          url_before: before.url,
-          url_after: after.url,
-          title_before: before.title,
-          title_after: after.title,
-        };
-      }
-    }
+    ));
+    if (result?.effects || result?.outcome === "lease_revoked") return result;
+    if (result?.outcome === "done") attachDelta(result, before, pageIdentity(record));
     const out = result ?? { outcome: "input_failed", detail: "no actor response" };
-    return this.annotateChallenge(session, record, out, { forceScan: Boolean(out?.delta) });
+    return this.annotateChallenge(session, record, out, { forceScan: Boolean(out.delta) });
+  }
+
+  async uploadFiles(session, params) {
+    const record = this._tab(session, params.tab_id);
+    return this._withActionEffects(session, record, {
+      settle: params.settle, settle_ms: params.settle_ms, defaultSettleMs: 1500, ref: params.ref,
+    }, () => this._uploadFiles(session, params));
   }
 
   async inputBatch(session, params) {
-    const results = [];
+    const record = this._tab(session, params.tab_id);
     const deadline = params.deadline_ms ?? (this._now() + (params.timeout_ms ?? 60000));
-    let failure;
-    let openedDialog = null;
-    let blockedPrompt = null;
-    for (const { action, ...fields } of params.steps) {
-      const remaining = deadline - this._now();
-      if (remaining <= 0) {
-        failure ??= "timeout";
-        break;
-      }
-      const batchRecord = this._tab(session, params.tab_id);
-      this._assertSessionMutable(session, batchRecord);
-      const args = Object.fromEntries(Object.entries(fields.params ?? fields).filter(([, value]) => value != null));
-      args.tab_id = params.tab_id;
-      if (action === "wait_for") {
-        args.timeout_ms = Math.min(remaining, Number(args.timeout_ms) || 10000);
-      }
-      const result = action === "wait_for"
-        ? await this.waitFor(session, args)
-        : await this.performInput(session, action, args);
-      results.push(result);
-      const succeeded = result.outcome === "done" || result.outcome === "matched";
-      if (!succeeded) {
+    const lastTarget = params.steps.findLast(step => step.ref || step.params?.ref);
+    let interrupted = false;
+    const response = await this._withActionEffects(session, record, {
+      settle: params.settle, settle_ms: params.settle_ms, defaultSettleMs: 1500,
+      ref: lastTarget?.ref ?? lastTarget?.params?.ref, deadlineMs: deadline,
+    }, async () => {
+      const results = [];
+      let failure;
+      let completed = 0;
+      let dialog, prompt;
+      for (const { action, ...fields } of params.steps) {
+        const remaining = deadline - this._now();
+        if (remaining <= 0) {
+          failure ??= "timeout";
+          break;
+        }
+        if (failure && (fields.if_ok ?? fields.params?.if_ok) === true) {
+          results.push({ outcome: "skipped", reason: "prior_step_failed" });
+          continue;
+        }
+        this._assertSessionMutable(session, this._tab(session, params.tab_id));
+        const args = Object.fromEntries(Object.entries(fields.params ?? fields)
+          .filter(([key, value]) => key !== "if_ok" && value != null));
+        args.tab_id = params.tab_id;
+        args.settle = "none";
+        let result;
+        if (action === "wait_for") {
+          args.timeout_ms = Math.min(remaining, Number(args.timeout_ms) || 10000);
+          result = await this.waitFor(session, args);
+        } else if (action === "upload_file") {
+          result = await this._uploadFiles(session, args);
+        } else {
+          result = await this.performInput(session, action, args);
+        }
+        results.push(result);
+        if (result.outcome === "done" || result.outcome === "matched") {
+          completed++;
+          continue;
+        }
         failure ??= result.outcome;
-        if (result.outcome === "dialog_opened") {
-          openedDialog = result.dialog ?? null;
+        if (["dialog_opened", "prompt_blocked", "lease_revoked", "human_required"].includes(result.outcome)) {
+          interrupted = true;
+          dialog = result.dialog;
+          prompt = result.prompt;
           break;
         }
-        if (result.outcome === "prompt_blocked") {
-          blockedPrompt = result.prompt ?? null;
-          break;
-        }
-        if (!params.continue_on_error) {
-          break;
-        }
+        if (!params.continue_on_error) break;
       }
-    }
-    const response = {
-      outcome: failure ?? "done",
-      completed_steps: results.filter(result => result.outcome === "done" || result.outcome === "matched").length,
-      total_steps: params.steps.length,
-      results,
-      ...(openedDialog ? { dialog: openedDialog } : {}),
-      ...(blockedPrompt ? { prompt: blockedPrompt } : {}),
-    };
-    if (params.snapshot_after && !openedDialog && !blockedPrompt) {
+      return {
+        outcome: failure ?? "done", completed_steps: completed, total_steps: params.steps.length, results,
+        ...(dialog ? { dialog } : {}), ...(prompt ? { prompt } : {}),
+        ...(failure && completed && !interrupted ? { _allowEffectsOnPartial: true } : {}),
+      };
+    });
+    delete response._allowEffectsOnPartial;
+    if (params.snapshot_after && !interrupted && response.outcome !== "lease_revoked") {
       if (this._now() >= deadline) {
-        response.outcome = failure ?? "timeout";
-        return response;
+        if (response.outcome === "done") response.outcome = "timeout";
+      } else {
+        this._assertSessionMutable(session, this._tab(session, params.tab_id));
+        response.snapshot = await this.capturePageSnapshot(session, {
+          tab_id: params.tab_id,
+          interactive_only: params.interactive_only,
+        });
       }
-      const snapRecord = this._tab(session, params.tab_id);
-      this._assertSessionMutable(session, snapRecord);
-      response.snapshot = await this.capturePageSnapshot(session, {
-        tab_id: params.tab_id,
-        interactive_only: params.interactive_only,
-      });
     }
+    if (response.effects || response.outcome === "lease_revoked") return response;
     const lastRecord = session.tabs?.get?.(String(params.tab_id)) ?? null;
     return this.annotateChallenge(session, lastRecord, response);
   }

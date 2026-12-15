@@ -57,6 +57,8 @@ export class BrandAgentHandoffService {
     persistSessionRegistry = null,
     wakeBrandSlotWaiters = null,
     touchSession = null,
+    extendSessionForHandoff = null,
+    observeTab = null,
     cancelSessionWork = null,
     isHeadless = null,
     now = () => Date.now(),
@@ -85,6 +87,22 @@ export class BrandAgentHandoffService {
     this._touchSession = typeof touchSession === "function"
       ? touchSession
       : session => { if (session) session.lastActivityAt = this._now(); };
+    this._extendSessionForHandoff = typeof extendSessionForHandoff === "function"
+      ? extendSessionForHandoff
+      : (session, target) => {
+        if (!session || this.registry.isTerminalSession(session)) {
+          return;
+        }
+        const hardLimit = session.hardExpiresAt != null ? numberOrZero(session.hardExpiresAt) : Infinity;
+        const desired = Math.min(hardLimit, numberOrZero(target));
+        if (desired > numberOrZero(session.expiresAt)) {
+          session.expiresAt = desired;
+          // Existing embedders reschedule the expiry timer through touchSession.
+          this._touchSession(session);
+          this.policyEnforcer.publishContentPolicies();
+        }
+      };
+    this._observeTab = observeTab;
     this._cancelSessionWork = typeof cancelSessionWork === "function" ? cancelSessionWork : () => {};
     this._isHeadlessOverride = typeof isHeadless === "function" ? isHeadless : null;
     this._now = now;
@@ -460,6 +478,9 @@ export class BrandAgentHandoffService {
       const nextEpoch = this._bumpHandoffEpoch(session, record);
       handoff.leaseEpoch = nextEpoch;
       this.syncSessionHandoffSummary(session);
+      if (outcome === "returned") {
+        this._touchSession(session);
+      }
       this.policyEnforcer.publishContentPolicies();
       session.events?.emit?.(outcome === "timed_out" ? "handoff_timed_out" : "handoff_completed", {
         handoff_id: handoff.id,
@@ -560,6 +581,7 @@ export class BrandAgentHandoffService {
 
     this.registry.handoffs.set(handoffId, handoff);
     this.syncSessionHandoffSummary(session);
+    this._extendSessionForHandoff(session, handoff.timeoutAt + 60000);
     this.policyEnforcer.publishContentPolicies();
 
     session.events?.emit?.("handoff_requested", {
@@ -600,7 +622,7 @@ export class BrandAgentHandoffService {
     };
   }
 
-  async finalizeHandoffRequest(sessionId, entered, wait = false) {
+  async finalizeHandoffRequest(sessionId, entered, wait = false, includeObservation = true) {
     if (!wait) {
       const { effective_timeout_s: _ignored, ...rest } = entered;
       return rest;
@@ -609,6 +631,7 @@ export class BrandAgentHandoffService {
       session_id: sessionId,
       handoff_id: entered.handoff_id,
       timeout_s: entered.effective_timeout_s,
+      include_observation: includeObservation,
     });
     return {
       ok: resolved.status === "returned" || resolved.status === "taken_over",
@@ -617,6 +640,7 @@ export class BrandAgentHandoffService {
       lease_epoch: resolved.lease_epoch,
       surface: entered.surface,
       reason: resolved.reason ?? entered.reason,
+      ...(resolved.observation ? { observation: resolved.observation } : {}),
     };
   }
 
@@ -630,20 +654,40 @@ export class BrandAgentHandoffService {
     return this.serializeHandoff(handoff);
   }
 
-  async handoffWait({ session_id, handoff_id, timeout_s = 300 } = {}) {
+  async handoffWait({ session_id, handoff_id, timeout_s = 300, include_observation = true } = {}) {
     const session = this.registry.requireSession(session_id);
-    this._touchSession(session);
     const handoff = this.registry.handoffs.get(String(handoff_id ?? ""));
     if (!handoff || handoff.sessionId !== session.id) {
       throw agentError("handoff_not_found", `Unknown handoff_id: ${handoff_id}`);
     }
-    if (handoff.status !== "pending") {
-      return this.serializeHandoff(handoff);
+    let payload;
+    if (handoff.status === "pending") {
+      const now = this._now();
+      const requestedWaitMs = clampInt(timeout_s, 300, 1, 3600) * 1000;
+      const waitMs = session.hardExpiresAt == null ? requestedWaitMs :
+        Math.min(requestedWaitMs, Math.max(0, numberOrZero(session.hardExpiresAt) - now));
+      this._extendSessionForHandoff(session, now + waitMs + 60000);
+      payload = await this._waitForHandoff(handoff, waitMs);
+    } else {
+      payload = this.serializeHandoff(handoff);
     }
-    const waitMs = Math.min(
-      Math.max(100, numberOrZero(session.expiresAt ?? (this._now() + 300000)) - this._now()),
-      clampInt(timeout_s, 300, 1, 3600) * 1000,
-    );
+    this._touchSession(session);
+    if (payload.status === "returned" && include_observation !== false && typeof this._observeTab === "function") {
+      const record = session.tabs?.get?.(handoff.tabId);
+      if (record?.state === "active" && this.registry.isSessionLive(session) && !session.policyInvalid) {
+        try {
+          const obs = await this._observeTab(session, record);
+          if (obs && typeof obs === "object" && !obs.outcome) {
+            // Concurrent waiters share the resolution payload and can opt out individually.
+            return { ...payload, observation: obs };
+          }
+        } catch {}
+      }
+    }
+    return payload;
+  }
+
+  _waitForHandoff(handoff, waitMs) {
     return new Promise(resolve => {
       let settled = false;
       const waiter = {

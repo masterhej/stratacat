@@ -4,16 +4,31 @@ import {
 import {
   computeKeyedDiff,
   flattenRefLines,
+  formatCompactForms,
   processSnapshotTree,
   renderCompactTree,
 } from "resource:///modules/brandbrowser/core/BrandAgentSnapshot.mjs";
 
+import {
+  detectChallengeFromFrames,
+  detectChallengeFromSignals,
+} from "resource:///modules/brandbrowser/core/BrandAgentChallenges.mjs";
 import { BrandAgentFileBroker } from "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs";
 import { BrandAgentManager } from "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs";
 
 const DEFAULT_MAX_NODES = 400;
 const SNAPSHOT_DIFF_CACHE_LIMIT = 4;
 const snapshotTextEncoder = new TextEncoder();
+
+function appendLimited(target, items, limit) {
+  if (Array.isArray(items) && target.length < limit) {
+    target.push(...items.slice(0, limit - target.length));
+  }
+}
+
+function serializedBytes(value) {
+  return snapshotTextEncoder.encode(JSON.stringify(value)).byteLength;
+}
 
 function numberOrZero(value) {
   const numeric = Number(value ?? 0);
@@ -212,6 +227,34 @@ export class BrandAgentParent extends JSWindowActorParent {
   }
 
 
+  _describeBlockedFrame(childContext, descriptor = null) {
+    const global = childContext?.currentWindowGlobal;
+    const spec = global?.documentURI?.spec || descriptor?.src || "";
+    const sandboxed = spec === "about:srcdoc" && global?.documentPrincipal?.isNullPrincipal;
+    let origin = sandboxed ? "null" : "opaque";
+    let sanitizedUrl = null;
+    try {
+      const url = new URL(spec);
+      if (url.protocol === "https:" || url.protocol === "http:") {
+        origin = url.origin;
+        sanitizedUrl = origin + url.pathname;
+        // Keep only the passive badge signal for internal challenge detection.
+        const path = url.pathname.toLowerCase();
+        if (path.includes("/recaptcha") && path.includes("/anchor") &&
+            url.searchParams.get("size")?.toLowerCase() === "invisible") {
+          sanitizedUrl += "?size=invisible";
+        }
+      }
+    } catch {}
+    return {
+      ref: descriptor?.ref ?? "",
+      origin,
+      reason: sandboxed ? "sandboxed_srcdoc" : "origin_not_allowed",
+      hint: "Add origin to navigate_allow via brand policy (frame_allow permits rendering only).",
+      sanitizedUrl,
+    };
+  }
+
   /**
    * Discover same-process child frames into a per-call immutable Map. The map
    * is seeded from the stable snapshot cache but never aliases or mutates it;
@@ -221,9 +264,16 @@ export class BrandAgentParent extends JSWindowActorParent {
     snapshotGen = 0,
     leaseEpoch = 0,
     seedFrames = null,
+    blockedOut = null,
+    blockedSrcsOut = null,
   } = {}) {
-    const frames = new Map(seedFrames ?? this._frames ?? []);
-    if (!frames.has(0)) {
+    // Reuse indices, never cached authorization. Only reachable, authorized
+    // descendants of this document belong in the returned map.
+    const seed = new Map(seedFrames ?? this._frames);
+    const frames = new Map();
+    if (seed.has(0)) {
+      frames.set(0, seed.get(0));
+    } else {
       frames.set(0, {
         frameIndex: 0,
         actor: this,
@@ -236,7 +286,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       });
     }
     const seenContexts = new Set([rootBC]);
-    let nextFrameIndex = Math.max(1, ...Array.from(frames.keys()).map(k => Number(k) + 1));
+    let nextFrameIndex = Math.max(1, ...Array.from(seed.keys()).map(k => Number(k) + 1));
 
     const visit = async (bc, parentIdx, parentActor) => {
       for (const child of Array.from(bc?.children ?? [])) {
@@ -251,14 +301,20 @@ export class BrandAgentParent extends JSWindowActorParent {
           if (!isExpectedActorLookupError(ex)) {
             throw ex;
           }
-          continue;
         }
         if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
+          if (blockedOut || blockedSrcsOut) {
+            const { sanitizedUrl, ...entry } = this._describeBlockedFrame(child);
+            if (blockedOut && blockedOut.length < 16) blockedOut.push(entry);
+            if (sanitizedUrl) blockedSrcsOut?.push(sanitizedUrl);
+          }
           continue;
         }
         let frameIndex = null;
-        for (const [idx, info] of frames.entries()) {
-          if (info.browsingContext === child && info.actor === childActor && info.hostRef) {
+        for (const [idx, info] of seed.entries()) {
+          if (info.browsingContext === child && info.actor === childActor && info.hostRef &&
+              (!info.innerWindowId || info.innerWindowId === child.currentWindowGlobal?.innerWindowId)) {
+            frames.set(idx, info);
             frameIndex = idx;
             break;
           }
@@ -432,6 +488,11 @@ export class BrandAgentParent extends JSWindowActorParent {
       maxNodes: effectiveMaxNodes,
       cursor: normalizedCursor,
     };
+    const requestedDiffGen = Number(diff_from_gen) || 0;
+    const details = {};
+    for (const key of ["blockers", "hidden_controls", "blocked_frames"]) {
+      if (collected[key]?.length) details[key] = collected[key];
+    }
     const envelopeBase = (refsCount = 0, omitted = 0, truncated = false, nextCursor = undefined) => ({
       snapshot_gen: snapshotGen,
       url: collected?.url ?? "",
@@ -441,12 +502,12 @@ export class BrandAgentParent extends JSWindowActorParent {
       pending_dialogs: pendingDialogs,
       truncated,
       ...(collected?.challenge ? { challenge: collected.challenge } : {}),
-      ...(requestedDiffGenPlaceholder > 0 ? { diff_cache_miss: true } : {}),
+      ...details,
+      ...(requestedDiffGen > 0 ? { diff_cache_miss: true } : {}),
       viewport: collected?.viewport ?? null,
       ...(nextCursor != null ? { next_cursor: nextCursor } : {}),
       cursor: normalizedCursor,
     });
-    const requestedDiffGenPlaceholder = Number(diff_from_gen) || 0;
 
     let processed = processSnapshotTree(collected?.tree ?? null, processOptions);
     if (format !== "compact" && byteCap) {
@@ -475,20 +536,10 @@ export class BrandAgentParent extends JSWindowActorParent {
         compact = renderCompactTree(processed.tree);
       } else {
         const measureCompact = (text, refs = 0, omitted = processed.omitted, truncated = false) =>
-          snapshotTextEncoder.encode(JSON.stringify({
-            snapshot_gen: snapshotGen,
-            url: collected?.url ?? "",
-            title: collected?.title ?? "",
+          serializedBytes({
+            ...envelopeBase(refs, omitted, truncated, processed.next_cursor),
             compact_tree: text,
-            refs_count: refs,
-            omitted,
-            pending_dialogs: pendingDialogs,
-            truncated,
-            ...(collected?.challenge ? { challenge: collected.challenge } : {}),
-            ...(requestedDiffGenPlaceholder > 0 ? { diff_cache_miss: true } : {}),
-            viewport: collected?.viewport ?? null,
-            cursor: normalizedCursor,
-          })).byteLength;
+          });
         let low = 0;
         let high = byteCap;
         let best = renderCompactTree(processed.tree, { maxBytes: 1 });
@@ -514,8 +565,7 @@ export class BrandAgentParent extends JSWindowActorParent {
 
     const refLines = compact ? compact.emittedRefLines : flattenRefLines(processed.tree);
     const refsCount = compact ? compact.emittedRefs : countRefs(processed.tree);
-    const hash = compact ? compact.compactTree : stableSerialize(processed.tree);
-    const requestedDiffGen = Number(diff_from_gen) || 0;
+    const hash = (compact ? compact.compactTree : stableSerialize(processed.tree)) + stableSerialize(details);
     const prevEntry = requestedDiffGen > 0 ? this._snapshotCache?.get?.(requestedDiffGen) ?? null : null;
     cacheSnapshotEntry(this, snapshotGen, { hash, refLines });
     this._lastSnapshotHash = hash;
@@ -523,62 +573,43 @@ export class BrandAgentParent extends JSWindowActorParent {
 
     if (prevEntry) {
       const diff = computeKeyedDiff(prevEntry.refLines, refLines);
-      if (diff.unchanged && prevEntry.hash === hash) {
-        return {
-          snapshot_gen: snapshotGen,
-          diff_from_gen: requestedDiffGen,
-          unchanged: true,
-          refs_count: refsCount,
-          ...(pendingDialogs.length ? { pending_dialogs: pendingDialogs } : {}),
-          ...(collected?.challenge ? { challenge: collected.challenge } : {}),
-        };
-      }
-      return {
+      const unchanged = diff.unchanged && prevEntry.hash === hash;
+      const delta = {
         snapshot_gen: snapshotGen,
         diff_from_gen: requestedDiffGen,
-        unchanged: false,
-        changes: diff.changes,
+        unchanged,
+        ...(!unchanged ? { changes: diff.changes, url: collected.url, title: collected.title } : {}),
         refs_count: refsCount,
-        url: collected?.url ?? "",
-        title: collected?.title ?? "",
         ...(pendingDialogs.length ? { pending_dialogs: pendingDialogs } : {}),
-        ...(collected?.challenge ? { challenge: collected.challenge } : {}),
+        ...(collected.challenge ? { challenge: collected.challenge } : {}),
+        ...details,
       };
+      // A large diff can cost more than the budgeted full snapshot.
+      if (!byteCap || serializedBytes(delta) <= byteCap) return delta;
     }
 
-    if (format === "compact") {
-      return {
-        snapshot_gen: snapshotGen,
-        url: collected?.url ?? "",
-        title: collected?.title ?? "",
-        compact_tree: compact.compactTree,
-        refs_count: refsCount,
-        omitted: processed.omitted,
-        pending_dialogs: pendingDialogs,
-        truncated: Boolean(processed.truncated || collected?.truncated || compact.truncated || byteTruncated),
-        ...(collected?.challenge ? { challenge: collected.challenge } : {}),
-        ...(requestedDiffGen > 0 ? { diff_cache_miss: true } : {}),
-        viewport: collected?.viewport ?? null,
-        cursor: normalizedCursor,
-        ...(processed.next_cursor != null ? { next_cursor: processed.next_cursor } : {}),
-      };
-    }
-
-    return {
-      snapshot_gen: snapshotGen,
-      url: collected?.url ?? "",
-      title: collected?.title ?? "",
-      tree: processed.tree,
-      refs_count: refsCount,
-      omitted: processed.omitted,
-      pending_dialogs: pendingDialogs,
-      truncated: Boolean(processed.truncated || collected?.truncated || byteTruncated),
-      ...(collected?.challenge ? { challenge: collected.challenge } : {}),
-      ...(requestedDiffGen > 0 ? { diff_cache_miss: true } : {}),
-      viewport: collected?.viewport ?? null,
-      cursor: normalizedCursor,
-      ...(processed.next_cursor != null ? { next_cursor: processed.next_cursor } : {}),
+    const snapshot = {
+      ...envelopeBase(refsCount, processed.omitted,
+        Boolean(processed.truncated || collected.truncated || compact?.truncated || byteTruncated), processed.next_cursor),
+      ...(compact ? { compact_tree: compact.compactTree } : { tree: processed.tree }),
     };
+    if (!byteCap || serializedBytes(snapshot) <= byteCap) return snapshot;
+
+    // Even the empty tree can exceed the budget on pages with many overlays.
+    snapshot.truncated = true;
+    for (const key of ["hidden_controls", "blockers", "blocked_frames"]) {
+      while (snapshot[key]?.length) {
+        snapshot[key].pop();
+        if (!snapshot[key].length) delete snapshot[key];
+        if (serializedBytes(snapshot) <= byteCap) return snapshot;
+      }
+    }
+    for (const key of ["title", "viewport", "url", "pending_dialogs", "tree", "compact_tree", "refs_count", "omitted", "cursor", "next_cursor", "diff_cache_miss", "challenge"]) {
+      delete snapshot[key];
+      if (serializedBytes(snapshot) <= byteCap) return snapshot;
+    }
+    const minimal = { snapshot_gen: snapshotGen, truncated: true };
+    return serializedBytes(minimal) <= byteCap ? minimal : {};
   }
 
   async collectAnnotations(context) {
@@ -625,6 +656,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       frameMeta: null,
       clip: null,
       interactiveOnly,
+      details: { blockers: [], hidden_controls: [], blocked_frames: [] },
       counter: { nextFrameIndex: frameIndex + 1, remaining: traversalBudget, previousGen: this._lastSnapshotGen },
       frames,
     });
@@ -641,6 +673,7 @@ export class BrandAgentParent extends JSWindowActorParent {
     clip,
     interactiveOnly,
     counter,
+    details,
     frames,
   }) {
     const browsingContext = this.browsingContext;
@@ -692,7 +725,9 @@ export class BrandAgentParent extends JSWindowActorParent {
     if (local.outcome) {
       throw errorOutcome(local.outcome, local.detail);
     }
-    counter.remaining -= local.nodes_visited;
+    counter.remaining -= numberOrZero(local.nodes_visited);
+    appendLimited(details.blockers, local.blockers, 32);
+    appendLimited(details.hidden_controls, local.hidden_controls, 32);
     info.innerWindowId = numberOrZero(local.inner_window_id);
     info.principalOrigin = String(local.principal_origin ?? "");
     const tree = transformNode(local.tree, info.rootOffset.x, info.rootOffset.y, info.clip);
@@ -704,20 +739,16 @@ export class BrandAgentParent extends JSWindowActorParent {
     const usedDescriptors = new Set();
 
     for (const childContext of childContexts) {
-      let descriptorIndex = frameDescriptors.findIndex((descriptor, index) =>
+      const descriptorIndex = frameDescriptors.findIndex((descriptor, index) =>
         !usedDescriptors.has(index) &&
         numberOrZero(descriptor.browsingContextId ?? descriptor.browsing_context_id) === numberOrZero(childContext.id) &&
         numberOrZero(childContext.id) !== 0,
       );
-      if (counter.remaining <= 0) {
-        truncated = true;
-        break;
-      }
       const descriptor = descriptorIndex >= 0 ? frameDescriptors[descriptorIndex] : null;
       if (descriptorIndex >= 0) {
         usedDescriptors.add(descriptorIndex);
       }
-      if (!descriptor) {
+      if (!descriptor && scopeRef) {
         continue;
       }
       let childActor = null;
@@ -729,9 +760,15 @@ export class BrandAgentParent extends JSWindowActorParent {
         }
       }
       if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
+        if (details.blocked_frames.length < 16) {
+          const { sanitizedUrl, ...entry } = this._describeBlockedFrame(childContext, descriptor);
+          details.blocked_frames.push(entry);
+        }
         truncated = true;
         continue;
       }
+      if (counter.remaining <= 0) truncated = true;
+      if (!descriptor || counter.remaining <= 0) continue;
       const childFrameIndex = counter.nextFrameIndex++;
       try {
         const childCollected = await childActor._collectSnapshotFrame({
@@ -743,6 +780,7 @@ export class BrandAgentParent extends JSWindowActorParent {
           clip: info.clip,
           interactiveOnly,
           counter,
+          details,
           frames,
         });
         refsCount += numberOrZero(childCollected?.refs_count);
@@ -757,6 +795,7 @@ export class BrandAgentParent extends JSWindowActorParent {
     }
 
     return {
+      ...details,
       tree,
       refs_count: refsCount,
       truncated,
@@ -864,6 +903,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       drag: "Drag",
       scroll: "Scroll",
       fill: "Fill",
+      set: "SetField",
       press_sequentially: "PressSequentially",
       insert_text: "InsertText",
       press_key: "PressKey",
@@ -995,6 +1035,7 @@ export class BrandAgentParent extends JSWindowActorParent {
           expectedSnapshotGen: parent.snapshotGen,
           leaseEpoch: handoffReadOk ? 0 : (context.leaseEpoch ?? 0),
           box: result.box,
+          scrollIntoView: !handoffReadOk,
           ...(handoffReadOk ? { allowHandoffRead: true, jobOwnerId: context.jobOwnerId } : {}),
         });
         if (projected.outcome !== "ready") {
@@ -1009,26 +1050,191 @@ export class BrandAgentParent extends JSWindowActorParent {
     return result;
   }
 
-  async extractPage(params, context) {
+  _currentFrame(ref) {
+    const frame = this._frameForRef(ref);
+    if (!frame?.actor || (frame.innerWindowId &&
+        frame.browsingContext?.currentWindowGlobal?.innerWindowId !== frame.innerWindowId)) {
+      return null;
+    }
+    return frame;
+  }
+
+  async observePage(params = {}, context = {}) {
     try {
       this._assertAgentContext(context);
     } catch {
       return { outcome: "lease_revoked" };
     }
-    let actor = this;
+    const snapshotGen = context.snapshotGen ?? 0;
+    const leaseEpoch = context.leaseEpoch ?? 0;
+    const blocked = [];
+    const iframeSrcs = [];
+    let frames;
     if (params.scope_ref) {
-      const frame = this._frameForRef(params.scope_ref);
-      if (!frame?.actor || (frame.innerWindowId &&
-          frame.browsingContext.currentWindowGlobal?.innerWindowId !== frame.innerWindowId)) {
-        return { outcome: "stale_ref" };
-      }
-      actor = frame.actor;
+      const frame = this._currentFrame(params.scope_ref);
+      if (!frame) return { outcome: "stale_ref" };
+      frames = [frame];
+    } else {
+      const discovered = await this.discoverChildFrames(this.browsingContext, {
+        snapshotGen, leaseEpoch, blockedOut: blocked, blockedSrcsOut: iframeSrcs,
+      });
+      this._adoptDiscoveredFrames(discovered);
+      frames = Array.from(discovered.values());
     }
-    return actor._query("ExtractPage", {
-      ...params,
-      expectedSnapshotGen: context.snapshotGen ?? 0,
-      leaseEpoch: context.leaseEpoch ?? 0,
+    const maxActions = Math.max(1, Math.min(100, Math.floor(params.max_actions ?? 25)));
+    const includeImages = params.include_images !== false;
+    const merged = {
+      outcome: "done", headings: [], textSample: "", iframeSrcs, markers: {}, otpInputs: [],
+      forms: [], blockers: [], actions: [], messages: [], errors: [], modal: null,
+      ...(includeImages ? { images: [] } : {}),
+      frames: { ok: frames.length, blocked }, blocked_frames: blocked,
+    };
+    for (const frame of frames) {
+      const local = await frame.actor._query("CollectObserveSignals", {
+        ...(params.scope_ref ? { scope_ref: params.scope_ref } : {}),
+        max_actions: maxActions - merged.actions.length,
+        include_images: includeImages,
+        frameIndex: frame.frameIndex,
+        expectedSnapshotGen: snapshotGen,
+        leaseEpoch,
+      });
+      if (local.outcome && local.outcome !== "done") {
+        if (frame === frames[0] || local.outcome === "lease_revoked") return local;
+        continue;
+      }
+      if (frame === frames[0]) {
+        merged.url = local.url ?? "";
+        merged.title = local.title ?? "";
+        merged.ready_state = local.ready_state ?? "";
+      }
+      appendLimited(merged.headings, local.headings, 8);
+      if (local.textSample && merged.textSample.length < 2500) {
+        merged.textSample = [merged.textSample, local.textSample].filter(Boolean).join("\n").slice(0, 2500);
+      }
+      iframeSrcs.push(...(local.iframeSrcs ?? []));
+      for (const [key, value] of Object.entries(local.markers ?? {})) {
+        merged.markers[key] ||= value;
+      }
+      merged.otpInputs.push(...(local.otpInputs ?? []));
+      appendLimited(merged.forms, local.forms, 32);
+      appendLimited(merged.blockers, local.blockers, 32);
+      appendLimited(merged.actions, local.actions, maxActions);
+      appendLimited(merged.messages, local.messages, 15);
+      appendLimited(merged.errors, local.errors, 15);
+      if (includeImages) appendLimited(merged.images, local.images, 15);
+      if (local.consent) merged.consent ??= local.consent;
+      merged.modal ??= local.blockers?.find(item => item.kind === "dialog") ?? local.modal ?? null;
+    }
+    return merged;
+  }
+
+  async extractPage(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch {
+      return { outcome: "lease_revoked" };
+    }
+    const snapshotGen = context.snapshotGen ?? 0;
+    const leaseEpoch = context.leaseEpoch ?? 0;
+    const query = (frame, options) => frame.actor._query("ExtractPage", {
+      ...options, frameIndex: frame.frameIndex, expectedSnapshotGen: snapshotGen, leaseEpoch,
     });
+    const mode = params.mode ?? "markdown";
+    const effectiveFrames = params.frames ?? (mode === "forms" ? "allowed" : "top");
+    if (params.scope_ref || effectiveFrames !== "allowed") {
+      const frame = params.scope_ref ? this._currentFrame(params.scope_ref) : { actor: this, frameIndex: 0 };
+      if (!frame) return { outcome: "stale_ref" };
+      const local = await query(frame, params);
+      if (params.format === "compact" && local.compact_forms != null) {
+        local.forms_compact = local.compact_forms;
+      }
+      return local;
+    }
+
+    const blocked = [];
+    const discovered = await this.discoverChildFrames(this.browsingContext, {
+      snapshotGen, leaseEpoch, blockedOut: blocked,
+    });
+    this._adoptDiscoveredFrames(discovered);
+    const textual = mode === "text" || mode === "markdown";
+    const cursor = params.cursor ?? params.offset ?? 0;
+    let remaining = params.max_chars ?? 20000;
+    let total = 0;
+    let merged = null;
+    for (const frame of discovered.values()) {
+      // Treat text as one paged stream, including the separator between frames.
+      const separator = textual && merged && total > 0 ? 1 : 0;
+      const offset = Math.max(0, cursor - total - separator);
+      const local = await query(frame, {
+        ...params, max_chars: Math.max(1, remaining), ...(textual ? { cursor: offset } : {}),
+      });
+      if (local.outcome && local.outcome !== "done") {
+        if (!merged || local.outcome === "lease_revoked") return local;
+        continue;
+      }
+      if (!merged) {
+        merged = { ...local, truncated: false };
+        for (const key of ["forms", "links", "tables", "markdown", "text", "structured"]) delete merged[key];
+      }
+      const length = local.total_chars ?? local[mode]?.length ?? 0;
+      if (local.structured) {
+        const data = merged.structured ??= { json_ld: [], meta: {}, microdata: [] };
+        data.json_ld.push(...(local.structured.json_ld ?? []));
+        data.microdata.push(...(local.structured.microdata ?? []));
+        // Prefer the top document when frames repeat a metadata key.
+        data.meta = { ...local.structured.meta, ...data.meta };
+        remaining = Math.max(0, remaining - JSON.stringify(local.structured).length);
+      }
+      for (const key of ["markdown", "text"]) {
+        if (local[key] == null) continue;
+        merged[key] ??= "";
+        const addBreak = textual ? separator && cursor <= total && length : merged[key] && local[key];
+        const chunk = (addBreak ? "\n" : "") + local[key];
+        merged[key] += chunk.slice(0, remaining);
+        if (chunk.length > remaining) merged.truncated = true;
+        remaining = Math.max(0, remaining - chunk.length);
+      }
+      for (const key of ["forms", "links", "tables"]) {
+        if (!Array.isArray(local[key])) continue;
+        if (!merged[key]) remaining = Math.max(0, remaining - 2);
+        const entries = merged[key] ??= [];
+        // A document with only unowned controls returns legacy flat fields.
+        // Charge the wrapper with the first field so a prefix can still fit.
+        const group = key === "forms" && discovered.size > 1 && local.forms.length &&
+          !Array.isArray(local.forms[0].fields)
+          ? { name: "Unowned", fields: [] }
+          : null;
+        const items = group?.fields ?? entries;
+        let overhead = (group ? JSON.stringify(group).length : 0) + (entries.length ? 1 : 0);
+        for (const item of local[key]) {
+          const size = overhead + JSON.stringify(item).length;
+          if (size > remaining) {
+            merged.truncated = true;
+            break;
+          }
+          items.push(item);
+          remaining -= size;
+          overhead = 1; // Comma between entries.
+        }
+        if (group && items.length) entries.push(group);
+      }
+      total += length + (length ? separator : 0);
+      merged.truncated ||= Boolean(local.truncated);
+      if (!textual && !remaining) {
+        merged.truncated ||= frame !== Array.from(discovered.values()).at(-1);
+        break;
+      }
+    }
+    merged.total_chars = total;
+    if (textual && cursor + (merged[mode]?.length ?? 0) < total) {
+      merged.truncated = true;
+      merged.next_cursor = merged.next_offset = cursor + (merged[mode]?.length ?? 0);
+    }
+    if (params.format === "compact" && merged.forms) {
+      merged.forms_compact = merged.compact_forms = formatCompactForms(merged.forms);
+    }
+    if (blocked.length) merged.blocked_frames = blocked;
+    return merged;
   }
 
   async fetchPage(params, context) {
@@ -1264,12 +1470,96 @@ export class BrandAgentParent extends JSWindowActorParent {
   }
 
   async detectChallenge(context = {}) {
+    const blocked = [];
+    const blockedSrcs = [];
+    let challenge = null;
     try {
       this._assertAgentContext(context);
-      return await this._query("DetectChallenge", {});
+      const discovered = await this.discoverChildFrames(this.browsingContext, {
+        snapshotGen: context.snapshotGen ?? 0, leaseEpoch: context.leaseEpoch ?? 0,
+        blockedOut: blocked, blockedSrcsOut: blockedSrcs,
+      });
+      const signals = [];
+      for (const frame of discovered.values()) {
+        const local = await frame.actor._query("DetectChallenge", {});
+        // The child normally returns an already classified challenge.
+        const active = local?.challenge;
+        if (active && !active.passive && active.type !== "recaptcha_passive") {
+          challenge ??= active;
+        } else {
+          signals.push(local?.signals ?? local);
+        }
+      }
+      challenge ??= detectChallengeFromFrames(signals);
+    } catch {}
+    challenge ??= detectChallengeFromSignals({ iframeSrcs: blockedSrcs });
+    return { outcome: "ready", challenge, ...(blocked.length ? { blocked_frames: blocked } : {}) };
+  }
+
+  armEffects(params = {}, context = {}) {
+    return this._routeEffects("ArmEffects", params, context);
+  }
+
+  collectEffects(params = {}, context = {}) {
+    return this._routeEffects("CollectEffects", params, context);
+  }
+
+  disarmEffects(params = {}, context = {}) {
+    return this._routeEffects("DisarmEffects", params, context);
+  }
+
+  async _routeEffects(command, params, context) {
+    try {
+      this._assertAgentContext(context);
     } catch {
-      return { outcome: "ready", challenge: null };
+      return { outcome: "lease_revoked" };
     }
+    // Earlier steps can affect the top document even if the last ref is stale.
+    const target = this._targetFrame(params) ?? { frameIndex: 0, actor: this };
+    const frames = [target];
+    if (target.frameIndex !== 0) frames.push({ frameIndex: 0, actor: this });
+    const results = await Promise.all(frames.map(frame => frame.actor._query(command, {
+      frameIndex: frame.frameIndex,
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+      leaseEpoch: context.leaseEpoch ?? 0,
+    })));
+    const failure = results.find(result => result?.outcome === "lease_revoked");
+    if (failure) return failure;
+    if (command !== "CollectEffects") return results[0];
+    if (results.at(-1)?.outcome === "navigated") return results.at(-1);
+    const merged = {
+      outcome: "done", dom_changed: false, dialog_opened: false, lastMutationAt: 0,
+      invalid: [], errors: [], notices: [], opened: [],
+    };
+    for (const local of results) {
+      if (!local || (local.outcome && local.outcome !== "done")) continue;
+      merged.dom_changed ||= Boolean(local.dom_changed);
+      merged.dialog_opened ||= Boolean(local.dialog_opened);
+      merged.lastMutationAt = Math.max(merged.lastMutationAt, local.lastMutationAt ?? 0);
+      if (local.dom_churn) merged.dom_churn = local.dom_churn;
+      for (const key of ["invalid", "opened", "errors", "notices"]) {
+        appendLimited(merged[key], local[key], key === "invalid" ? 32 : 15);
+      }
+    }
+    return merged;
+  }
+
+  setField(params = {}, context = {}) {
+    return this.performInput("set", params, context);
+  }
+
+  async resolveUploadTarget(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch {
+      return { outcome: "lease_revoked" };
+    }
+    const frame = this._currentFrame(params.ref);
+    if (!frame) return { outcome: "stale_ref" };
+    return frame.actor._query("ResolveUploadTarget", {
+      ref: params.ref, frameIndex: frame.frameIndex,
+      expectedSnapshotGen: context.snapshotGen ?? 0, leaseEpoch: context.leaseEpoch ?? 0,
+    });
   }
 
   async directUpload(params = {}, context = {}) {

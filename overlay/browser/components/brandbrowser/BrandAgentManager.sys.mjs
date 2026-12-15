@@ -76,6 +76,7 @@ const navService = new BrandAgentNavigationAndWait({
   actorResolver: rec => BrandAgentManager._actorForTab(rec),
   tabResolver: (s, id) => BrandAgentManager._tab(s, id),
   assertSessionMutable: (s, r, o) => sessionService.assertSessionMutable(s, r, o),
+  uploadFiles: (s, p) => artifactsService.uploadFiles(s, p),
   onTabMutated: () => sessionService.persistSessionRegistry().catch(() => {}),
   ...timers,
 });
@@ -85,7 +86,7 @@ const artifactsService = new BrandAgentArtifactsAndMedia({
   tabResolver: (s, id) => BrandAgentManager._tab(s, id),
   isWindowAuthorized: g => BrandAgentManager.isWindowAuthorized(g),
   assertSessionMutable: (s, r, o) => sessionService.assertSessionMutable(s, r, o),
-  performInput: (s, act, p, g) => navService.performInput(s, act, p, g),
+  performInput: (s, act, p, g) => navService.performInput(s, act, { ...p, settle: "none" }, g),
   captureScreenshotHook: (s, opts) => BrandAgentManager.capturePageScreenshot(s, opts),
 });
 const handoffService = new BrandAgentHandoffService({
@@ -97,6 +98,8 @@ const handoffService = new BrandAgentHandoffService({
   syncBrandGeoOverride: uuid => sessionService.syncBrandGeoOverride(uuid),
   persistSessionRegistry: () => sessionService.persistSessionRegistry(),
   wakeBrandSlotWaiters: uuid => sessionService.wakeBrandSlotWaiters(uuid),
+  extendSessionForHandoff: (s, t) => sessionService.extendSessionForHandoff(s, t),
+  observeTab: (s, rec) => navService.observePage(s, { tab_id: rec.id, _allowDuringReturn: true }),
   touchSession: session => sessionService.touchSession(session),
   cancelSessionWork: sid => artifactsService.cancelSessionWork(sid),
   ...timers,
@@ -239,7 +242,7 @@ export const BrandAgentManager = {
           esModuleURI: "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs",
           events: { DOMWindowCreated: { capture: true }, DOMContentLoaded: { capture: true } },
         },
-        allFrames: true, includeChrome: false, matches: ["<all_urls>", "about:blank"],
+        allFrames: true, includeChrome: false, matches: ["<all_urls>", "about:blank", "about:srcdoc"],
       });
       this._actorRegistered = true;
     } catch (ex) {
@@ -349,11 +352,16 @@ export const BrandAgentManager = {
       }
       case "tab.navigate": return mutate(s => navService.navigateTab(s, params), { captureTabDelta: true });
       case "page.snapshot": return mutate(s => navService.capturePageSnapshot(s, params));
+      case "page.observe":
       case "page.find":
       case "page.wait_for": {
         const s = sessionService.requireSession(params.session_id);
         sessionService.touchSession(s);
         if (!observerLane) sessionService.assertSessionMutable(s);
+        if (method === "page.observe") {
+          // The handoff return bypass is private to the service callback.
+          return navService.observePage(s, { ...params, _allowDuringReturn: false });
+        }
         return method === "page.find" ? navService.findElements(s, params) : navService.waitFor(s, params);
       }
       case "page.extract":
@@ -373,10 +381,10 @@ export const BrandAgentManager = {
       case "input.inspect_secret_target": return mutate(s => navService.inspectSecretTarget(s, params));
       case "input.fill_secret": return mutate(s => navService.fillSecret(s, params), { captureTabDelta: true });
       case "file.stage": return mutate(s => artifactsService.stageFile(s, params.path));
-      case "file.upload": return mutate(s => artifactsService.uploadFiles(s, params), { captureTabDelta: true });
+      case "file.upload": return mutate(s => navService.uploadFiles(s, params), { captureTabDelta: true });
       case "handoff.request": {
         const entered = await mutate(s => handoffService.enterHumanHandoff(s, params), { control: false });
-        return handoffService.finalizeHandoffRequest(params.session_id, entered, Boolean(params.wait));
+        return handoffService.finalizeHandoffRequest(params.session_id, entered, Boolean(params.wait), params.include_observation !== false);
       }
       default:
         throw agentError("method_not_found", `Unknown agent RPC method: ${method}`, { rpcCode: -32601 });
@@ -486,7 +494,7 @@ bindDelegates(BrandAgentManager, tabController, [
   ["_createTabRecord", "createTabRecord"], ["_applyTabOverrides", "applyTabOverrides"], ["_clearTabOverrides", "clearTabOverrides"],
 ]);
 bindDelegates(BrandAgentManager, navService, [
-  "capturePageSnapshot", "performInput", "waitFor", ["_inputBatch", "inputBatch"],
+  "capturePageSnapshot", "observePage", "performInput", "waitFor", ["_inputBatch", "inputBatch"],
 ]);
 bindDelegates(BrandAgentManager, dialogsAndAuth, [
   "handleIncomingPrompt", "handleBeforeUnload", "handleIncomingAuth", "handlePermissionPrompt", "noteBlockedAction",

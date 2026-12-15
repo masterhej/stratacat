@@ -290,6 +290,7 @@ export class BrandAgentArtifactsAndMedia {
   async capturePageScreenshot(session, {
     tab_id,
     ref = null,
+    padding = 0,
     full_page = false,
     annotate = false,
     format = "png",
@@ -378,10 +379,16 @@ export class BrandAgentArtifactsAndMedia {
       }
       const sourceWidth = bitmap.width;
       const sourceHeight = bitmap.height;
-      const sx = crop ? Math.max(0, crop.x) : 0;
-      const sy = crop ? Math.max(0, crop.y) : 0;
-      const right = crop ? Math.min(sourceWidth, crop.x + crop.width) : sourceWidth;
-      const bottom = crop ? Math.min(sourceHeight, crop.y + crop.height) : sourceHeight;
+      if (crop && (crop.width <= 0 || crop.height <= 0 ||
+          Math.min(sourceWidth, crop.x + crop.width) <= Math.max(0, crop.x) ||
+          Math.min(sourceHeight, crop.y + crop.height) <= Math.max(0, crop.y))) {
+        return { outcome: "not_visible" };
+      }
+      const pad = crop ? Math.max(0, Math.min(128, Math.floor(Number(padding) || 0))) : 0;
+      const sx = crop ? Math.max(0, crop.x - pad) : 0;
+      const sy = crop ? Math.max(0, crop.y - pad) : 0;
+      const right = crop ? Math.min(sourceWidth, crop.x + crop.width + pad) : sourceWidth;
+      const bottom = crop ? Math.min(sourceHeight, crop.y + crop.height + pad) : sourceHeight;
       if (right <= sx || bottom <= sy) {
         return { outcome: "not_visible" };
       }
@@ -783,7 +790,20 @@ export class BrandAgentArtifactsAndMedia {
       if (inspected?.outcome !== "ready") {
         return inspected ?? { outcome: "stale_ref" };
       }
-      if (inspected.is_file_input && !inspected.multiple && assets.length + paths.length > 1) {
+      let resolvedTarget = null;
+      if (!params.drop && !inspected.is_file_input && typeof actor.resolveUploadTarget === "function") {
+        const target = await actor.resolveUploadTarget({ ref: params.ref }, {
+          ...this._actorContext(session, record),
+          snapshotGen: record.snapshotGen,
+        });
+        if (target?.outcome === "ready") {
+          resolvedTarget = target.is_file_input ? target : null;
+        } else if (target?.outcome !== "not_file_input") {
+          return target ?? { outcome: "stale_ref" };
+        }
+      }
+      const input = resolvedTarget ?? inspected;
+      if (input.is_file_input && !input.multiple && assets.length + paths.length > 1) {
         return { outcome: "multiple_not_allowed" };
       }
       const added = [];
@@ -799,7 +819,7 @@ export class BrandAgentArtifactsAndMedia {
           assets.push(asset);
         }
         this._tab(session, params.tab_id);
-        const result = await this._uploadStagedFiles(session, record, actor, inspected, params, assets);
+        const result = await this._uploadStagedFiles(session, record, actor, inspected, params, assets, resolvedTarget);
         completed = result?.outcome === "done";
         return result;
       } catch (ex) {
@@ -826,7 +846,7 @@ export class BrandAgentArtifactsAndMedia {
     }
   }
 
-  async _uploadStagedFiles(session, record, actor, inspected, params, assets) {
+  async _uploadStagedFiles(session, record, actor, inspected, params, assets, resolvedTarget = null) {
     const totalBytes = assets.reduce((total, asset) => total + asset.size, 0);
     const inferMime = asset => {
       try {
@@ -862,21 +882,26 @@ export class BrandAgentArtifactsAndMedia {
       );
       return dropped?.outcome === "done" ? { outcome: "done", dropped: true, files } : dropped;
     }
-    if (inspected.is_file_input && totalBytes <= MAX_DIRECT_UPLOAD_BYTES) {
+    if ((inspected.is_file_input || resolvedTarget) && totalBytes <= MAX_DIRECT_UPLOAD_BYTES) {
+      const ref = resolvedTarget?.target_ref ?? params.ref;
       const payloads = await Promise.all(assets.map(asset => this._assetPayload(session, asset)));
       const directRec = this._tab(session, params.tab_id);
       this._assertSessionMutable(session, directRec);
       const direct = await this.dialogsAndAuth.raceWithTabSignals(
         session,
         record,
-        () => actor.directUpload({ ref: params.ref, assets: payloads, drop: false }, {
+        () => actor.directUpload({ ref, assets: payloads, drop: false }, {
           ...this._actorContext(session, record),
           snapshotGen: record.snapshotGen,
         }),
         { allowSuspended: true },
       );
       if (direct?.outcome !== "unsupported") {
-        return direct?.outcome === "done" ? { outcome: "done", files } : direct;
+        if (direct?.outcome !== "done") {
+          return direct;
+        }
+        const targetRef = direct.target_ref ?? resolvedTarget?.target_ref;
+        return { outcome: "done", ...(targetRef ? { target_ref: targetRef } : {}), files };
       }
     }
     this._assertSessionMutable(session, record);

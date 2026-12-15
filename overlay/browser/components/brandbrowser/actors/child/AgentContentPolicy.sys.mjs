@@ -2,6 +2,7 @@
 // Depends only on pure/core protocol helpers; the actor shell re-exports the decision.
 
 import {
+  isAllowedSrcdocSubframe,
   isAllowedSystemErrorPage,
   isNavigationAllowed,
   isSubframeAllowed,
@@ -39,10 +40,16 @@ export function agentContentLoadDecision(uri, info, sharedData = Services.cpmm.s
       extraOriginsExpiresAt: lease.extraOriginsExpiresAt ?? null,
       sharedOrigins: sharedOrigin ? [sharedOrigin] : [],
     };
-    const allowed = isSubDoc
-      ? isSubframeAllowed(uri?.spec, policy, now)
-      : (isNavigationAllowed(uri?.spec, policy, now) ||
-        isAllowedSystemErrorPage(uri?.spec, policy, info, now));
+    if (isSubDoc) {
+      const principal = info.triggeringPrincipal ?? info.loadingPrincipal;
+      const userContextId = principal?.originAttributes?.userContextId;
+      const allowed = isSubframeAllowed(uri?.spec, policy, now) ||
+        (lease.userContextId > 0 && (userContextId == null || Number(userContextId) === lease.userContextId) &&
+          isAllowedSrcdocSubframe(uri?.spec, policy, info, now));
+      return allowed ? cp.ACCEPT : cp.REJECT_REQUEST;
+    }
+    const allowed = isNavigationAllowed(uri?.spec, policy, now) ||
+      isAllowedSystemErrorPage(uri?.spec, policy, info, now);
     return allowed ? cp.ACCEPT : cp.REJECT_REQUEST;
   }
   return lease?.blockMediaBrowsers?.has(top.browserId ?? top.id) ? cp.REJECT_REQUEST : cp.ACCEPT;

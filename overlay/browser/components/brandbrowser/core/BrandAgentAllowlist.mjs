@@ -427,6 +427,20 @@ export function isSubframeAllowed(value, policy = {}, now = Date.now()) {
   return false;
 }
 
+// A srcdoc load inherits the embedding principal. DOM access is checked separately.
+export function isAllowedSrcdocSubframe(value, policy = {}, info = null, now = Date.now()) {
+  if (String(value ?? "").trim().toLowerCase() !== "about:srcdoc") {
+    return false;
+  }
+  const principal = info?.triggeringPrincipal ?? info?.loadingPrincipal ?? null;
+  if (!principal || principal.isSystemPrincipal || principal.isNullPrincipal ||
+      principal.originAttributes?.privateBrowsingId) {
+    return false;
+  }
+  const origin = String(principal.originNoSuffix ?? "");
+  return /^https?:\/\//iu.test(origin) && isSubframeAllowed(origin, policy, now);
+}
+
 /**
  * Agent DOM refs and `page.evaluate` are strictly limited to `navigate_allow` (and active
  * session origins / shared tab origin). Third-party `KNOWN_EMBEDS` and `frame_allow`-only
