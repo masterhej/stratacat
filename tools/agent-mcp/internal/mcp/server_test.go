@@ -683,7 +683,7 @@ func testMCPProtocol(t *testing.T, version string) {
 	if err := json.Unmarshal(reply.Result, &data); err != nil || data.ProtocolVersion != version {
 		t.Fatalf("unexpected initialize result %s", reply.Result)
 	}
-	if data.ServerInfo.Version != browser.ServerVersion || !strings.HasPrefix(data.ServerInfo.Version, "1.2.") {
+	if data.ServerInfo.Version != browser.ServerVersion || !strings.HasPrefix(data.ServerInfo.Version, "1.3.") {
 		t.Fatalf("serverInfo.version = %q, want %q", data.ServerInfo.Version, browser.ServerVersion)
 	}
 	for _, id := range []string{"ping", "list"} {
