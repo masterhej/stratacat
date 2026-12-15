@@ -11,7 +11,7 @@ provides=('stratacat')
 conflicts=('stratacat-bin')
 options=('!strip' '!debug')
 source=("https://github.com/masterhej/stratacat/releases/download/v${pkgver}/stratacat-${pkgver}-linux-x86_64.tar.xz")
-sha256sums=('d23a17d09b6cc9370516ed785a90e61ec54dd83786b06a0286dc131f60e51fb1')
+sha256sums=('acc13b200a21111f67e6cf2089af62cca2020795ade69470e9e601c76705f6c3')
 
 package() {
     local app share binary size icon doc
