@@ -1,6 +1,6 @@
 # Stratacat Agent Error Code Reference
 
-> Generated from `schemas/v1/errors.json` (protocol `1.2`). Do not edit manually.
+> Generated from `schemas/v1/errors.json` (protocol `1.3`). Do not edit manually.
 
 ## CLI Exit Code Families
 
@@ -52,6 +52,10 @@
 | `handoff_pending` | `-32000` | yes | `7` | Wait on handoff.wait until the human clicks Return to bot; read-only screenshot/status remain allowed. |
 | `handoff_not_found` | `-32000` | no | `5` | Check handoff.status or session.status for active handoff IDs. |
 | `prompt_blocked` | `-32000` | yes | `7` | For WebAuthn/passkeys request a human handoff; for HTTP auth call input.fill_http_auth. |
+| `human_required` | `-32000` | yes | `7` | Request a human handoff with the appropriate reason, then continue with handoff.wait after the human returns control. |
+| `option_not_found` | `-32000` | no | `2` | Inspect current options with page.extract mode='forms' or page.observe, then choose an exact value, label, or index. |
+| `ambiguous_option` | `-32000` | no | `2` | Use a unique option value or index instead of a label that matches multiple options. |
+| `widget_unsupported` | `-32000` | no | `2` | Inspect the widget with page.observe and use input.batch set or individual exposed controls when a supported pattern is available. |
 | `upload_root_missing` | `-32000` | no | `4` | Place the file inside the brand upload_root returned in error.data.upload_root. |
 | `path_outside_root` | `-32000` | no | `4` | Move or copy the file inside error.data.upload_root; parent traversal is forbidden. |
 | `symlink_rejected` | `-32000` | no | `4` | Use a regular file inside upload_root rather than a symlink. |

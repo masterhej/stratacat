@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.2",
+  "schema_version": "1.3",
   "exit_codes": {
     "2": "usage_or_invalid_params",
     "3": "auth_or_session",
@@ -288,6 +288,38 @@
       "cli_exit": 7,
       "hint": "For WebAuthn/passkeys request a human handoff; for HTTP auth call input.fill_http_auth.",
       "description": "Browser blocked a WebAuthn, HTTP auth, or permission prompt in an agent tab."
+    },
+    {
+      "code": "human_required",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "Request a human handoff with the appropriate reason, then continue with handoff.wait after the human returns control.",
+      "description": "A captcha, anti-bot challenge, login, payment, or verification step requires human intervention and automation must not attempt to solve it."
+    },
+    {
+      "code": "option_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Inspect current options with page.extract mode='forms' or page.observe, then choose an exact value, label, or index.",
+      "description": "No matching option exists in the target select or list widget."
+    },
+    {
+      "code": "ambiguous_option",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Use a unique option value or index instead of a label that matches multiple options.",
+      "description": "The requested option label or value matches multiple choices in the target widget."
+    },
+    {
+      "code": "widget_unsupported",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Inspect the widget with page.observe and use input.batch set or individual exposed controls when a supported pattern is available.",
+      "description": "The target custom widget does not expose a supported control pattern for the requested action."
     },
     {
       "code": "upload_root_missing",

@@ -292,7 +292,7 @@ add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function sock
     await client.send(1, "brands.list", {});
     Assert.equal((await client.read()).error.code, -32001);
     await client.send(2, "auth", { token: discovery.auth_token });
-    Assert.equal((await client.read()).result.server_version, "1.2");
+    Assert.equal((await client.read()).result.server_version, "1.3");
     await client.send(3, "session.start", { brand: brand.uuid });
     const { session_id, session_token } = (await client.read()).result;
     // Bootstrap scope cannot drive or stop a session without authenticating with session_token (#16).

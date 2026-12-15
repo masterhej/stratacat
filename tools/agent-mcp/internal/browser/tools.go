@@ -97,7 +97,14 @@ func PrepareCall(ctx context.Context, method string, args map[string]json.RawMes
 		args["deadline_ms"], _ = json.Marshal(deadline.UnixMilli())
 		return context.WithDeadline(ctx, deadline.Add(buffer))
 	}
-	return context.WithTimeout(ctx, callTimeout(args))
+	timeout := callTimeout(args)
+	if method == "handoff.wait" {
+		var secs int64
+		if raw := args["timeout_s"]; raw == nil || json.Unmarshal(raw, &secs) != nil || secs <= 0 {
+			timeout = max(timeout, 315*time.Second)
+		}
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 func callTimeout(args map[string]json.RawMessage) time.Duration {

@@ -4,7 +4,7 @@ package browser
 import "encoding/json"
 
 const (
-	ProtocolVersion = "1.2"
+	ProtocolVersion = "1.3"
 	ServerVersion   = "1.2.4"
 )
 
@@ -259,14 +259,14 @@ var GeneratedTools = []Tool{
 	{
 		Name:            "upload_file",
 		Method:          "file.upload",
-		Description:     "Attach staged or upload_root-confined files to a <input type=file> ref, or dispatch a synthetic DataTransfer drop event onto a dropzone ref.",
+		Description:     "Attach staged or upload_root-confined files to a <input type=file> ref, resolve a linked visible trigger or dropzone to its hidden file input when possible, or dispatch a synthetic DataTransfer drop event onto a dropzone ref.",
 		Session:         true,
 		Lane:            "mutation",
 		AuthTier:        "session",
 		SensitiveFields: nil,
 		SelectorParams:  []string{"brand"},
 		Annotations:     &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
-		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}"),
+		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"effects\":{\"type\":\"object\"}}}"),
 		InputSchema: Schema{
 			Type:       "object",
 			Properties: map[string]Property{
@@ -276,6 +276,8 @@ var GeneratedTools = []Tool{
 			"paths": {Type: "array", Description: "Multiple file paths inside upload_root.", Items: &Property{Type: "string"}},
 			"asset_ids": {Type: "array", Description: "Pre-staged asset IDs from file.stage.", Items: &Property{Type: "string"}},
 			"drop": {Type: "boolean", Description: "Synthesize a DataTransfer drag-and-drop sequence on non-input dropzones.", Default: false},
+			"settle": {Type: "string", Description: "Post-upload settling mode: observe brief page effects automatically or return immediately.", Enum: []string{"auto", "none"}, Default: "auto"},
+			"settle_ms": {Type: "integer", Description: "Maximum post-upload settling time in milliseconds (0 to 5000)."},
 			"session_id": {Type: "string", Description: "Optional explicit session_id (defaults to the active session)."},
 			"brand": {Type: "string", Description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server."},
 		},
@@ -384,12 +386,13 @@ var GeneratedTools = []Tool{
 		SensitiveFields: nil,
 		SelectorParams:  []string{"brand"},
 		Annotations:     &ToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true},
-		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"handoff_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"returned\",\"cancelled\",\"timed_out\",\"taken_over\"]},\"lease_epoch\":{\"type\":\"integer\"}}}"),
+		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"handoff_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"returned\",\"cancelled\",\"timed_out\",\"taken_over\"]},\"lease_epoch\":{\"type\":\"integer\"},\"observation\":{\"type\":\"object\"}}}"),
 		InputSchema: Schema{
 			Type:       "object",
 			Properties: map[string]Property{
 			"handoff_id": {Type: "string", Description: "Handoff identifier returned by request_handoff."},
 			"timeout_s": {Type: "integer", Description: "Maximum seconds to wait for human hand-back.", Default: float64(300)},
+			"include_observation": {Type: "boolean", Description: "Attach a fresh page.observe style observation when the human returns control.", Default: true},
 			"session_id": {Type: "string", Description: "Optional explicit session_id (defaults to the active session)."},
 			"brand": {Type: "string", Description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server."},
 		},
@@ -426,7 +429,7 @@ var GeneratedTools = []Tool{
 		SensitiveFields: nil,
 		SelectorParams:  []string{"brand"},
 		Annotations:     &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
-		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"dialog\":{\"type\":\"object\"},\"new_tabs\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"challenge\":{\"type\":\"object\"}}}"),
+		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"dialog\":{\"type\":\"object\"},\"new_tabs\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"challenge\":{\"type\":\"object\"},\"effects\":{\"type\":\"object\"}}}"),
 		InputSchema: Schema{
 			Type:       "object",
 			Properties: map[string]Property{
@@ -437,6 +440,8 @@ var GeneratedTools = []Tool{
 			"button": {Type: "string", Description: "Mouse button to click.", Enum: []string{"left", "middle", "right", "back", "forward"}, Default: "left"},
 			"click_count": {Type: "integer", Description: "Number of consecutive clicks (e.g. 2 for double-click).", Default: float64(1)},
 			"modifiers": {Type: "array", Description: "Keyboard modifier keys held during click.", Items: &Property{Type: "string", Enum: []string{"Alt", "Control", "Meta", "Shift"}}},
+			"settle": {Type: "string", Description: "Post-action settling mode: observe brief page effects automatically or return immediately.", Enum: []string{"auto", "none"}, Default: "auto"},
+			"settle_ms": {Type: "integer", Description: "Maximum post-action settling time in milliseconds (0 to 5000)."},
 			"session_id": {Type: "string", Description: "Optional explicit session_id (defaults to the active session)."},
 			"brand": {Type: "string", Description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server."},
 		},
@@ -586,7 +591,7 @@ var GeneratedTools = []Tool{
 		SensitiveFields: nil,
 		SelectorParams:  []string{"brand"},
 		Annotations:     &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
-		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"dialog\":{\"type\":\"object\"},\"new_tabs\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}"),
+		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"dialog\":{\"type\":\"object\"},\"new_tabs\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"effects\":{\"type\":\"object\"}}}"),
 		InputSchema: Schema{
 			Type:       "object",
 			Properties: map[string]Property{
@@ -594,6 +599,8 @@ var GeneratedTools = []Tool{
 			"ref": {Type: "string", Description: "Optional element ref to focus before pressing."},
 			"key": {Type: "string", Description: "Key name or combo string (e.g. 'Enter', 'ArrowDown', 'Control+A').", Examples: []any{"Enter", "Control+A"}},
 			"modifiers": {Type: "array", Description: "Optional modifier keys held during press.", Items: &Property{Type: "string", Enum: []string{"Alt", "Control", "Meta", "Shift"}}},
+			"settle": {Type: "string", Description: "Post-action settling mode: observe brief page effects automatically or return immediately.", Enum: []string{"auto", "none"}, Default: "auto"},
+			"settle_ms": {Type: "integer", Description: "Maximum post-action settling time in milliseconds (0 to 5000)."},
 			"session_id": {Type: "string", Description: "Optional explicit session_id (defaults to the active session)."},
 			"brand": {Type: "string", Description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server."},
 		},
@@ -610,7 +617,7 @@ var GeneratedTools = []Tool{
 		SensitiveFields: nil,
 		SelectorParams:  []string{"brand"},
 		Annotations:     &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
-		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"selected\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}"),
+		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"selected\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"effects\":{\"type\":\"object\"}}}"),
 		InputSchema: Schema{
 			Type:       "object",
 			Properties: map[string]Property{
@@ -620,6 +627,8 @@ var GeneratedTools = []Tool{
 			"label": {Type: "string", Description: "Option visible label text to select."},
 			"index": {Type: "integer", Description: "Zero-based option index to select."},
 			"values": {Type: "array", Description: "Multiple option values for multi-select elements.", Items: &Property{Type: "string"}},
+			"settle": {Type: "string", Description: "Post-action settling mode: observe brief page effects automatically or return immediately.", Enum: []string{"auto", "none"}, Default: "auto"},
+			"settle_ms": {Type: "integer", Description: "Maximum post-action settling time in milliseconds (0 to 5000)."},
 			"session_id": {Type: "string", Description: "Optional explicit session_id (defaults to the active session)."},
 			"brand": {Type: "string", Description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server."},
 		},
@@ -636,13 +645,13 @@ var GeneratedTools = []Tool{
 		SensitiveFields: nil,
 		SelectorParams:  []string{"brand"},
 		Annotations:     &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
-		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"completed\":{\"type\":\"integer\"},\"results\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"snapshot\":{\"type\":\"object\"},\"new_tabs\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}"),
+		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"completed\":{\"type\":\"integer\"},\"results\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"snapshot\":{\"type\":\"object\"},\"new_tabs\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"effects\":{\"type\":\"object\"}}}"),
 		InputSchema: Schema{
 			Type:       "object",
 			Properties: map[string]Property{
 			"tab_id": {Type: "string", Description: "Target tab identifier."},
-			"steps": {Type: "array", Description: "Ordered list of 1 to 20 { action, ...params } steps.", Items: &Property{Type: "object", Properties: map[string]Property{
-				"action": {Type: "string", Description: "Action verb to execute in this step.", Enum: []string{"click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "wait_for"}},
+			"steps": {Type: "array", Description: "Ordered list of 1 to 64 { action, ...params } steps.", Items: &Property{Type: "object", Properties: map[string]Property{
+				"action": {Type: "string", Description: "Action verb to execute in this step.", Enum: []string{"click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "set", "upload_file", "wait_for"}},
 				"ref": {Type: "string", Description: "Target element ref."},
 				"x": {Type: "number", Description: "Viewport X coordinate."},
 				"y": {Type: "number", Description: "Viewport Y coordinate."},
@@ -668,6 +677,13 @@ var GeneratedTools = []Tool{
 				"values": {Type: "array", Description: "Option values.", Items: &Property{Type: "string"}},
 				"label": {Type: "string", Description: "Option label."},
 				"index": {Type: "integer", Description: "Option index."},
+				"checked": {Type: "boolean", Description: "Desired checked state for a set step."},
+				"date": {Type: "string", Description: "Date value for a set step, normally in YYYY-MM-DD format."},
+				"path": {Type: "string", Description: "Single file path inside upload_root for an upload_file step."},
+				"paths": {Type: "array", Description: "Multiple file paths inside upload_root for an upload_file step.", Items: &Property{Type: "string"}},
+				"asset_ids": {Type: "array", Description: "Pre-staged asset IDs for an upload_file step.", Items: &Property{Type: "string"}},
+				"drop": {Type: "boolean", Description: "Synthesize a DataTransfer drag-and-drop sequence for an upload_file step."},
+				"if_ok": {Type: "boolean", Description: "Skip this step when any prior step failed."},
 				"selector": {Type: "string", Description: "CSS selector, text=..., or role=... matcher for wait_for."},
 				"state": {Type: "string", Description: "Wait condition state.", Enum: []string{"loading", "interactive", "complete", "load", "attached", "detached", "visible", "hidden", "enabled", "disabled", "checked", "editable"}},
 				"url": {Type: "string", Description: "URL glob or regex pattern for wait_for."},
@@ -685,6 +701,8 @@ var GeneratedTools = []Tool{
 			"continue_on_error": {Type: "boolean", Description: "Continue remaining steps if one step fails.", Default: false},
 			"snapshot_after": {Type: "boolean", Description: "Capture a snapshot after completing the batch.", Default: false},
 			"interactive_only": {Type: "boolean", Description: "Filter post-batch snapshot to interactive controls.", Default: true},
+			"settle": {Type: "string", Description: "Post-batch settling mode: observe brief page effects automatically or return immediately.", Enum: []string{"auto", "none"}, Default: "auto"},
+			"settle_ms": {Type: "integer", Description: "Maximum post-batch settling time in milliseconds (0 to 5000)."},
 			"timeout_ms": {Type: "integer", Description: "Overall batch deadline in milliseconds (max 120000).", Default: float64(60000)},
 			"session_id": {Type: "string", Description: "Optional explicit session_id (defaults to the active session)."},
 			"brand": {Type: "string", Description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server."},
@@ -875,7 +893,7 @@ var GeneratedTools = []Tool{
 		SensitiveFields: nil,
 		SelectorParams:  []string{"brand"},
 		Annotations:     &ToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true},
-		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"snapshot_gen\":{\"type\":\"integer\"},\"url\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"unchanged\":{\"type\":\"boolean\"},\"truncated\":{\"type\":\"boolean\"},\"omitted\":{\"type\":\"integer\"},\"next_cursor\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"refs_count\":{\"type\":\"integer\"},\"changes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"challenge\":{\"type\":\"object\"}}}"),
+		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"snapshot_gen\":{\"type\":\"integer\"},\"url\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"unchanged\":{\"type\":\"boolean\"},\"truncated\":{\"type\":\"boolean\"},\"omitted\":{\"type\":\"integer\"},\"next_cursor\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"refs_count\":{\"type\":\"integer\"},\"changes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"challenge\":{\"type\":\"object\"},\"page_kind\":{\"type\":\"string\"},\"needs_human\":{\"type\":\"boolean\"},\"blockers\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"hidden_controls\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"blocked_frames\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}"),
 		InputSchema: Schema{
 			Type:       "object",
 			Properties: map[string]Property{
@@ -891,6 +909,31 @@ var GeneratedTools = []Tool{
 			"max_bytes": {Type: "integer", Description: "Maximum UTF-8 byte budget for the full serialized snapshot envelope.", Default: float64(24576)},
 			"cursor": {Type: "integer", Description: "Optional node offset cursor for paging truncated snapshots.", Default: float64(0)},
 			"format": {Type: "string", Description: "Output format: structured JSON tree or compact indented text.", Enum: []string{"json", "compact"}, Default: "json"},
+			"session_id": {Type: "string", Description: "Optional explicit session_id (defaults to the active session)."},
+			"brand": {Type: "string", Description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server."},
+		},
+			Required:   []string{"tab_id"},
+		},
+	},
+	{
+		Name:            "observe",
+		Method:          "page.observe",
+		Description:     "Capture a compact structured page overview with page kind, blockers, forms, frames, top actions, messages, images, dialogs, and human-intervention state without taking a screenshot.",
+		Session:         true,
+		Lane:            "observer",
+		AuthTier:        "session",
+		SensitiveFields: nil,
+		SelectorParams:  []string{"brand"},
+		Annotations:     &ToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true},
+		OutputSchema:    json.RawMessage("{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"ready_state\":{\"type\":\"string\"},\"snapshot_gen\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"},\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\"},\"confidence\":{\"type\":\"number\"},\"refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"kind\",\"confidence\"]}},\"needs_human\":{\"type\":\"boolean\"},\"human_reason\":{\"type\":\"string\",\"enum\":[\"captcha\",\"2fa_sms\",\"2fa_app\",\"passkey\",\"login\",\"payment\"]},\"challenge\":{\"type\":\"object\"},\"blockers\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"dismiss_ref\":{\"type\":\"string\"},\"accept_ref\":{\"type\":\"string\"},\"reject_ref\":{\"type\":\"string\"}}}},\"forms\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"fields_count\":{\"type\":\"integer\"},\"required_count\":{\"type\":\"integer\"},\"filled_count\":{\"type\":\"integer\"},\"invalid_count\":{\"type\":\"integer\"},\"submit_ref\":{\"type\":\"string\"},\"submit_disabled\":{\"type\":\"boolean\"}}}},\"frames\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"integer\"},\"blocked\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"origin\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"hint\":{\"type\":\"string\"}}}}}},\"actions\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"flags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cov\":{\"type\":\"string\"},\"upload\":{\"type\":\"string\"},\"native\":{\"type\":\"string\"}}}},\"messages\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"images\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"alt\":{\"type\":\"string\"},\"natural_width\":{\"type\":\"integer\"},\"natural_height\":{\"type\":\"integer\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"complete\":{\"type\":\"boolean\"},\"broken\":{\"type\":\"boolean\"},\"src_scheme\":{\"type\":\"string\"}}}},\"pending_dialogs\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}"),
+		InputSchema: Schema{
+			Type:       "object",
+			Properties: map[string]Property{
+			"tab_id": {Type: "string", Description: "Target tab identifier."},
+			"scope_ref": {Type: "string", Description: "Optional element ref to restrict observation to a subtree.", Examples: []any{"@e3"}},
+			"max_actions": {Type: "integer", Description: "Maximum number of top actionable controls to return (1 to 100).", Default: float64(25)},
+			"max_bytes": {Type: "integer", Description: "Maximum UTF-8 byte budget for the serialized observation.", Default: float64(8192)},
+			"include_images": {Type: "boolean", Description: "Include metadata for non-decorative preview images without exposing raw signed URLs or query strings.", Default: true},
 			"session_id": {Type: "string", Description: "Optional explicit session_id (defaults to the active session)."},
 			"brand": {Type: "string", Description: "Optional brand name or UUID selector when multiple sessions are active in one MCP server."},
 		},
@@ -939,6 +982,8 @@ var GeneratedTools = []Tool{
 			Properties: map[string]Property{
 			"tab_id": {Type: "string", Description: "Target tab identifier."},
 			"mode": {Type: "string", Description: "Extraction mode.", Enum: []string{"markdown", "text", "links", "forms", "tables", "structured", "all"}, Default: "markdown"},
+			"format": {Type: "string", Description: "Output format: structured JSON or compact token-efficient text.", Enum: []string{"json", "compact"}, Default: "json"},
+			"frames": {Type: "string", Description: "Frame extraction boundary: top document only or all frames permitted by the session allowlist.", Enum: []string{"top", "allowed"}},
 			"scope_ref": {Type: "string", Description: "Optional element ref limiting extraction to a subtree."},
 			"max_chars": {Type: "integer", Description: "Exact character cap on extracted text output.", Default: float64(20000)},
 			"offset": {Type: "integer", Description: "Character offset for paging truncated output.", Default: float64(0)},
@@ -999,6 +1044,7 @@ var GeneratedTools = []Tool{
 			Properties: map[string]Property{
 			"tab_id": {Type: "string", Description: "Target tab identifier."},
 			"ref": {Type: "string", Description: "Optional element ref to crop around."},
+			"padding": {Type: "integer", Description: "Padding in CSS pixels around element ref crops (0 to 128).", Default: float64(0)},
 			"full_page": {Type: "boolean", Description: "Capture the full scrollable document height (clamped at 16384px with truncated=true).", Default: false},
 			"annotate": {Type: "boolean", Description: "Overlay interactive ref labels onto the image.", Default: false},
 			"format": {Type: "string", Description: "Encoded image format.", Enum: []string{"png", "webp", "jpeg"}, Default: "png"},
@@ -1851,6 +1897,14 @@ var GeneratedMethodMeta = map[string]MethodMeta{
 		Session:         true,
 		SensitiveFields: nil,
 	},
+	"page.observe": {
+		Method:          "page.observe",
+		MCPTool:         "observe",
+		Lane:            "observer",
+		AuthTier:        "session",
+		Session:         true,
+		SensitiveFields: nil,
+	},
 	"page.find": {
 		Method:          "page.find",
 		MCPTool:         "find",
@@ -2341,6 +2395,38 @@ var ErrorCatalog = map[string]ErrorMeta{
 		CLIExit:     7,
 		Hint:        "For WebAuthn/passkeys request a human handoff; for HTTP auth call input.fill_http_auth.",
 		Description: "Browser blocked a WebAuthn, HTTP auth, or permission prompt in an agent tab.",
+	},
+	"human_required": {
+		Code:        "human_required",
+		RPCCode:     -32000,
+		Retryable:   true,
+		CLIExit:     7,
+		Hint:        "Request a human handoff with the appropriate reason, then continue with handoff.wait after the human returns control.",
+		Description: "A captcha, anti-bot challenge, login, payment, or verification step requires human intervention and automation must not attempt to solve it.",
+	},
+	"option_not_found": {
+		Code:        "option_not_found",
+		RPCCode:     -32000,
+		Retryable:   false,
+		CLIExit:     2,
+		Hint:        "Inspect current options with page.extract mode='forms' or page.observe, then choose an exact value, label, or index.",
+		Description: "No matching option exists in the target select or list widget.",
+	},
+	"ambiguous_option": {
+		Code:        "ambiguous_option",
+		RPCCode:     -32000,
+		Retryable:   false,
+		CLIExit:     2,
+		Hint:        "Use a unique option value or index instead of a label that matches multiple options.",
+		Description: "The requested option label or value matches multiple choices in the target widget.",
+	},
+	"widget_unsupported": {
+		Code:        "widget_unsupported",
+		RPCCode:     -32000,
+		Retryable:   false,
+		CLIExit:     2,
+		Hint:        "Inspect the widget with page.observe and use input.batch set or individual exposed controls when a supported pattern is available.",
+		Description: "The target custom widget does not expose a supported control pattern for the requested action.",
 	},
 	"upload_root_missing": {
 		Code:        "upload_root_missing",

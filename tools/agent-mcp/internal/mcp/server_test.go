@@ -96,7 +96,7 @@ func TestMCPToolsAndSessionCleanup(t *testing.T) {
 		nameSet[tool.Name] = true
 	}
 	legacyNames := []string{"list_brands", "session_start", "session_status", "session_stop", "open_tab", "list_tabs",
-		"close_tab", "release_tab", "navigate", "snapshot", "extract", "brand_fetch", "screenshot", "click", "hover",
+		"close_tab", "release_tab", "navigate", "snapshot", "observe", "extract", "brand_fetch", "screenshot", "click", "hover",
 		"drag", "scroll", "fill", "insert_text", "press_key", "select_option", "batch_actions", "upload_file",
 		"wait_for", "handle_dialog", "request_human_handoff"}
 	for _, want := range legacyNames {
@@ -224,8 +224,8 @@ func TestMCPToolSchemas(t *testing.T) {
 	if err := json.Unmarshal(reply.Result, &result); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != len(browser.Tools) || len(browser.Tools) < 50 {
-		t.Fatalf("MCP exposes %d tools and browser defines %d, want >= 50 matching tools", len(result.Tools), len(browser.Tools))
+	if len(result.Tools) != len(browser.Tools) || len(browser.Tools) != 51 {
+		t.Fatalf("MCP exposes %d tools and browser defines %d, want 51 matching tools", len(result.Tools), len(browser.Tools))
 	}
 	seen := make(map[string]bool)
 	for _, exposed := range result.Tools {
@@ -328,10 +328,19 @@ func validateProperty(t *testing.T, path string, property browser.Property) {
 
 func TestOptimalToolContracts(t *testing.T) {
 	extract := expectTool(t, "extract", "page.extract", true, []string{"tab_id"}, map[string]string{
-		"tab_id": "string", "mode": "string", "scope_ref": "string", "max_chars": "integer",
+		"tab_id": "string", "mode": "string", "format": "string", "frames": "string", "scope_ref": "string", "max_chars": "integer",
 		"offset": "integer", "cursor": "integer", "mode_budgets": "object",
 	})
 	requireEnum(t, property(t, extract, "mode"), "markdown", "text", "links", "forms", "tables", "structured", "all")
+	requireEnum(t, property(t, extract, "format"), "json", "compact")
+	requireEnum(t, property(t, extract, "frames"), "top", "allowed")
+
+	observe := expectTool(t, "observe", "page.observe", true, []string{"tab_id"}, map[string]string{
+		"tab_id": "string", "scope_ref": "string", "max_actions": "integer", "max_bytes": "integer", "include_images": "boolean",
+	})
+	if !observe.Annotations.ReadOnlyHint || observe.Lane != "observer" {
+		t.Fatalf("observe annotations/lane = %+v/%q", observe.Annotations, observe.Lane)
+	}
 
 	fetch := expectTool(t, "brand_fetch", "page.fetch", true, []string{"tab_id", "url"}, map[string]string{
 		"tab_id": "string", "url": "string", "method": "string", "headers": "object", "body": "string",
@@ -344,8 +353,9 @@ func TestOptimalToolContracts(t *testing.T) {
 
 	batch := expectTool(t, "batch_actions", "input.batch", true, []string{"tab_id", "steps"}, map[string]string{
 		"tab_id": "string", "steps": "array", "timeout_ms": "integer", "continue_on_error": "boolean", "snapshot_after": "boolean",
-		"interactive_only": "boolean",
+		"interactive_only": "boolean", "settle": "string", "settle_ms": "integer",
 	})
+	requireEnum(t, property(t, batch, "settle"), "auto", "none")
 	steps := property(t, batch, "steps")
 	if steps.Items == nil || steps.Items.Type != "object" {
 		t.Fatalf("batch steps items = %+v, want objects", steps.Items)
@@ -366,6 +376,8 @@ func TestOptimalToolContracts(t *testing.T) {
 		"state": "string", "url": "string", "url_pattern": "string", "match": "string",
 		"in": "string", "load": "string", "dialog": "boolean", "new_tab": "boolean",
 		"download": "boolean", "network_idle_ms": "integer", "any_of": "array", "timeout_ms": "integer",
+		"checked": "boolean", "date": "string", "path": "string", "paths": "array",
+		"asset_ids": "array", "drop": "boolean", "if_ok": "boolean",
 	}
 	if len(step.Properties) != len(stepTypes) {
 		t.Fatalf("batch step has %d properties, want %d: %v", len(step.Properties), len(stepTypes), step.Properties)
@@ -376,10 +388,12 @@ func TestOptimalToolContracts(t *testing.T) {
 			t.Fatalf("batch step property %q = %+v, want type %q", key, property, wantType)
 		}
 	}
-	requireEnum(t, step.Properties["action"], "click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "wait_for")
+	requireEnum(t, step.Properties["action"], "click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "set", "upload_file", "wait_for")
 	requireEnum(t, step.Properties["button"], "left", "middle", "right", "back", "forward")
 	requireStringArray(t, step.Properties["modifiers"], "modifiers")
 	requireStringArray(t, step.Properties["values"], "values")
+	requireStringArray(t, step.Properties["paths"], "paths")
+	requireStringArray(t, step.Properties["asset_ids"], "asset_ids")
 
 	expectTool(t, "release_tab", "tab.release", true, []string{"tab_id"}, map[string]string{"tab_id": "string", "to": "string"})
 	open := expectTool(t, "open_tab", "tab.open", true, []string{"url"}, map[string]string{

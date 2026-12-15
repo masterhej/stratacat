@@ -47,3 +47,17 @@ func TestBatchWithShortParentDeadline(t *testing.T) {
 		t.Fatalf("transport deadline = %v, want %v", transport, parentDeadline)
 	}
 }
+
+func TestHandoffWaitDefaultTimeout(t *testing.T) {
+	args := map[string]json.RawMessage{}
+	ctx, cancel := PrepareCall(context.Background(), "handoff.wait", args)
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("handoff.wait has no transport deadline")
+	}
+	remaining := time.Until(deadline)
+	if remaining < 314*time.Second || remaining > 315*time.Second+500*time.Millisecond {
+		t.Fatalf("handoff.wait default transport timeout = %v, want about 315s", remaining)
+	}
+}

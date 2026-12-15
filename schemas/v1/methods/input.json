@@ -16,7 +16,9 @@
         "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels (alternative to ref)." },
         "button": { "type": "string", "enum": ["left", "middle", "right", "back", "forward"], "default": "left", "description": "Mouse button to click." },
         "click_count": { "type": "integer", "default": 1, "minimum": 1, "description": "Number of consecutive clicks (e.g. 2 for double-click)." },
-        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during click." }
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during click." },
+        "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-action settling mode: observe brief page effects automatically or return immediately." },
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." }
       },
       "required": ["tab_id"],
       "outputSchema": {
@@ -27,7 +29,8 @@
           "title": { "type": "string" },
           "dialog": { "type": "object" },
           "new_tabs": { "type": "array", "items": { "type": "object" } },
-          "challenge": { "type": "object" }
+          "challenge": { "type": "object" },
+          "effects": { "type": "object" }
         }
       }
     },
@@ -176,7 +179,9 @@
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "ref": { "type": "string", "description": "Optional element ref to focus before pressing." },
         "key": { "type": "string", "description": "Key name or combo string (e.g. 'Enter', 'ArrowDown', 'Control+A').", "examples": ["Enter", "Control+A"] },
-        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Optional modifier keys held during press." }
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Optional modifier keys held during press." },
+        "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-action settling mode: observe brief page effects automatically or return immediately." },
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." }
       },
       "required": ["tab_id", "key"],
       "outputSchema": {
@@ -185,7 +190,8 @@
           "outcome": { "type": "string" },
           "key": { "type": "string" },
           "dialog": { "type": "object" },
-          "new_tabs": { "type": "array", "items": { "type": "object" } }
+          "new_tabs": { "type": "array", "items": { "type": "object" } },
+          "effects": { "type": "object" }
         }
       }
     },
@@ -203,14 +209,17 @@
         "value": { "type": "string", "description": "Option value attribute to select." },
         "label": { "type": "string", "description": "Option visible label text to select." },
         "index": { "type": "integer", "minimum": 0, "description": "Zero-based option index to select." },
-        "values": { "type": "array", "items": { "type": "string" }, "description": "Multiple option values for multi-select elements." }
+        "values": { "type": "array", "items": { "type": "string" }, "description": "Multiple option values for multi-select elements." },
+        "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-action settling mode: observe brief page effects automatically or return immediately." },
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." }
       },
       "required": ["tab_id", "ref"],
       "outputSchema": {
         "type": "object",
         "properties": {
           "outcome": { "type": "string" },
-          "selected": { "type": "array", "items": { "type": "string" } }
+          "selected": { "type": "array", "items": { "type": "string" } },
+          "effects": { "type": "object" }
         }
       }
     },
@@ -227,13 +236,13 @@
         "steps": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 20,
-          "description": "Ordered list of 1 to 20 { action, ...params } steps.",
+          "maxItems": 64,
+          "description": "Ordered list of 1 to 64 { action, ...params } steps.",
           "items": {
             "type": "object",
             "required": ["action"],
             "properties": {
-              "action": { "type": "string", "enum": ["click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "wait_for"], "description": "Action verb to execute in this step." },
+              "action": { "type": "string", "enum": ["click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "set", "upload_file", "wait_for"], "description": "Action verb to execute in this step." },
               "ref": { "type": "string", "description": "Target element ref." },
               "x": { "type": "number", "description": "Viewport X coordinate." },
               "y": { "type": "number", "description": "Viewport Y coordinate." },
@@ -259,6 +268,13 @@
               "values": { "type": "array", "items": { "type": "string" }, "description": "Option values." },
               "label": { "type": "string", "description": "Option label." },
               "index": { "type": "integer", "minimum": 0, "description": "Option index." },
+              "checked": { "type": "boolean", "description": "Desired checked state for a set step." },
+              "date": { "type": "string", "description": "Date value for a set step, normally in YYYY-MM-DD format." },
+              "path": { "type": "string", "description": "Single file path inside upload_root for an upload_file step." },
+              "paths": { "type": "array", "items": { "type": "string" }, "description": "Multiple file paths inside upload_root for an upload_file step." },
+              "asset_ids": { "type": "array", "items": { "type": "string" }, "description": "Pre-staged asset IDs for an upload_file step." },
+              "drop": { "type": "boolean", "description": "Synthesize a DataTransfer drag-and-drop sequence for an upload_file step." },
+              "if_ok": { "type": "boolean", "description": "Skip this step when any prior step failed." },
               "selector": { "type": "string", "description": "CSS selector, text=..., or role=... matcher for wait_for." },
               "state": { "type": "string", "enum": ["loading", "interactive", "complete", "load", "attached", "detached", "visible", "hidden", "enabled", "disabled", "checked", "editable"], "description": "Wait condition state." },
               "url": { "type": "string", "description": "URL glob or regex pattern for wait_for." },
@@ -278,6 +294,8 @@
         "continue_on_error": { "type": "boolean", "default": false, "description": "Continue remaining steps if one step fails." },
         "snapshot_after": { "type": "boolean", "default": false, "description": "Capture a snapshot after completing the batch." },
         "interactive_only": { "type": "boolean", "default": true, "description": "Filter post-batch snapshot to interactive controls." },
+        "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-batch settling mode: observe brief page effects automatically or return immediately." },
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-batch settling time in milliseconds (0 to 5000)." },
         "timeout_ms": { "type": "integer", "default": 60000, "minimum": 1, "maximum": 120000, "description": "Overall batch deadline in milliseconds (max 120000)." },
         "deadline_ms": { "type": "integer", "internal": true, "minimum": 1, "description": "Internal absolute epoch deadline computed by Go client." }
       },
@@ -289,7 +307,8 @@
           "completed": { "type": "integer" },
           "results": { "type": "array", "items": { "type": "object" } },
           "snapshot": { "type": "object" },
-          "new_tabs": { "type": "array", "items": { "type": "object" } }
+          "new_tabs": { "type": "array", "items": { "type": "object" } },
+          "effects": { "type": "object" }
         }
       }
     },

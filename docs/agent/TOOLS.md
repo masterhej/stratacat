@@ -1,6 +1,6 @@
 # Stratacat Agent RPC & MCP Tool Reference
 
-> Generated from `schemas/v1/methods/*.json` (protocol `1.2`, Stratacat `1.2.4`). Do not edit manually.
+> Generated from `schemas/v1/methods/*.json` (protocol `1.3`, Stratacat `1.2.4`). Do not edit manually.
 
 ## Domain: `audit`
 
@@ -229,7 +229,7 @@
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
-- **Description:** Attach staged or upload_root-confined files to a <input type=file> ref, or dispatch a synthetic DataTransfer drop event onto a dropzone ref.
+- **Description:** Attach staged or upload_root-confined files to a <input type=file> ref, resolve a linked visible trigger or dropzone to its hidden file input when possible, or dispatch a synthetic DataTransfer drop event onto a dropzone ref.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | :---: | --- | --- |
@@ -239,6 +239,8 @@
 | `paths` | array | no |  | Multiple file paths inside upload_root. |
 | `asset_ids` | array | no |  | Pre-staged asset IDs from file.stage. |
 | `drop` | boolean | no | `false` | Synthesize a DataTransfer drag-and-drop sequence on non-input dropzones. |
+| `settle` | string (`auto`, `none`) | no | `"auto"` | Post-upload settling mode: observe brief page effects automatically or return immediately. |
+| `settle_ms` | integer | no |  | Maximum post-upload settling time in milliseconds (0 to 5000). |
 
 ### `downloads.list` (MCP: `downloads_list`)
 
@@ -300,6 +302,7 @@
 | --- | --- | :---: | --- | --- |
 | `handoff_id` | string | yes |  | Handoff identifier returned by request_handoff. |
 | `timeout_s` | integer | no | `300` | Maximum seconds to wait for human hand-back. |
+| `include_observation` | boolean | no | `true` | Attach a fresh page.observe style observation when the human returns control. |
 
 ### `handoff.complete` (MCP: `handoff_complete`)
 
@@ -329,6 +332,8 @@
 | `button` | string (`left`, `middle`, `right`, `back`, `forward`) | no | `"left"` | Mouse button to click. |
 | `click_count` | integer | no | `1` | Number of consecutive clicks (e.g. 2 for double-click). |
 | `modifiers` | array | no |  | Keyboard modifier keys held during click. |
+| `settle` | string (`auto`, `none`) | no | `"auto"` | Post-action settling mode: observe brief page effects automatically or return immediately. |
+| `settle_ms` | integer | no |  | Maximum post-action settling time in milliseconds (0 to 5000). |
 
 ### `input.hover` (MCP: `hover`)
 
@@ -420,6 +425,8 @@
 | `ref` | string | no |  | Optional element ref to focus before pressing. |
 | `key` | string | yes |  | Key name or combo string (e.g. 'Enter', 'ArrowDown', 'Control+A'). |
 | `modifiers` | array | no |  | Optional modifier keys held during press. |
+| `settle` | string (`auto`, `none`) | no | `"auto"` | Post-action settling mode: observe brief page effects automatically or return immediately. |
+| `settle_ms` | integer | no |  | Maximum post-action settling time in milliseconds (0 to 5000). |
 
 ### `input.select_option` (MCP: `select_option`)
 
@@ -435,6 +442,8 @@
 | `label` | string | no |  | Option visible label text to select. |
 | `index` | integer | no |  | Zero-based option index to select. |
 | `values` | array | no |  | Multiple option values for multi-select elements. |
+| `settle` | string (`auto`, `none`) | no | `"auto"` | Post-action settling mode: observe brief page effects automatically or return immediately. |
+| `settle_ms` | integer | no |  | Maximum post-action settling time in milliseconds (0 to 5000). |
 
 ### `input.batch` (MCP: `batch_actions`)
 
@@ -445,10 +454,12 @@
 | Parameter | Type | Required | Default | Description |
 | --- | --- | :---: | --- | --- |
 | `tab_id` | string | yes |  | Target tab identifier. |
-| `steps` | array | yes |  | Ordered list of 1 to 20 { action, ...params } steps. |
+| `steps` | array | yes |  | Ordered list of 1 to 64 { action, ...params } steps. |
 | `continue_on_error` | boolean | no | `false` | Continue remaining steps if one step fails. |
 | `snapshot_after` | boolean | no | `false` | Capture a snapshot after completing the batch. |
 | `interactive_only` | boolean | no | `true` | Filter post-batch snapshot to interactive controls. |
+| `settle` | string (`auto`, `none`) | no | `"auto"` | Post-batch settling mode: observe brief page effects automatically or return immediately. |
+| `settle_ms` | integer | no |  | Maximum post-batch settling time in milliseconds (0 to 5000). |
 | `timeout_ms` | integer | no | `60000` | Overall batch deadline in milliseconds (max 120000). |
 
 ### `input.inspect_secret_target` (RPC only)
@@ -569,6 +580,20 @@
 | `cursor` | integer | no | `0` | Optional node offset cursor for paging truncated snapshots. |
 | `format` | string (`json`, `compact`) | no | `"json"` | Output format: structured JSON tree or compact indented text. |
 
+### `page.observe` (MCP: `observe`)
+
+- **Auth tier:** `session` | **Lane:** `observer` | **Session required:** `true`
+- **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
+- **Description:** Capture a compact structured page overview with page kind, blockers, forms, frames, top actions, messages, images, dialogs, and human-intervention state without taking a screenshot.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `tab_id` | string | yes |  | Target tab identifier. |
+| `scope_ref` | string | no |  | Optional element ref to restrict observation to a subtree. |
+| `max_actions` | integer | no | `25` | Maximum number of top actionable controls to return (1 to 100). |
+| `max_bytes` | integer | no | `8192` | Maximum UTF-8 byte budget for the serialized observation. |
+| `include_images` | boolean | no | `true` | Include metadata for non-decorative preview images without exposing raw signed URLs or query strings. |
+
 ### `page.find` (MCP: `find`)
 
 - **Auth tier:** `session` | **Lane:** `observer` | **Session required:** `true`
@@ -594,6 +619,8 @@
 | --- | --- | :---: | --- | --- |
 | `tab_id` | string | yes |  | Target tab identifier. |
 | `mode` | string (`markdown`, `text`, `links`, `forms`, `tables`, `structured`, `all`) | no | `"markdown"` | Extraction mode. |
+| `format` | string (`json`, `compact`) | no | `"json"` | Output format: structured JSON or compact token-efficient text. |
+| `frames` | string (`top`, `allowed`) | no |  | Frame extraction boundary: top document only or all frames permitted by the session allowlist. |
 | `scope_ref` | string | no |  | Optional element ref limiting extraction to a subtree. |
 | `max_chars` | integer | no | `20000` | Exact character cap on extracted text output. |
 | `offset` | integer | no | `0` | Character offset for paging truncated output. |
@@ -632,6 +659,7 @@
 | --- | --- | :---: | --- | --- |
 | `tab_id` | string | yes |  | Target tab identifier. |
 | `ref` | string | no |  | Optional element ref to crop around. |
+| `padding` | integer | no | `0` | Padding in CSS pixels around element ref crops (0 to 128). |
 | `full_page` | boolean | no | `false` | Capture the full scrollable document height (clamped at 16384px with truncated=true). |
 | `annotate` | boolean | no | `false` | Overlay interactive ref labels onto the image. |
 | `format` | string (`png`, `webp`, `jpeg`) | no | `"png"` | Encoded image format. |

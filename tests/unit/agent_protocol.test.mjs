@@ -181,35 +181,36 @@ test("every advertised method accepts its documented parameter form", () => {
     "tab.release": tab,
     "tab.navigate": { ...tab, action: "forward" },
     "page.snapshot": { ...tab, scope_ref: "@f0e2", diff_from_gen: 7 },
+    "page.observe": { ...tab, scope_ref: "@f0e2", max_actions: 25, max_bytes: 8192, include_images: false },
     "page.find": { ...tab, text: "Submit" },
-    "page.screenshot": { ...target, format: "webp" },
+    "page.screenshot": { ...target, format: "webp", padding: 12 },
     "page.save_pdf": { ...tab, path_in_download_root: "receipt.pdf" },
-    "page.extract": { ...tab, mode: "all", scope_ref: "@f0e2", max_chars: 2048 },
+    "page.extract": { ...tab, mode: "all", format: "compact", frames: "allowed", scope_ref: "@f0e2", max_chars: 2048 },
     "page.fetch": { ...tab, url: "https://example.org", method: "POST", body: "query",
       cache: "no-cache", response_type: "json", headers: { Accept: "application/json" } },
     "page.evaluate": { ...tab, expression: "document.title" },
     "input.batch": { ...tab, steps: [{ action: "fill", ref: "@f0e2", text: "test" },
       { action: "wait_for", state: "complete" }], snapshot_after: true },
-    "input.click": target,
+    "input.click": { ...target, settle: "auto", settle_ms: 1500 },
     "input.hover": { ...tab, x: 5, y: 17 },
     "input.drag": { ...tab, from_ref: "@f0e2", to_x: 50, to_y: 20 },
     "input.scroll": { ...tab, delta_y: 500 },
     "input.fill": { ...target, text: "" },
     "input.insert_text": { ...tab, text: "hello" },
-    "input.press_key": { ...tab, key: "Enter" },
-    "input.select_option": { ...target, values: ["one", "two"] },
+    "input.press_key": { ...tab, key: "Enter", settle: "none", settle_ms: 0 },
+    "input.select_option": { ...target, values: ["one", "two"], settle: "auto", settle_ms: 250 },
     "input.inspect_secret_target": target,
     "input.fill_secret": target,
     "input.fill_http_auth": tab,
     "file.stage": { ...session, path: "example.txt" },
-    "file.upload": { ...target, asset_ids: ["asset"] },
+    "file.upload": { ...target, asset_ids: ["asset"], settle: "none", settle_ms: 0 },
     "downloads.list": session,
     "downloads.read": { ...session, id: "dl-1" },
     "page.wait_for": { ...tab, text: "Complete" },
     "dialog.handle": { ...tab, accept: false },
     "handoff.request": { ...tab, reason: "review", message: "Review before submitting", wait: true },
     "handoff.status": { ...session, handoff_id: "ho-1" },
-    "handoff.wait": { ...session, handoff_id: "ho-1" },
+    "handoff.wait": { ...session, handoff_id: "ho-1", include_observation: false },
     "handoff.complete": { handoff_id: "ho-1" },
     "network.log": tab,
     "network.capture": { ...tab, enabled: true },
@@ -302,7 +303,11 @@ test("extract, compact snapshots, media blocking and release validate their para
   for (const [method, args] of [
     ["page.extract", { mode: "cookies" }], ["page.extract", { max_chars: "256" }],
     ...[-1, 0, 1.5].map(max_chars => ["page.extract", { max_chars }]),
-    ["page.extract", { scope_ref: "document" }], ["page.snapshot", { format: "text" }],
+    ["page.extract", { scope_ref: "document" }], ["page.extract", { format: "yaml" }],
+    ["page.extract", { frames: "iframes" }], ["page.screenshot", { padding: 129 }],
+    ["page.observe", { max_actions: 0 }], ["page.observe", { max_actions: 101 }],
+    ["page.observe", { max_bytes: 255 }], ["page.observe", { include_images: "yes" }],
+    ["page.snapshot", { format: "text" }],
     ...[0, 1.5, 3001].map(max_nodes => ["page.snapshot", { max_nodes }]),
     ["tab.open", { url: "about:blank", block_media: "yes" }], ["tab.release", { tab_id: null }],
   ]) {
@@ -320,10 +325,12 @@ test("batch validates every step and keeps all actions bound to the outer tab", 
   const valid = (steps, extra = {}) => validateRpcParams("input.batch", {
     session_id: "s", tab_id: "t", steps, ...extra,
   }).ok;
-  for (const steps of [[], null, [null], Array(21).fill(click), [click, { action: "batch" }],
+  for (const steps of [[], null, [null], Array(65).fill(click), [click, { action: "batch" }],
     [click, { action: "wait_for" }], [{ action: "fill", text: "" }], [{ action: "drag", from_ref: click.ref }],
     [{ ...click, tab_id: "elsewhere" }], [{ ...click, params: {} }], [{ action: "click", params: null }],
-    [{ action: "scroll", delta_y: "bad" }], [{ action: "select_option", ref: click.ref, values: [1] }]]) {
+    [{ action: "scroll", delta_y: "bad" }], [{ action: "select_option", ref: click.ref, values: [1] }],
+    [{ action: "set", ref: click.ref }], [{ action: "set", ref: click.ref, checked: "yes" }],
+    [{ action: "upload_file", ref: click.ref }], [{ ...click, if_ok: "yes" }]]) {
     assert.equal(valid(steps), false, JSON.stringify(steps));
   }
   for (const flag of ["snapshot_after", "continue_on_error", "interactive_only"]) {
@@ -335,7 +342,17 @@ test("batch validates every step and keeps all actions bound to the outer tab", 
   for (const deadline_ms of [0, -1, "500", Number.MAX_SAFE_INTEGER + 1]) {
     assert.equal(valid([click], { deadline_ms }), false);
   }
+  for (const extra of [{ settle: "sometimes" }, { settle_ms: -1 }, { settle_ms: 5001 }, { settle_ms: 1.5 }]) {
+    assert.equal(valid([click], extra), false, JSON.stringify(extra));
+  }
   assert.ok(valid([click], { timeout_ms: 120000, deadline_ms: Date.now() + 120000 }));
-  assert.ok(valid(Array(20).fill(click)));
-  assert.ok(valid([{ action: "click", params: { x: 1, y: 2 } }, { action: "wait_for", state: "complete" }]));
+  assert.ok(valid([click], { settle: "none", settle_ms: 0 }));
+  assert.ok(valid(Array(64).fill(click)));
+  assert.ok(valid([{ action: "click", params: { x: 1, y: 2 }, if_ok: true }, { action: "wait_for", state: "complete" }]));
+  assert.ok(valid([
+    { action: "set", ref: click.ref, checked: true, if_ok: true },
+    { action: "set", ref: click.ref, date: "2026-12-15" },
+    { action: "upload_file", ref: click.ref, path: "photo.jpg", drop: false },
+    { action: "upload_file", ref: click.ref, paths: ["a.txt"], asset_ids: ["asset"], drop: true },
+  ]));
 });

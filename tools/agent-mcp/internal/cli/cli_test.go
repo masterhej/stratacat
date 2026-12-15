@@ -85,6 +85,7 @@ func TestOptimalCommandWiring(t *testing.T) {
 		command, toolName, method string
 	}{
 		{"extract", "extract", "page.extract"},
+		{"observe", "observe", "page.observe"},
 		{"fetch", "brand_fetch", "page.fetch"},
 		{"batch", "batch_actions", "input.batch"},
 		{"release", "release_tab", "tab.release"},
@@ -103,14 +104,39 @@ func TestOptimalCommandWiring(t *testing.T) {
 }
 
 func TestExtractArguments(t *testing.T) {
-	params := parseCommand(t, "extract", "tab-1", "--mode", "markdown", "--scope-ref", "e12", "--max-chars", "4096")
-	if len(params) != 4 {
+	params := parseCommand(t, "extract", "tab-1", "--mode", "markdown", "--format", "compact", "--frames", "allowed", "--scope-ref", "e12", "--max-chars", "4096")
+	if len(params) != 6 {
 		t.Fatalf("extract params = %v", params)
 	}
 	assertJSONEqual(t, params["tab_id"], `"tab-1"`)
 	assertJSONEqual(t, params["mode"], `"markdown"`)
+	assertJSONEqual(t, params["format"], `"compact"`)
+	assertJSONEqual(t, params["frames"], `"allowed"`)
 	assertJSONEqual(t, params["scope_ref"], `"e12"`)
 	assertJSONEqual(t, params["max_chars"], `4096`)
+}
+
+func TestObserveAndProtocol13Arguments(t *testing.T) {
+	observe := parseCommand(t, "observe", "tab-1", "--max-actions", "40", "--max-bytes", "4096", "--include-images=false")
+	if len(observe) != 4 {
+		t.Fatalf("observe params = %v", observe)
+	}
+	assertJSONEqual(t, observe["tab_id"], `"tab-1"`)
+	assertJSONEqual(t, observe["max_actions"], `40`)
+	assertJSONEqual(t, observe["max_bytes"], `4096`)
+	assertJSONEqual(t, observe["include_images"], `false`)
+
+	screenshot := parseCommand(t, "screenshot", "tab-1", "--padding", "12")
+	assertJSONEqual(t, screenshot["padding"], `12`)
+	click := parseCommand(t, "click", "tab-1", "@e1", "--settle", "none", "--settle-ms", "0")
+	assertJSONEqual(t, click["settle"], `"none"`)
+	assertJSONEqual(t, click["settle_ms"], `0`)
+	upload := parseCommand(t, "upload", "tab-1", "@e2", "--path", "a.txt", "--settle", "auto", "--settle-ms", "25")
+	assertJSONEqual(t, upload["settle"], `"auto"`)
+	assertJSONEqual(t, upload["settle_ms"], `25`)
+	batch := parseCommand(t, "batch", "tab-1", "--steps", `[{"action":"set","ref":"@e1","checked":true,"if_ok":true}]`, "--settle", "none", "--settle-ms", "0")
+	assertJSONEqual(t, batch["settle"], `"none"`)
+	assertJSONEqual(t, batch["settle_ms"], `0`)
 }
 
 func TestFetchArguments(t *testing.T) {
@@ -233,7 +259,7 @@ func TestReleaseOpenAndSnapshotArguments(t *testing.T) {
 func TestUsageListsOptimalCommands(t *testing.T) {
 	var out bytes.Buffer
 	usage(&out)
-	for _, command := range []string{"extract", "fetch", "batch", "release"} {
+	for _, command := range []string{"extract", "observe", "fetch", "batch", "release"} {
 		if !strings.Contains(out.String(), command) {
 			t.Fatalf("usage output does not mention %q:\n%s", command, out.String())
 		}

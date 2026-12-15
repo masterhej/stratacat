@@ -382,11 +382,46 @@ function updateResponseMetadata(entry, status, mime, bytes) {
   }
 }
 
+const BACKGROUND_NETWORK_TYPES = new Set(["beacon", "ping", "image", "media", "font", "stylesheet"]);
+
+function compactNetworkPath(rawUrl) {
+  const raw = String(rawUrl ?? "");
+  if (!raw) {
+    return "";
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.pathname || "/";
+    }
+  } catch {
+    // Fall through to deterministic query/fragment stripping for relative URLs.
+  }
+  return raw.split("#", 1)[0].split("?", 1)[0];
+}
+
+function isBackgroundNetworkEntry(entry) {
+  return BACKGROUND_NETWORK_TYPES.has(String(entry?.type ?? "").toLowerCase());
+}
+
+function completionPriority(entry) {
+  const status = Number(entry?.status);
+  const failed = entry?.blocked || entry?.net_error || (Number.isFinite(status) && status > 0 && (status < 200 || status >= 300));
+  if (failed) {
+    return 0;
+  }
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(String(entry?.method ?? "").toUpperCase())) {
+    return 1;
+  }
+  return 2;
+}
+
 export class TabNetworkRing {
   constructor({ maxEntries = DEFAULT_NETWORK_RING_SIZE, maxCaptureBytes = MAX_TAB_CAPTURE_BYTES } = {}) {
     this._maxEntries = Math.max(10, Number(maxEntries) || DEFAULT_NETWORK_RING_SIZE);
     this._maxCaptureBytes = Math.max(64, Number(maxCaptureBytes) || MAX_TAB_CAPTURE_BYTES);
     this._gen = 0;
+    this._completionSeq = 0;
     this._entries = [];
     this._byId = new Map();
     this._inFlight = new Map();
@@ -402,8 +437,27 @@ export class TabNetworkRing {
     return this._gen;
   }
 
+  get completionSeq() {
+    return this._completionSeq;
+  }
+
   get inFlightCount() {
     return this._inFlight.size;
+  }
+
+  countInFlight({ excludeBackground = true, startedAfterGen = 0 } = {}) {
+    const afterGen = Math.max(0, Number(startedAfterGen) || 0);
+    let count = 0;
+    for (const entry of this._inFlight.values()) {
+      if (excludeBackground && isBackgroundNetworkEntry(entry)) {
+        continue;
+      }
+      if (Number(entry.gen) <= afterGen) {
+        continue;
+      }
+      count++;
+    }
+    return count;
   }
 
   idleDurationMs(now = Date.now()) {
@@ -491,6 +545,13 @@ export class TabNetworkRing {
     if (pruned) {
       onPruned?.(key);
     }
+  }
+
+  _markCompleted(entry) {
+    if (!entry || entry.completion_seq) {
+      return;
+    }
+    entry.completion_seq = ++this._completionSeq;
   }
 
   pruneStaleInFlight(now = Date.now()) {
@@ -597,6 +658,7 @@ export class TabNetworkRing {
         entry.net_error = String(netError);
       }
       this._finishEntry(entry, now);
+      this._markCompleted(entry);
       this._lastActivityAt = now;
       this._notifyActivity();
     }
@@ -636,6 +698,7 @@ export class TabNetworkRing {
       const existing = this._inFlight.get(key);
       existing.blocked = blocked;
       this._finishEntry(existing, now);
+      this._markCompleted(existing);
       this._lastActivityAt = now;
       this._notifyActivity();
       return existing;
@@ -659,6 +722,7 @@ export class TabNetworkRing {
       request_headers: {},
       response_headers: null,
     };
+    entry.completion_seq = ++this._completionSeq;
     this._appendEntry(entry);
     this._lastActivityAt = now;
     this._notifyActivity();
@@ -741,6 +805,33 @@ export class TabNetworkRing {
       body: sliced,
       truncated: true,
     };
+  }
+
+  completedSince(sinceCompletionSeq = 0, { excludeBackground = true, limit = 5 } = {}) {
+    const after = Math.max(0, Number(sinceCompletionSeq) || 0);
+    const capped = Math.max(1, Math.min(50, Number(limit) || 5));
+    const matched = [];
+    for (const entry of this._entries) {
+      if (!entry?.finished || !(Number(entry.completion_seq) > after)) {
+        continue;
+      }
+      if (excludeBackground && isBackgroundNetworkEntry(entry)) {
+        continue;
+      }
+      matched.push(entry);
+    }
+    matched.sort((a, b) =>
+      completionPriority(a) - completionPriority(b)
+      || (Number(a.completion_seq) - Number(b.completion_seq)),
+    );
+    return matched.slice(0, capped).map(entry => ({
+      id: entry.id,
+      method: entry.method,
+      path: compactNetworkPath(entry.url),
+      status: entry.status,
+      type: entry.type,
+      ...((entry.net_error || entry.blocked?.reason) ? { error: entry.net_error || entry.blocked.reason } : {}),
+    }));
   }
 
   query({ sinceGen = 0, filter = null, includeBodies = false, maxEntries = 50 } = {}) {

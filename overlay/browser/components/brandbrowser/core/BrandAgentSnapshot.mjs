@@ -185,7 +185,11 @@ export function validateDirectInputValue(type, rawValue, { min = null, max = nul
 }
 
 function isUnnamedGroup(node) {
-  return (node.role === "group" || node.role === "generic") && !node.name && !node.text && !node.interactive && !node.editable;
+  return (node.role === "group" || node.role === "generic") && !node.name && !node.text && !isSnapshotControlNode(node);
+}
+
+function isSnapshotControlNode(node) {
+  return node?.control === true || node?.interactive === true || node?.editable === true;
 }
 
 function boxIntersectsViewport(box, viewport) {
@@ -222,7 +226,7 @@ function pruneAndFilterNode(node, { interactiveOnly, viewportOnly, viewport, rol
     }
   }
 
-  const keepSelfByInteractive = !interactiveOnly || node.interactive || node.editable || node.role === "frame" || node.role === "frame-document";
+  const keepSelfByInteractive = !interactiveOnly || isSnapshotControlNode(node) || node.role === "frame" || node.role === "frame-document";
   const keepSelfByViewport = !viewportOnly || !node.box || boxIntersectsViewport(node.box, viewport);
   const keepSelfByRole = !roleSet || roleSet.has(String(node.role ?? "").toLowerCase());
   const selfKept = isRoot || (!isUnnamedGroup(node) && keepSelfByInteractive && keepSelfByViewport && keepSelfByRole);
@@ -253,7 +257,7 @@ function prioritizedMeaningfulItems(root) {
     if (item.order === 0 || isUnnamedGroup(item.node)) {
       continue;
     }
-    if (item.node.interactive || item.node.editable) {
+    if (isSnapshotControlNode(item.node)) {
       interactiveItems.push(item);
     } else {
       otherItems.push(item);
@@ -497,15 +501,204 @@ export function formatCompactLine(node) {
   if (Array.isArray(node.files) && node.files.length) {
     parts.push("files=" + JSON.stringify(node.files));
   }
-  for (const flag of ["checked", "disabled", "selected", "expanded"]) {
-    if (node[flag]) {
-      parts.push(flag);
-    }
+
+  // Sparse control state flags. The order keeps legacy checked/disabled/
+  // selected/expanded lines byte-compatible when none of the new fields exist.
+  if (node.required) {
+    parts.push("required");
   }
+  if (node.readonly) {
+    parts.push("readonly");
+  }
+  if (node.invalid) {
+    parts.push("invalid");
+  }
+  const role = String(node.role ?? "").toLowerCase();
+  const checkable = role === "checkbox" || role === "radio" || role === "switch";
+  if (checkable && node.checked === "mixed") {
+    parts.push("mixed");
+  } else if (node.checked) {
+    parts.push("checked");
+  } else if (checkable && node.checked === false) {
+    parts.push("unchecked");
+  }
+  if (node.disabled) {
+    parts.push("disabled");
+  }
+  if (node.selected) {
+    parts.push("selected");
+  }
+  if (node.pressed) {
+    parts.push("pressed");
+  }
+  if (node.expanded) {
+    parts.push("expanded");
+  } else if (node.expanded === false) {
+    parts.push("collapsed");
+  }
+  if (node.cov) {
+    parts.push(`cov=${node.cov}`);
+  }
+  if (node.offscreen) {
+    parts.push("offscreen");
+  }
+  if (node.upload) {
+    parts.push(`upload=${node.upload}`);
+  }
+  if (node.native) {
+    parts.push(`native=${node.native}`);
+  }
+  if (node.accept !== undefined && node.accept !== null && String(node.accept) !== "") {
+    const accept = String(node.accept);
+    parts.push(`accept=${/\s/u.test(accept) ? JSON.stringify(accept) : accept}`);
+  }
+  const numericOptionsCount = value => {
+    if (value === undefined || value === null || typeof value === "boolean" || (typeof value === "string" && value.trim() === "")) {
+      return null;
+    }
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  };
+  const optionsCount = numericOptionsCount(node.options_count)
+    ?? numericOptionsCount(node.optionsCount)
+    ?? (Array.isArray(node.options) ? node.options.length : null);
+  if (optionsCount !== null) {
+    parts.push(`options=${optionsCount}`);
+  }
+
   if (Array.isArray(node.box) && node.box.length === 4) {
     parts.push(`@[${node.box.join(",")}]`);
   }
   return parts.join(" ");
+}
+
+function fieldRole(field) {
+  if (field?.role) {
+    return String(field.role);
+  }
+  const tag = String(field?.tag ?? "").toLowerCase();
+  const type = String(field?.input_type ?? field?.type ?? "").toLowerCase();
+  if (type === "checkbox" || type === "radio" || type === "switch") {
+    return type;
+  }
+  if (tag === "select" || field?.widget === "aria_combobox") {
+    return "combobox";
+  }
+  if (tag === "button" || ["button", "submit", "reset", "file"].includes(type)) {
+    return "button";
+  }
+  if (tag === "textarea" || tag === "input" || field?.editable) {
+    return "textbox";
+  }
+  return "control";
+}
+
+function compactFormFieldLine(field) {
+  const sensitive = Boolean(field?.sensitive || field?.value_redacted || field?.redacted_marker);
+  const node = {
+    ref: field?.ref,
+    role: fieldRole(field),
+    name: field?.label ?? field?.name ?? field?.placeholder,
+    value: sensitive ? "" : field?.value,
+    value_redacted: sensitive,
+    redacted_marker: field?.redacted_marker,
+    files: field?.files,
+    required: field?.required,
+    readonly: field?.readonly,
+    invalid: field?.invalid,
+    disabled: field?.disabled,
+    checked: field?.checked,
+    pressed: field?.pressed,
+    expanded: field?.expanded,
+    cov: field?.cov,
+    offscreen: field?.offscreen,
+    upload: field?.upload ?? field?.via,
+    native: field?.native,
+    accept: field?.accept,
+    options_count: field?.options_count ?? field?.optionsCount ?? (Array.isArray(field?.options) ? field.options.length : undefined),
+    input_type: field?.input_type ?? field?.type,
+  };
+  const line = formatCompactLine(node);
+  const type = String(field?.input_type ?? field?.type ?? "").toLowerCase();
+  if (!type || type === String(node.role).toLowerCase() || type === "text") {
+    return line;
+  }
+  return line.replace(`[${node.role}]`, `[${node.role}] type=${type}`);
+}
+
+function normalizeFormGroups(formsResult) {
+  const rawForms = Array.isArray(formsResult)
+    ? formsResult
+    : Array.isArray(formsResult?.forms)
+      ? formsResult.forms
+      : [];
+  const grouped = rawForms.some(form => Array.isArray(form?.fields) || Array.isArray(form?.controls));
+  if (grouped) {
+    return rawForms.map((form, index) => ({
+      form: form ?? {},
+      index,
+      fields: Array.isArray(form?.fields)
+        ? form.fields
+        : Array.isArray(form?.controls)
+          ? form.controls
+          : [],
+    }));
+  }
+
+  const groups = new Map();
+  for (const field of rawForms) {
+    if (!field || typeof field !== "object") {
+      continue;
+    }
+    const formValue = field.form ?? field.form_ref ?? field.formRef ?? field.form_index ?? field.formIndex ?? "default";
+    const key = typeof formValue === "object" && formValue !== null
+      ? String(formValue.ref ?? formValue.name ?? "default")
+      : String(formValue ?? "default");
+    if (!groups.has(key)) {
+      const form = typeof formValue === "object" && formValue !== null
+        ? formValue
+        : key !== "default" && key.startsWith("@")
+          ? { ref: key }
+          : {};
+      groups.set(key, { form, index: groups.size, fields: [] });
+    }
+    groups.get(key).fields.push(field);
+  }
+  return Array.from(groups.values());
+}
+
+/**
+ * Render extracted form data as compact grouped text, targeting roughly fifteen
+ * tokens per field while preserving refs and action-critical sparse states.
+ */
+export function formatCompactForms(formsResult) {
+  const groups = normalizeFormGroups(formsResult);
+  const lines = [];
+  for (const group of groups) {
+    const form = group.form ?? {};
+    const head = ["form"];
+    const formRef = form.ref ?? form.form_ref ?? form.formRef;
+    const formName = form.name ?? form.label ?? form.id;
+    if (formRef) {
+      head.push(String(formRef));
+    }
+    if (formName) {
+      head.push(JSON.stringify(String(formName)));
+    }
+    head.push(`fields=${group.fields.length}`);
+    const submitRef = form.submit_ref ?? form.submitRef ?? form.submit;
+    if (submitRef) {
+      head.push(`submit=${submitRef}`);
+    }
+    if (form.submit_disabled === true || form.submitDisabled === true) {
+      head.push("submit_disabled");
+    }
+    lines.push(head.join(" "));
+    for (const field of group.fields) {
+      lines.push(`  ${compactFormFieldLine(field)}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 /**

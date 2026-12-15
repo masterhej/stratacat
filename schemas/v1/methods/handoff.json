@@ -69,15 +69,17 @@
       "description": "Long-poll until the human clicks Return to bot, cancels, or the handoff times out.",
       "properties": {
         "handoff_id": { "type": "string", "description": "Handoff identifier returned by request_handoff." },
-        "timeout_s": { "type": "integer", "default": 300, "minimum": 1, "description": "Maximum seconds to wait for human hand-back." }
+        "timeout_s": { "type": "integer", "default": 300, "minimum": 1, "description": "Maximum seconds to wait for human hand-back." },
+        "include_observation": { "type": "boolean", "default": true, "description": "Attach a fresh page.observe style observation when the human returns control." }
       },
       "required": ["handoff_id"],
       "outputSchema": {
         "type": "object",
         "properties": {
           "handoff_id": { "type": "string" },
-          "status": { "type": "string", "enum": ["returned", "cancelled", "timed_out", "taken_over"] },
-          "lease_epoch": { "type": "integer" }
+          "status": { "type": "string", "enum": ["pending", "returned", "cancelled", "timed_out", "taken_over"] },
+          "lease_epoch": { "type": "integer" },
+          "observation": { "type": "object" }
         }
       }
     },

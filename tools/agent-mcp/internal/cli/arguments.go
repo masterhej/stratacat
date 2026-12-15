@@ -36,6 +36,7 @@ var commands = map[string]command{
 	"release":            {"release_tab", []string{"tab_id"}},
 	"navigate":           {"navigate", []string{"tab_id", "url"}},
 	"snapshot":           {"snapshot", []string{"tab_id"}},
+	"observe":            {"observe", []string{"tab_id"}},
 	"find":               {"find", []string{"tab_id"}},
 	"extract":            {"extract", []string{"tab_id"}},
 	"fetch":              {"brand_fetch", []string{"tab_id", "url"}},

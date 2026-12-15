@@ -37,7 +37,136 @@
           "bytes": { "type": "integer" },
           "refs_count": { "type": "integer" },
           "changes": { "type": "array", "items": { "type": "object" } },
-          "challenge": { "type": "object" }
+          "challenge": { "type": "object" },
+          "page_kind": { "type": "string" },
+          "needs_human": { "type": "boolean" },
+          "blockers": { "type": "array", "items": { "type": "object" } },
+          "hidden_controls": { "type": "array", "items": { "type": "object" } },
+          "blocked_frames": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    {
+      "method": "page.observe",
+      "mcp_tool": "observe",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Capture a compact structured page overview with page kind, blockers, forms, frames, top actions, messages, images, dialogs, and human-intervention state without taking a screenshot.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "scope_ref": { "type": "string", "description": "Optional element ref to restrict observation to a subtree.", "examples": ["@e3"] },
+        "max_actions": { "type": "integer", "default": 25, "minimum": 1, "maximum": 100, "description": "Maximum number of top actionable controls to return (1 to 100)." },
+        "max_bytes": { "type": "integer", "default": 8192, "minimum": 256, "description": "Maximum UTF-8 byte budget for the serialized observation." },
+        "include_images": { "type": "boolean", "default": true, "description": "Include metadata for non-decorative preview images without exposing raw signed URLs or query strings." }
+      },
+      "required": ["tab_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "ready_state": { "type": "string" },
+          "snapshot_gen": { "type": "integer" },
+          "kind": { "type": "string" },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": { "type": "string" },
+                "confidence": { "type": "number" },
+                "refs": { "type": "array", "items": { "type": "string" } }
+              },
+              "required": ["kind", "confidence"]
+            }
+          },
+          "needs_human": { "type": "boolean" },
+          "human_reason": { "type": "string", "enum": ["captcha", "2fa_sms", "2fa_app", "passkey", "login", "payment"] },
+          "challenge": { "type": "object" },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": { "type": "string" },
+                "kind": { "type": "string" },
+                "name": { "type": "string" },
+                "dismiss_ref": { "type": "string" },
+                "accept_ref": { "type": "string" },
+                "reject_ref": { "type": "string" }
+              }
+            }
+          },
+          "forms": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": { "type": "string" },
+                "name": { "type": "string" },
+                "fields_count": { "type": "integer" },
+                "required_count": { "type": "integer" },
+                "filled_count": { "type": "integer" },
+                "invalid_count": { "type": "integer" },
+                "submit_ref": { "type": "string" },
+                "submit_disabled": { "type": "boolean" }
+              }
+            }
+          },
+          "frames": {
+            "type": "object",
+            "properties": {
+              "ok": { "type": "integer" },
+              "blocked": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "ref": { "type": "string" },
+                    "origin": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "hint": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": { "type": "string" },
+                "role": { "type": "string" },
+                "name": { "type": "string" },
+                "flags": { "type": "array", "items": { "type": "string" } },
+                "cov": { "type": "string" },
+                "upload": { "type": "string" },
+                "native": { "type": "string" }
+              }
+            }
+          },
+          "messages": { "type": "array", "items": { "type": "object" } },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": { "type": "string" },
+                "alt": { "type": "string" },
+                "natural_width": { "type": "integer" },
+                "natural_height": { "type": "integer" },
+                "width": { "type": "integer" },
+                "height": { "type": "integer" },
+                "complete": { "type": "boolean" },
+                "broken": { "type": "boolean" },
+                "src_scheme": { "type": "string" }
+              }
+            }
+          },
+          "pending_dialogs": { "type": "array", "items": { "type": "object" } }
         }
       }
     },
@@ -76,6 +205,8 @@
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "mode": { "type": "string", "enum": ["markdown", "text", "links", "forms", "tables", "structured", "all"], "default": "markdown", "description": "Extraction mode." },
+        "format": { "type": "string", "enum": ["json", "compact"], "default": "json", "description": "Output format: structured JSON or compact token-efficient text." },
+        "frames": { "type": "string", "enum": ["top", "allowed"], "description": "Frame extraction boundary: top document only or all frames permitted by the session allowlist." },
         "scope_ref": { "type": "string", "description": "Optional element ref limiting extraction to a subtree." },
         "max_chars": { "type": "integer", "default": 20000, "minimum": 1, "description": "Exact character cap on extracted text output." },
         "offset": { "type": "integer", "default": 0, "minimum": 0, "description": "Character offset for paging truncated output." },
@@ -144,6 +275,7 @@
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "ref": { "type": "string", "description": "Optional element ref to crop around." },
+        "padding": { "type": "integer", "default": 0, "minimum": 0, "maximum": 128, "description": "Padding in CSS pixels around element ref crops (0 to 128)." },
         "full_page": { "type": "boolean", "default": false, "description": "Capture the full scrollable document height (clamped at 16384px with truncated=true)." },
         "annotate": { "type": "boolean", "default": false, "description": "Overlay interactive ref labels onto the image." },
         "format": { "type": "string", "enum": ["png", "webp", "jpeg"], "default": "png", "description": "Encoded image format." },

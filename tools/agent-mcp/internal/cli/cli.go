@@ -887,7 +887,7 @@ Commands:
   catalog backup|restore, audit query, trace view|replay
   session start|attach|status|heartbeat|renew|stop|force-stop|list|forget
   events, lock, tabs, open, claim, close, release, navigate
-  snapshot, find, extract, fetch, screenshot, save-pdf, eval, downloads list|read
+  snapshot, observe, find, extract, fetch, screenshot, save-pdf, eval, downloads list|read
   click, hover, drag, scroll, fill, fill-secret, fill-http-auth, insert, press, select, batch, upload
   wait, dialog, network log|capture|body, console, handoff
 

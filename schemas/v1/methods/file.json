@@ -30,21 +30,24 @@
       "auth_tier": "session",
       "session": true,
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
-      "description": "Attach staged or upload_root-confined files to a <input type=file> ref, or dispatch a synthetic DataTransfer drop event onto a dropzone ref.",
+      "description": "Attach staged or upload_root-confined files to a <input type=file> ref, resolve a linked visible trigger or dropzone to its hidden file input when possible, or dispatch a synthetic DataTransfer drop event onto a dropzone ref.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "ref": { "type": "string", "description": "Target file input or dropzone ref.", "examples": ["@e12"] },
         "path": { "type": "string", "description": "Single file path inside upload_root.", "examples": ["photo.jpg"] },
         "paths": { "type": "array", "items": { "type": "string" }, "description": "Multiple file paths inside upload_root." },
         "asset_ids": { "type": "array", "items": { "type": "string" }, "description": "Pre-staged asset IDs from file.stage." },
-        "drop": { "type": "boolean", "default": false, "description": "Synthesize a DataTransfer drag-and-drop sequence on non-input dropzones." }
+        "drop": { "type": "boolean", "default": false, "description": "Synthesize a DataTransfer drag-and-drop sequence on non-input dropzones." },
+        "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-upload settling mode: observe brief page effects automatically or return immediately." },
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-upload settling time in milliseconds (0 to 5000)." }
       },
       "required": ["tab_id", "ref"],
       "outputSchema": {
         "type": "object",
         "properties": {
           "outcome": { "type": "string" },
-          "files": { "type": "array", "items": { "type": "object" } }
+          "files": { "type": "array", "items": { "type": "object" } },
+          "effects": { "type": "object" }
         }
       }
     },

@@ -538,6 +538,8 @@ const BATCH_PARAMETERS = new Map(Object.entries({
   insert_text: ["ref", "text"],
   press_key: ["ref", "key", "modifiers"],
   select_option: ["ref", "value", "values", "label", "index"],
+  set: ["ref", "text", "value", "label", "values", "index", "checked", "date", "clear", "mode"],
+  upload_file: ["ref", "path", "paths", "asset_ids", "drop"],
   wait_for: [
     "ref", "selector", "state", "text", "in", "url", "url_pattern", "match",
     "value", "load", "dialog", "new_tab", "download", "network_idle_ms", "any_of", "timeout_ms",
@@ -627,19 +629,64 @@ function validateSchemaProperty(key, value, spec, errors, { allowEmptyString = f
   }
 }
 
+function validateSetBatchStep(params, errors) {
+  const stepProperties = CONTRACT_METHOD_SCHEMAS["input.batch"]?.properties?.steps?.items?.properties ?? {};
+  for (const [key, value] of Object.entries(params)) {
+    validateSchemaProperty(key, value, stepProperties[key] ?? {}, errors);
+  }
+  if (!parseFrameRef(params.ref)) {
+    errors.push("set requires a frame-qualified element reference");
+  }
+  if ([
+    params.text, params.value, params.label, params.values, params.index,
+    params.checked, params.date, params.clear,
+  ].every(value => value == null)) {
+    errors.push("set requires a value, label, index, checked state, date, or clear instruction");
+  }
+}
+
 function validateBatchStep(step, target, errors) {
-  if (!isObject(step) || !BATCH_PARAMETERS.has(step.action)) {
+  if (!isObject(step) || typeof step.action !== "string" || !BATCH_PARAMETERS.has(step.action)) {
     errors.push("unsupported batch step");
     return;
   }
   const { action, ...fields } = step;
-  const params = fields.params ?? fields;
-  if (!isObject(params) || ("params" in fields && Object.keys(fields).length !== 1) ||
-      Object.keys(params).some(key => !BATCH_PARAMETERS.get(action).includes(key))) {
+  let params;
+  let ifOk;
+  if (Object.hasOwn(fields, "params")) {
+    if (!isObject(fields.params) || Object.keys(fields).some(key => key !== "params" && key !== "if_ok")) {
+      errors.push(`unexpected parameters for ${action}`);
+      return;
+    }
+    params = { ...fields.params };
+    ifOk = fields.if_ok;
+  } else {
+    params = { ...fields };
+  }
+  if (Object.hasOwn(params, "if_ok")) {
+    if (ifOk !== undefined) {
+      errors.push(`duplicate if_ok for ${action}`);
+      return;
+    }
+    ifOk = params.if_ok;
+    delete params.if_ok;
+  }
+  if (ifOk != null && typeof ifOk !== "boolean") {
+    errors.push(`if_ok for ${action} must be a boolean`);
+  }
+  if (Object.keys(params).some(key => !BATCH_PARAMETERS.get(action).includes(key))) {
     errors.push(`unexpected parameters for ${action}`);
     return;
   }
-  const method = action === "wait_for" ? "page.wait_for" : "input." + action;
+  if (action === "set") {
+    validateSetBatchStep(params, errors);
+    return;
+  }
+  const method = action === "wait_for"
+    ? "page.wait_for"
+    : action === "upload_file"
+      ? "file.upload"
+      : "input." + action;
   errors.push(...validateRpcParams(method, { ...params, ...target }).errors);
 }
 
@@ -851,8 +898,10 @@ export function validateRpcParams(method, params = {}) {
     // Skip raw array-item schema validation for input.batch.steps because
     // validateBatchStep handles both flat and legacy `{ action, params }` forms.
     if (method === "input.batch" && propKey === "steps") {
-      if (!Array.isArray(params.steps) || params.steps.length < 1 || params.steps.length > 20) {
-        errors.push("steps must contain 1 to 20 actions");
+      const minSteps = propSpec?.minItems ?? 1;
+      const maxSteps = propSpec?.maxItems ?? 64;
+      if (!Array.isArray(params.steps) || params.steps.length < minSteps || params.steps.length > maxSteps) {
+        errors.push(`steps must contain ${minSteps} to ${maxSteps} actions`);
       }
       continue;
     }
