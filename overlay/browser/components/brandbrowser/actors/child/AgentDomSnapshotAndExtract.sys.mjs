@@ -3,35 +3,51 @@
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
   isOriginAllowed,
+  parseFrameRef,
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 import { detectChallengeInDocument } from "resource:///modules/brandbrowser/core/BrandAgentChallenges.mjs";
+import { CONSENT_VENDOR_RULES } from "resource:///modules/brandbrowser/core/BrandAgentPageClassifier.mjs";
 import { formatBlockAttribution } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 import {
   cleanExtractedMarkdown,
+  formatCompactForms,
   formatRedactedMarker,
   sliceExtractText,
 } from "resource:///modules/brandbrowser/core/BrandAgentSnapshot.mjs";
 import {
   accessibleName,
+  ariaCheckedState,
+  ariaPressedState,
   clamp,
+  classifyControlWidget,
   compactText,
   describeElement,
+  describedByText,
   elementBox,
   explicitRole,
   fileInput,
   findDeepestTextMatches,
+  hasInvalidMarker,
   hasVisibleBox,
   hidesSubtree,
+  imagePreviewMeta,
   inferredRole,
   inputValue,
+  isControlCandidate,
   isEditableElement,
+  isEffectivelyDisabled,
   isElementVisible,
+  isFieldInvalid,
   isInteractiveElement,
   isSensitiveField,
   labelsFor,
   numberOrZero,
   outboundValue,
+  passiveValidationMessage,
   readableMarkdown,
+  referencedElement,
+  safeComputedStyle,
+  safeMatches,
   safeVisibleText,
   sensitiveKindFor,
 } from "resource:///modules/brandbrowser/actors/child/AgentDomSemantics.sys.mjs";
@@ -128,6 +144,691 @@ export function extractStructuredData(doc, root, maxChars) {
   };
 }
 
+function parentOf(el) {
+  return el.parentElement ?? el.getRootNode?.()?.host;
+}
+
+// Inert controls still render and must remain discoverable as disabled.
+function rendered(el) {
+  return isElementVisible(el, { includeInert: true });
+}
+
+const SKIP_SUBTREES = new Set(["head", "script", "style", "noscript", "template", "svg"]);
+
+// Iterate lazily so neither a huge sibling list nor a large select consumes the budget.
+function* elements(root, limit = Infinity) {
+  const stack = [[root][Symbol.iterator]()];
+  while (stack.length && limit > 0) {
+    const { value: el, done } = stack.at(-1).next();
+    if (done) {
+      stack.pop();
+      continue;
+    }
+    if (el?.nodeType !== 1) continue;
+    limit--;
+    if (SKIP_SUBTREES.has(el.localName)) continue;
+    yield el;
+    if (el.localName === "select") continue;
+    if (el.children?.length) stack.push(el.children[Symbol.iterator]());
+    if (el.shadowRoot?.mode === "open" && el.shadowRoot.children?.length) {
+      stack.push(el.shadowRoot.children[Symbol.iterator]());
+    }
+  }
+}
+
+function rememberSecret(el, secrets) {
+  if (secrets.overflow || !isSensitiveField(el)) return;
+  storeSecret(inputValue(el), secrets);
+}
+
+function storeSecret(value, secrets) {
+  if (value.length >= 4 && !secrets.has(value)) {
+    if (secrets.size >= 128 || value.length > 8192) {
+      secrets.overflow = true;
+      return;
+    }
+    secrets.add(value);
+    const normalized = value.replace(/\s+/gu, " ").trim();
+    if (normalized.length >= 4) secrets.add(normalized);
+  }
+}
+
+// Include fields outside a scoped read. Keep values in the child, including
+// during actions that clear or remove a password field before showing an error.
+function collectSecrets(root, secrets = new Set()) {
+  let fields;
+  try {
+    fields = root?.querySelectorAll?.("input,textarea,[contenteditable]");
+  } catch {}
+  let remaining = 512;
+  for (const el of fields ?? elements(root?.documentElement ?? root)) {
+    if (secrets.overflow) break;
+    if (!isSensitiveField(el)) continue;
+    if (--remaining < 0) {
+      secrets.overflow = true;
+      break;
+    }
+    storeSecret(inputValue(el), secrets);
+  }
+  return secrets;
+}
+
+// Only page-authored strings can contain echoed values. Protocol enums, refs,
+// redaction markers and compact syntax must survive even a fail-closed scrub.
+const CONTENT_KEYS = new Set([
+  "title", "url", "name", "label", "labels", "text", "value", "alt", "href", "id", "test_id",
+  "ariaLabel", "validation_message", "described_by", "hint", "placeholder", "message", "files",
+  "pattern", "accept", "min", "max", "minlength", "maxlength", "step", "autocomplete", "controls",
+  "headings", "textSample", "iframeSrcs", "messages", "errors", "notices", "cookie_names",
+  "markdown", "caption", "rows",
+]);
+
+function scrub(result, secrets) {
+  if (!secrets.size && !secrets.overflow) return result;
+  const values = [...secrets].sort((a, b) => b.length - a.length);
+  const visit = (obj, parentKey, structured = false) => {
+    for (const [key, value] of Object.entries(obj)) {
+      const field = Array.isArray(obj) ? parentKey : key;
+      if (typeof value === "string") {
+        if (!structured && !CONTENT_KEYS.has(field)) continue;
+        if (secrets.overflow) {
+          if (value) obj[key] = "[redacted]";
+          continue;
+        }
+        let text = value;
+        for (const secret of values) {
+          if (text.includes(secret)) text = text.replaceAll(secret, "[redacted]");
+        }
+        if (text !== value) obj[key] = text;
+      } else if (value && typeof value === "object" && !Object.isFrozen(value)) {
+        visit(value, field, structured || field === "structured");
+      }
+    }
+  };
+  visit(result);
+  return result;
+}
+
+function optionsFor(el, limit) {
+  const options = [];
+  const count = Math.min(limit, el.options?.length ?? 0);
+  for (let i = 0; i < count; i++) {
+    const option = el.options[i];
+    options.push({
+      value: String(option.value ?? ""),
+      label: String(option.label ?? option.text ?? ""),
+      selected: !!option.selected,
+      disabled: isEffectivelyDisabled(option),
+    });
+  }
+  return options;
+}
+
+function required(el) {
+  return !!el.required || el.getAttribute("aria-required") === "true";
+}
+
+function controlState(el, target) {
+  if (isEffectivelyDisabled(el)) target.disabled = true;
+  if (required(el)) target.required = true;
+  if (el.readOnly || el.getAttribute("aria-readonly") === "true") target.readonly = true;
+  if (isFieldInvalid(el)) {
+    target.invalid = true;
+    target.validation_message = passiveValidationMessage(el);
+  }
+  const hint = describedByText(el);
+  if (hint) target.described_by = hint;
+  const checked = ariaCheckedState(el);
+  const pressed = ariaPressedState(el);
+  if (checked !== undefined) target.checked = checked;
+  if (pressed !== undefined) target.pressed = pressed;
+  for (const attr of ["haspopup", "controls", "busy", "expanded", "selected"]) {
+    const value = el.getAttribute("aria-" + attr);
+    if (value != null) {
+      target[attr] = attr === "controls" || attr === "haspopup" ? value : value === "true";
+    }
+  }
+  for (const attr of ["placeholder", "accept", "pattern", "min", "max", "minlength", "maxlength", "step", "autocomplete"]) {
+    const value = el.getAttribute(attr);
+    if (value) target[attr] = value;
+  }
+  if (el.multiple) target.multiple = true;
+  if (el.localName === "select") target.options_count = el.options?.length ?? 0;
+}
+
+function discoverControls(root, secrets, { limit = Infinity, deadline = Infinity, keepNodes = true } = {}) {
+  const hidden = [];
+  const candidates = [];
+  const byControl = new Map();
+  const byTrigger = new Map();
+  const counts = new Map();
+  const nodes = [];
+  let visited = 0;
+  for (const el of elements(root, limit)) {
+    if (visited && visited % 32 === 0 && deadline !== Infinity && Date.now() >= deadline) break;
+    visited++;
+    if (keepNodes) nodes.push(el);
+    if (el.shadowRoot?.mode === "open") collectSecrets(el.shadowRoot, secrets);
+    if (el.getRootNode?.()?.host) rememberSecret(el, secrets);
+    if (el.localName === "label" || el.hasAttribute("aria-controls")) candidates.push(el);
+    if (!fileInput(el) && el.localName !== "select") continue;
+    let ancestor = parentOf(el);
+    const key = fileInput(el) ? "upload" : "native";
+    for (let level = 0; ancestor && level < 4; level++, ancestor = parentOf(ancestor)) {
+      const count = counts.get(ancestor) ?? { upload: 0, native: 0 };
+      count[key]++;
+      counts.set(ancestor, count);
+    }
+    if (hidden.length < 64 && !rendered(el)) hidden.push(el);
+  }
+
+  for (const el of hidden) {
+    if (deadline !== Infinity && Date.now() >= deadline) break;
+    const key = fileInput(el) ? "upload" : "native";
+    const sameRoot = node => node.getRootNode?.() === el.getRootNode?.();
+    const visible = node => sameRoot(node) && rendered(node);
+    let trigger = Array.prototype.slice.call(el.labels ?? [], 0, 64).find(visible) ??
+      candidates.find(node => node.localName === "label" &&
+        (node.control === el || (el.id && node.getAttribute("for") === el.id)) && visible(node));
+    if (!trigger && el.id) {
+      trigger = candidates.find(node => node.getAttribute("aria-controls")?.split(/\s+/u).includes(el.id) && visible(node));
+    }
+    let fallback;
+    let ancestor = parentOf(el);
+    for (let level = 0; !trigger && ancestor && level < 4; level++, ancestor = parentOf(ancestor)) {
+      if (["html", "body", "form"].includes(ancestor.localName)) {
+        if (key === "native" && counts.get(ancestor)?.native === 1) {
+          const widgets = Array.prototype.slice.call(ancestor.children ?? [], 0, 64).filter(child =>
+            ["combobox", "listbox"].includes(explicitRole(child)) && rendered(child));
+          if (widgets.length === 1) fallback ??= widgets[0];
+        }
+        break;
+      }
+      if (counts.get(ancestor)?.[key] !== 1 || !rendered(ancestor)) continue;
+      if (isControlCandidate(ancestor) || ancestor.localName === "label" ||
+          /dropzone|upload/iu.test(ancestor.className) || ancestor.hasAttribute("data-dropzone")) {
+        trigger = ancestor;
+        break;
+      }
+      if (!fallback) {
+        const widget = Array.prototype.slice.call(ancestor.children ?? [], 0, 64).find(child =>
+          child !== el && (child.localName === "button" ||
+            ["button", "combobox", "listbox"].includes(explicitRole(child))) && rendered(child));
+        fallback = widget ?? ancestor;
+      }
+    }
+    trigger ??= fallback;
+    if (trigger && !byTrigger.get(trigger)?.[key]) {
+      byControl.set(el, trigger);
+      byTrigger.set(trigger, { ...byTrigger.get(trigger), [key]: el });
+    }
+  }
+  return { nodes, hidden, byTrigger, byControl };
+}
+
+function addLinks(target, links, mint) {
+  if (links?.upload) target.upload = mint(links.upload);
+  if (links?.native) target.native = mint(links.native);
+}
+
+// Match complete class tokens on containers. A modal-open page or an
+// open-modal button can otherwise contribute unrelated controls to opened.
+function popupClass(el, pattern) {
+  return pattern.test(el.className) && !["html", "body", "main"].includes(el.localName) &&
+    !isControlCandidate(el);
+}
+
+function isDialog(el) {
+  return (el.localName === "dialog" && (el.open || el.hasAttribute("open"))) ||
+    ["dialog", "alertdialog"].includes(explicitRole(el)) ||
+    el.getAttribute("aria-modal") === "true" ||
+    popupClass(el, /(?:^|\s)modal(?:\s|$)/iu);
+}
+
+function positionedOverlay(style) {
+  return ["fixed", "sticky"].includes(style?.position) &&
+    /^\d+$/u.test(String(style.zIndex).trim()) && Number.isFinite(Number(style.zIndex));
+}
+
+function overlayRoot(hit) {
+  for (let el = hit; el; el = parentOf(el)) {
+    if (isDialog(el) || positionedOverlay(safeComputedStyle(el))) return el;
+  }
+  return hit;
+}
+
+function blockerFor(el, mint, rule) {
+  const blocker = {
+    ref: mint(el),
+    kind: rule ? "cookie_banner" : isDialog(el) ? "dialog" : "overlay",
+    name: accessibleName(el) || compactText(safeVisibleText(el, 120, { maxNodes: 80 })),
+  };
+  if (rule) blocker.vendor = rule.id;
+  for (const child of elements(el, 160)) {
+    if (child === el) continue;
+    const matches = key => rule?.[key].some(selector => safeMatches(child, selector));
+    const close = matches("close");
+    const reject = matches("reject");
+    const accept = matches("accept");
+    if (!(close || reject || accept || isControlCandidate(child)) || !rendered(child)) continue;
+    const name = accessibleName(child) || (child.type === "submit" ? child.value : "");
+    if (close || /^(?:close|dismiss|cancel|x)\b|^×$/iu.test(name)) {
+      blocker.dismiss_ref ??= mint(child);
+    } else if (reject || /^(?:reject|decline|deny|refuse|only necessary|necessary only)\b/iu.test(name)) {
+      blocker.reject_ref ??= mint(child);
+    } else if (accept || /^(?:accept|agree|allow|i agree|okay|ok)\b/iu.test(name)) {
+      blocker.accept_ref ??= mint(child);
+    }
+  }
+  return blocker;
+}
+
+function occlusionPass(win, mint) {
+  const blockers = new Map();
+  const width = win.innerWidth;
+  const height = win.innerHeight;
+  const known = width > 0 && height > 0;
+  let hits = 0;
+  const add = (el, rule) => {
+    if (!blockers.has(el) || rule) blockers.set(el, blockerFor(el, mint, rule));
+    return blockers.get(el);
+  };
+  const check = (el, node, box = elementBox(el)) => {
+    const left = box.left ?? box.x;
+    const top = box.top ?? box.y;
+    if (known && (left >= width || top >= height || left + box.width <= 0 || top + box.height <= 0)) {
+      node.offscreen = true;
+      return;
+    }
+    if (hits >= 128 || !box.width || !box.height) return;
+    const x = left + box.width / 2;
+    const y = top + box.height / 2;
+    if (known && (x < 0 || y < 0 || x >= width || y >= height)) return;
+    hits++;
+    const hit = win.document.elementFromPoint?.(x, y);
+    if (!hit || hit === el || nearest(hit, ancestor => ancestor === el)) return;
+    const overlay = overlayRoot(hit);
+    // Node.contains does not cross an open shadow boundary.
+    if (overlay === el || nearest(el, ancestor => ancestor === hit || ancestor === overlay)) return;
+    node.cov = add(overlay).ref;
+  };
+  return { add, check, blockers };
+}
+
+function isFormField(el) {
+  if (el.localName === "input") return el.type !== "hidden";
+  if (["textarea", "select", "button"].includes(el.localName)) return true;
+  if (el.isContentEditable && !parentOf(el)?.isContentEditable) return true;
+  return ["textbox", "combobox", "listbox", "checkbox", "radio", "switch", "slider", "spinbutton"].includes(explicitRole(el));
+}
+
+function nearest(el, matches) {
+  for (let parent = parentOf(el); parent; parent = parentOf(parent)) {
+    if (matches(parent)) return parent;
+  }
+  return null;
+}
+
+function formOwner(el) {
+  if (el.hasAttribute("form")) return el.form ?? null;
+  return el.form ?? nearest(el, node => node.localName === "form");
+}
+
+function isSubmit(el) {
+  return el.localName === "button" && (el.getAttribute("type") ?? "submit").toLowerCase() === "submit" ||
+    el.localName === "input" && ["submit", "image"].includes(el.type?.toLowerCase());
+}
+
+function formInfo(form, mint) {
+  return form
+    ? { ref: mint(form), name: accessibleName(form) || form.getAttribute("name") || form.id || "" }
+    : { name: "Unowned" };
+}
+
+function addSubmit(group, el, mint) {
+  if (!group.submit_ref && isSubmit(el)) {
+    group.submit_ref = mint(el);
+    group.submit_disabled = isEffectivelyDisabled(el);
+  }
+}
+
+function extractForms(root, mint, secrets, occlusion, compact) {
+  const links = discoverControls(root, secrets);
+  const groups = new Map();
+  const radios = new Map();
+  for (const el of links.nodes) {
+    if (!isFormField(el)) continue;
+    const via = links.byControl.get(el);
+    if (!via && !rendered(el)) continue;
+    const form = formOwner(el);
+    if (!groups.has(form)) {
+      groups.set(form, { ...formInfo(form, mint), fields: [] });
+      radios.set(form, new Map());
+    }
+    const group = groups.get(form);
+    addSubmit(group, el, mint);
+    const role = inferredRole(el);
+    const sensitive = sensitiveKindFor(el);
+    const field = {
+      ref: mint(el), tag: el.localName, role, label: accessibleName(el),
+      type: String(el.type ?? role), name: el.getAttribute("name") ?? "",
+      widget: classifyControlWidget(el),
+      value: sensitive || fileInput(el) ? "" : el.isContentEditable || "value" in el
+        ? inputValue(el) : el.getAttribute("aria-valuetext") ?? el.getAttribute("aria-valuenow") ?? "",
+    };
+    if (sensitive) {
+      field.value_redacted = true;
+      field.redacted_marker = formatRedactedMarker(sensitive, inputValue(el));
+    }
+    controlState(el, field);
+    if (field.described_by) {
+      field.hint = field.described_by;
+      delete field.described_by;
+    }
+    if (el.localName === "select") field.options = optionsFor(el, 30);
+    if (fileInput(el)) field.files = Array.from(el.files ?? [], file => String(file.name ?? "")).filter(Boolean);
+    if (via) field.via = mint(via);
+    addLinks(field, links.byTrigger.get(el), mint);
+    occlusion.check(via ?? el, field);
+    if (role === "radio") {
+      const container = nearest(el, node => explicitRole(node) === "radiogroup");
+      const key = container ?? field.name;
+      if (key) {
+        const map = radios.get(form);
+        if (!map.has(key)) {
+          const radio = {
+            ...field, role: "radiogroup", type: "radio", value: "", options: [], options_count: 0,
+            label: container ? accessibleName(container) : field.name,
+          };
+          if (container) radio.ref = mint(container);
+          delete radio.checked;
+          map.set(key, radio);
+          group.fields.push(radio);
+        }
+        const radio = map.get(key);
+        radio.options.push(field);
+        radio.options_count++;
+        if (field.checked) radio.value = field.value;
+        if (field.required) radio.required = true;
+        if (!field.disabled) delete radio.disabled;
+        if (field.invalid) {
+          radio.invalid = true;
+          radio.validation_message = field.validation_message;
+        }
+        continue;
+      }
+    }
+    group.fields.push(field);
+  }
+  // Legacy unowned JSON fields are flat. Compact output always has form headers.
+  if (!compact && groups.size === 1 && groups.has(null)) return groups.get(null).fields;
+  return [...groups.values()];
+}
+
+const VENDORS = CONSENT_VENDOR_RULES.filter(rule => rule.id !== "generic");
+const VENDOR_SELECTOR = VENDORS.flatMap(rule => rule.detect).join(",");
+const GENERIC_CONSENT = CONSENT_VENDOR_RULES.find(rule => rule.id === "generic");
+const GENERIC_SELECTOR = GENERIC_CONSENT.detect.join(",");
+const DIALOG_SELECTOR = "dialog,[role='dialog'],[role='alertdialog'],[aria-modal='true'],.modal";
+const ARIA_LIVE_SELECTOR = "[role='alert'],[role='status'],[aria-live]";
+const HEURISTIC_MESSAGE_SELECTOR = ".toast,.error,.success,.notice,.notification,.alert";
+
+// Portals can be appended well beyond the walk limit. Cap the number of
+// results inspected per category independently of the ordinary DOM walk.
+function* probe(root, selector, limit) {
+  let matches;
+  try {
+    matches = root.querySelectorAll?.(selector);
+  } catch {
+    return;
+  }
+  const inspect = Math.min(matches?.length ?? 0, Math.max(limit * 8, 512));
+  let yielded = 0;
+  for (let i = 0; i < inspect && yielded < limit; i++) {
+    const el = matches[i];
+    if (el?.nodeType !== 1 || SKIP_SUBTREES.has(el.localName) ||
+        nearest(el, ancestor => SKIP_SUBTREES.has(ancestor.localName))) continue;
+    yielded++;
+    yield el;
+  }
+}
+
+function consentRule(el) {
+  return VENDORS.find(rule => rule.detect.some(selector => safeMatches(el, selector)));
+}
+
+function genericConsentCandidate(el, overlay) {
+  if (["html", "body", "main"].includes(el.localName) || /^(?:app|root|__next)$/iu.test(el.id) ||
+      isControlCandidate(el)) return false;
+  if (overlay || /cookie|consent|banner/iu.test(el.id + " " + el.className) || safeMatches(el, GENERIC_SELECTOR)) {
+    return true;
+  }
+  // An unlabelled leaf banner may have copy and direct choices. A page
+  // wrapper containing unrelated controls and a nested banner is not one.
+  if (!el.children?.length || el.children.length > 12) return false;
+  let choice = false;
+  for (const child of el.children) {
+    if (child.localName === "button" || explicitRole(child) === "button") choice = true;
+    else if (!["p", "span", "strong", "a", "h1", "h2", "h3"].includes(child.localName)) return false;
+  }
+  return choice;
+}
+
+function isGenericConsent(el) {
+  if (safeMatches(el, GENERIC_SELECTOR)) return true;
+  const text = safeVisibleText(el, 600, { maxNodes: 80 });
+  return /\bcookies?\b/iu.test(text) && /\b(?:agree|accept|allow|decline|reject|consent|manage)\b/iu.test(text);
+}
+
+const MARKER_SELECTORS = {
+  hcaptcha: ".h-captcha,[data-hcaptcha-widget-id],textarea[name='h-captcha-response']",
+  turnstile: ".cf-turnstile,input[name='cf-turnstile-response'],[data-turnstile-callback]",
+  arkose: "#arkose,#funcaptcha,[data-arkose],[data-funcaptcha],#arkose-captcha,#arkose_captcha,[class*='arkose'],[class*='funcaptcha']",
+  geetest: "[data-geetest],[class*='geetest_']",
+  awsWaf: "#aws-waf-token,input[name='aws-waf-token'],[data-aws-waf],[class*='aws-waf']",
+  altcha: "altcha-widget",
+  datadome: "#datadome,[data-datadome],[class*='datadome']",
+  perimeterx: "#px-captcha,[data-px-captcha]",
+  friendlyCaptcha: ".frc-captcha,[data-frc-captcha]",
+  cfInterstitial: "#challenge-running,#cf-challenge-running,.cf-browser-verification,#cf-wrapper",
+  recaptchaPassive: ".grecaptcha-badge,[data-size='invisible'][data-sitekey]",
+  recaptcha: ".g-recaptcha,[data-sitekey][class*='recaptcha']",
+};
+const MARKER_SELECTOR = Object.values(MARKER_SELECTORS).join(",");
+const OTP_SELECTOR = "input[autocomplete~='one-time-code' i],input[name*='otp' i],input[id*='otp' i]," +
+  "input[name*='mfa' i],input[name*='2fa' i],input[aria-label*='verification code' i]";
+
+function* observeElements(root, nodes, deadline) {
+  const priority = new Set();
+  for (const [selector, limit] of [
+    [MARKER_SELECTOR, 64], ["iframe", 32], [OTP_SELECTOR, 8],
+    [DIALOG_SELECTOR, 32], [ARIA_LIVE_SELECTOR, 32], [HEURISTIC_MESSAGE_SELECTOR, 32], [GENERIC_SELECTOR, 16],
+  ]) {
+    for (const el of probe(root, selector, limit)) priority.add(el);
+  }
+  yield* priority;
+  for (let i = 0; i < nodes.length; i++) {
+    if (i && i % 32 === 0 && Date.now() >= deadline) break;
+    if (!priority.has(nodes[i])) yield nodes[i];
+  }
+}
+
+function challengeSignals(el, signals) {
+  if (el.localName === "iframe" && signals.iframeSrcs.length < 32) {
+    const src = el.src || el.getAttribute("src");
+    if (src) signals.iframeSrcs.push(src.slice(0, 2048));
+  }
+  if (el.localName === "input" && el.type !== "hidden" && signals.otpInputs.length < 8 &&
+      (sensitiveKindFor(el) === "otp" || /verification code/iu.test(el.getAttribute("aria-label") ?? ""))) {
+    signals.otpInputs.push({
+      autocomplete: el.getAttribute("autocomplete") ?? "", name: el.name ?? "",
+      id: el.id ?? "", ariaLabel: el.getAttribute("aria-label") ?? "",
+    });
+  }
+  if (!safeMatches(el, MARKER_SELECTOR)) return;
+  for (const [key, selector] of Object.entries(MARKER_SELECTORS)) {
+    if (!safeMatches(el, selector)) continue;
+    if (key === "recaptcha" && (el.getAttribute("data-size") === "invisible" ||
+        el.getAttribute("data-badge") === "invisible" || !rendered(el))) {
+      signals.markers.recaptchaPassive = true;
+    } else {
+      signals.markers[key] = true;
+    }
+  }
+}
+
+function coversViewport(el, win) {
+  const { innerWidth: w, innerHeight: h } = win;
+  if (!(w > 0 && h > 0)) return false;
+  const box = elementBox(el);
+  const x = box.left ?? box.x;
+  const y = box.top ?? box.y;
+  const area = Math.max(0, Math.min(w, x + box.width) - Math.max(0, x)) *
+    Math.max(0, Math.min(h, y + box.height) - Math.max(0, y));
+  return area >= w * h * 0.4;
+}
+
+function actionInfo(el, mint, linked = false) {
+  const flags = [];
+  if (isEffectivelyDisabled(el)) flags.push("disabled");
+  if (required(el)) flags.push("required");
+  if (el.readOnly || el.getAttribute("aria-readonly") === "true") flags.push("readonly");
+  if (isFieldInvalid(el)) flags.push("invalid");
+  const checked = ariaCheckedState(el);
+  if (checked !== undefined) flags.push(checked === "mixed" ? "mixed" : checked ? "checked" : "unchecked");
+  if (ariaPressedState(el)) flags.push("pressed");
+  if (el.getAttribute("aria-expanded") === "true") flags.push("expanded");
+  const name = accessibleName(el) || (linked || el.localName === "label" ? messageText(el) : "");
+  return { ref: mint(el), role: inferredRole(el), name, flags };
+}
+
+function messageKind(el) {
+  const role = explicitRole(el);
+  const live = role === "alert" || role === "status" || ["assertive", "polite"].includes(el.getAttribute("aria-live"));
+  const tokens = el.id + " " + el.className;
+  if (!live && !/error|danger|invalid|toast|success|notice|notification|alert/iu.test(tokens)) return null;
+  if (!live && (["html", "body", "main", "button", "a", "input", "select", "textarea", "label", "form"].includes(el.localName) ||
+      isControlCandidate(el))) {
+    return null;
+  }
+  if (["button", "a", "input", "select", "textarea", "label", "form"].includes(el.localName) ||
+      isControlCandidate(el)) {
+    return role === "alert" ? "errors" : "notices";
+  }
+  if (/error|danger|invalid/iu.test(tokens) || role === "alert" && !/success|notice/iu.test(tokens)) return "errors";
+  return "notices";
+}
+
+function messageText(el) {
+  return compactText(safeVisibleText(el, 320, { maxNodes: 80 }), 240);
+}
+
+function updateFormSummary(forms, el, mint) {
+  const form = el.localName === "form" ? el : formOwner(el);
+  if (!form) return;
+  if (!forms.has(form)) {
+    if (forms.size >= 32) return;
+    forms.set(form, {
+      ...formInfo(form, mint), fields_count: 0, required_count: 0, filled_count: 0, invalid_count: 0,
+    });
+  }
+  if (el === form) return;
+  const summary = forms.get(form);
+  addSubmit(summary, el, mint);
+  if (el.localName === "button" || ["submit", "image", "button", "reset"].includes(el.type?.toLowerCase())) return;
+  summary.fields_count++;
+  if (required(el)) summary.required_count++;
+  if (isFieldInvalid(el)) summary.invalid_count++;
+  const checked = ariaCheckedState(el);
+  const filled = checked ?? (fileInput(el) ? el.files?.length : el.value || el.getAttribute("aria-valuenow") ||
+    (el.isContentEditable && el.textContent?.trim()));
+  if (filled) summary.filled_count++;
+}
+
+const EFFECT_ATTRIBUTES = ["aria-invalid", "aria-expanded", "hidden", "disabled", "aria-disabled", "open", "class", "style"];
+
+function popupRoot(el) {
+  return isDialog(el) || ["menu", "listbox"].includes(explicitRole(el)) ||
+    el.hasAttribute("popover") || popupClass(el, /(?:^|\s)(?:popover|menu)(?:\s|$)/iu);
+}
+
+function noteInvalid(state, el) {
+  if (state.invalid.size >= 32 || !el) return;
+  rememberSecret(el, state.secrets);
+  state.invalid.set(el, { name: accessibleName(el), message: passiveValidationMessage(el) });
+}
+
+function noteEffect(state, el, added, attr) {
+  if (el?.nodeType !== 1 || state.roots.size >= 32) return;
+  if (added && (el.localName === "input" || el.localName === "textarea" || el.isContentEditable)) {
+    rememberSecret(el, state.secrets);
+  }
+  // Untouched required fields can already fail native constraints. The
+  // capture listener handles actual validation attempts on those fields.
+  const invalid = (added || attr === "aria-invalid" || attr === "class") && isFormField(el) && hasInvalidMarker(el);
+  const message = messageKind(el);
+  const popup = (added || ["hidden", "open", "class", "style", "aria-expanded"].includes(attr)) && popupRoot(el);
+  if (!invalid && !message && !popup) return;
+  state.roots.add(el);
+  if (invalid) noteInvalid(state, el);
+  if (popup) state.popups.add(el);
+  if (message) state.messages.set(el, message);
+}
+
+// Retain only salient elements. Defer visibility, live text and ref resolution
+// to the polling read, since an action may deliver many batches of mutations.
+function recordEffects(state, records) {
+  if (!records.length) return;
+  state.lastMutationAt = Date.now();
+  const count = Math.min(records.length, 5000 - state.count);
+  state.count += count;
+  let budget = 512;
+  for (let i = 0; i < count && state.roots.size < 32; i++) {
+    const { target, addedNodes, attributeName } = records[i];
+    noteEffect(state, target, false, attributeName);
+    if (!attributeName && target?.nodeType === 1 && !state.messages.has(target)) {
+      let parent = parentOf(target);
+      for (let depth = 0; parent && depth < 4 && state.roots.size < 32; depth++, parent = parentOf(parent)) {
+        const kind = messageKind(parent);
+        if (kind) {
+          state.roots.add(parent);
+          state.messages.set(parent, kind);
+          break;
+        }
+      }
+    }
+    if (attributeName === "aria-expanded" && target?.getAttribute("aria-expanded") === "true") {
+      const ids = target.getAttribute("aria-controls")?.trim();
+      if (ids) {
+        for (const id of ids.split(/\s+/u, 32)) {
+          if (state.roots.size >= 32) break;
+          noteEffect(state, referencedElement(target, id), true);
+        }
+      }
+    }
+    for (const added of addedNodes ?? []) {
+      if (budget <= 0 || state.roots.size >= 32) break;
+      if (added.nodeType !== 1 || SKIP_SUBTREES.has(added.localName)) {
+        budget--;
+        continue;
+      }
+      for (const el of elements(added, Math.min(80, budget))) {
+        budget--;
+        noteEffect(state, el, true);
+        if (state.roots.size >= 32) break;
+      }
+    }
+  }
+}
+
+function effectSecrets(doc, secrets) {
+  collectSecrets(doc, secrets);
+  for (const el of elements(doc.documentElement, 1024)) {
+    if (el.getRootNode?.()?.host) rememberSecret(el, secrets);
+  }
+  return secrets;
+}
+
 export class AgentDomSnapshotAndExtract {
   constructor(actor, refStore = null) {
     this.actor = actor;
@@ -168,8 +869,188 @@ export class AgentDomSnapshotAndExtract {
       : this.refStore.mintOnDemandRef(...args);
   }
 
+  armEffects({ frameIndex = 0, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    this.disarmEffects();
+    this.ensureRefState(leaseEpoch);
+    try {
+      const win = this.win;
+      const doc = win?.document;
+      if (!doc?.documentElement) return { outcome: "navigated" };
+      const state = {
+        doc, frameIndex, expectedSnapshotGen, leaseEpoch: leaseEpoch || this._leaseEpoch,
+        roots: new Set(), popups: new Set(), messages: new Map(), invalid: new Map(),
+        count: 0, lastMutationAt: Date.now(), secrets: new Set(),
+      };
+      this._effects = state;
+      effectSecrets(doc, state.secrets);
+      state.onInvalid = event => noteInvalid(state, event.target);
+      const Observer = win.MutationObserver ?? globalThis.MutationObserver;
+      state.observer = new Observer(records => recordEffects(state, records));
+      state.observer.observe(doc.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: EFFECT_ATTRIBUTES,
+      });
+      doc.addEventListener("invalid", state.onInvalid, true);
+    } catch (error) {
+      return this._effectsFailure(error);
+    }
+    return { outcome: "done" };
+  }
+
+  collectEffects({
+    frameIndex = this._effects?.frameIndex ?? 0,
+    expectedSnapshotGen = this._effects?.expectedSnapshotGen ?? 0,
+    leaseEpoch = this._effects?.leaseEpoch ?? 0,
+  } = {}) {
+    const state = this._effects;
+    if (!state) return { outcome: "done", armed: false };
+    try {
+      const navigated = state.doc !== this.win?.document;
+      if (navigated || state.leaseEpoch !== (leaseEpoch || this._leaseEpoch) || state.leaseEpoch !== this._leaseEpoch) {
+        this.disarmEffects();
+        return { outcome: navigated ? "navigated" : "lease_revoked" };
+      }
+      const mint = el => this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, 1, leaseEpoch);
+      return this._readEffects(state, mint);
+    } catch (error) {
+      return this._effectsFailure(error);
+    }
+  }
+
+  _effectsFailure(error) {
+    this.disarmEffects();
+    if (/dead object/iu.test(String(error))) return { outcome: "navigated" };
+    throw error;
+  }
+
+  _readEffects(state, mint) {
+    recordEffects(state, state.observer.takeRecords?.() ?? []);
+    const result = {
+      outcome: "done", armed: true, mutation_count: state.count, lastMutationAt: state.lastMutationAt,
+      dom_changed: state.count > 0, invalid: [], errors: [], notices: [], opened: [], dialog_opened: false,
+    };
+    if (state.count >= 5000) result.dom_churn = "high";
+    for (const [el, invalid] of state.invalid) {
+      if (!el.isConnected) continue;
+      result.invalid.push({ ref: mint(el), name: invalid.name, message: passiveValidationMessage(el) || invalid.message });
+    }
+    for (const [el, kind] of state.messages) {
+      if (!el.isConnected || !rendered(el)) continue;
+      const text = messageText(el);
+      const category = /\b(?:success|succeeded|successfully|saved|thank you)\b/iu.test(text) ? "notices" : kind;
+      if (text && !result[category].includes(text)) result[category].push(text);
+    }
+    const seen = new Set();
+    for (const root of state.popups) {
+      if (!root.isConnected || !rendered(root)) continue;
+      if (isDialog(root)) result.dialog_opened = true;
+      if (result.opened.length >= 15) continue;
+      for (const el of elements(root, 160)) {
+        if (result.opened.length >= 15) break;
+        if (el !== root && el.isConnected && !seen.has(el) && isControlCandidate(el) && rendered(el)) {
+          seen.add(el);
+          result.opened.push(actionInfo(el, mint));
+        }
+      }
+    }
+    return scrub(result, effectSecrets(state.doc, state.secrets));
+  }
+
+  disarmEffects() {
+    const state = this._effects;
+    this._effects = null;
+    if (state) {
+      // Navigation can invalidate either Gecko wrapper independently.
+      try { state.observer?.disconnect(); } catch {}
+      try {
+        if (state.onInvalid) state.doc.removeEventListener("invalid", state.onInvalid, true);
+      } catch {}
+      state.secrets.clear();
+    }
+    return { outcome: "done" };
+  }
+
+  collectObserveSignals({
+    scope_ref, max_actions = 25, include_images = true, frameIndex = parseFrameRef(scope_ref)?.frameIndex ?? 0, expectedSnapshotGen = 0, leaseEpoch = 0,
+  } = {}) {
+    const deadline = Date.now() + 10;
+    this.ensureRefState(leaseEpoch);
+    const win = this.win;
+    const doc = win?.document;
+    const root = scope_ref
+      ? this.lookupRef(scope_ref, { expectedSnapshotGen, leaseEpoch }).element
+      : doc?.body ?? doc?.documentElement;
+    if (!root) return { outcome: scope_ref ? "stale_ref" : "navigated" };
+    const mint = el => this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, 1, leaseEpoch);
+    const occlusion = occlusionPass(win, mint);
+    const maxActions = clamp(numberOrZero(max_actions), 1, 100);
+    const forms = new Map();
+    const secrets = collectSecrets(doc);
+    const links = discoverControls(root, secrets, { limit: 1024, deadline });
+    const signals = {
+      outcome: "done", title: doc.title, url: doc.location?.href ?? "", ready_state: doc.readyState,
+      headings: [], textSample: safeVisibleText(root, 2000, { maxNodes: 512 }).slice(0, 2000),
+      iframeSrcs: [], markers: {}, otpInputs: [], actions: [], messages: [], errors: [],
+    };
+    if (include_images) signals.images = [];
+    const searchRoot = scope_ref ? root : doc;
+    for (const el of probe(searchRoot, VENDOR_SELECTOR, 64)) {
+      if (!rendered(el)) continue;
+      const rule = consentRule(el);
+      if (rule) {
+        signals.consent = occlusion.add(el, rule);
+        break;
+      }
+    }
+    let generic = null;
+    for (const el of observeElements(searchRoot, links.nodes, deadline)) {
+      challengeSignals(el, signals);
+      const tag = el.localName;
+      const overlay = isDialog(el) || positionedOverlay(safeComputedStyle(el));
+      const vendor = !signals.consent && safeMatches(el, VENDOR_SELECTOR);
+      const candidate = !signals.consent && !generic && genericConsentCandidate(el, overlay);
+      const message = signals.messages.length < 10 && messageKind(el);
+      const heading = signals.headings.length < 5 && /^h[123]$/u.test(tag);
+      const image = tag === "img" && signals.images?.length < 10;
+      const field = isFormField(el);
+      const linked = links.byTrigger.get(el);
+      const control = linked || isControlCandidate(el);
+      if (!overlay && !vendor && !candidate && !message && !heading && !image && !field && !control && tag !== "form") continue;
+      const visible = rendered(el);
+      if ((visible || links.byControl.has(el)) && (field || tag === "form")) updateFormSummary(forms, el, mint);
+      if (!visible) continue;
+      if (heading) signals.headings.push(messageText(el));
+      const rule = vendor && consentRule(el);
+      if (rule) signals.consent = occlusion.add(el, rule);
+      if (candidate && !rule && isGenericConsent(el)) generic = el;
+      if (overlay && occlusion.blockers.size < 32 && coversViewport(el, win)) occlusion.add(el);
+      if (message) {
+        const text = messageText(el);
+        if (text && !signals.messages.includes(text)) {
+          signals.messages.push(text);
+          if (message === "errors") signals.errors.push(text);
+        }
+      }
+      if (image && !["none", "presentation"].includes(explicitRole(el)) && el.getAttribute("alt") !== "") {
+        signals.images.push({ ref: mint(el), ...imagePreviewMeta(el) });
+      }
+      if (control && tag !== "option" && signals.actions.length < maxActions) {
+        const action = actionInfo(el, mint, !!linked);
+        addLinks(action, linked, mint);
+        occlusion.check(el, action);
+        signals.actions.push(action);
+      }
+    }
+    if (!signals.consent && generic) signals.consent = occlusion.add(generic, GENERIC_CONSENT);
+    signals.forms = [...forms.values()];
+    signals.blockers = [...occlusion.blockers.values()];
+    signals.modal = signals.blockers.find(blocker => blocker.kind === "dialog") ?? null;
+    return scrub(signals, secrets);
+  }
+
   extractPage({
     scope_ref,
+    frameIndex = parseFrameRef(scope_ref)?.frameIndex ?? 0,
+    format = "json",
     expectedSnapshotGen = 0,
     leaseEpoch = 0,
     mode = "markdown",
@@ -206,7 +1087,7 @@ export class AgentDomSnapshotAndExtract {
       title: doc.title,
       cookie_names: [...new Set(cookieNames)],
     };
-    const refs = this.refStore.liveRefsByElement(expectedSnapshotGen);
+    const secrets = collectSecrets(doc);
 
     const requestedMaxChars = Number.isInteger(max_chars) && max_chars >= 1 ? max_chars : 20000;
     const requestedCursor = Number.isInteger(cursor) && cursor >= 0
@@ -252,6 +1133,17 @@ export class AgentDomSnapshotAndExtract {
       for (const entry of entries) {
         const entryBytes = JSON.stringify(entry).length + (kept.length ? 1 : 0);
         if (used + entryBytes > limit) {
+          // A single large form should still yield the first complete fields.
+          if (Array.isArray(entry.fields)) {
+            const partial = { ...entry, fields: [] };
+            used += JSON.stringify(partial).length + (kept.length ? 1 : 0);
+            for (const field of entry.fields) {
+              used += JSON.stringify(field).length + (partial.fields.length ? 1 : 0);
+              if (used > limit) break;
+              partial.fields.push(field);
+            }
+            if (partial.fields.length) kept.push(partial);
+          }
           truncated = true;
           break;
         }
@@ -272,7 +1164,7 @@ export class AgentDomSnapshotAndExtract {
         continue;
       }
       if (kind === "markdown") {
-        const rawMd = readableMarkdown(root, refs, MAX_CAPTURE_CEILING);
+        const rawMd = readableMarkdown(root, this.refStore.liveRefsByElement(expectedSnapshotGen), MAX_CAPTURE_CEILING);
         const cleaned = cleanExtractedMarkdown(rawMd);
         result.markdown = sliceSingleTextualMode(cleaned, "markdown");
         continue;
@@ -291,34 +1183,22 @@ export class AgentDomSnapshotAndExtract {
         continue;
       }
 
-      const selector = { links: "a[href]", forms: "input,textarea,select,button", tables: "table" }[kind];
+      if (kind === "forms") {
+        const mint = el => this._mintOnDemandRef(el, frameIndex, expectedSnapshotGen, 1, leaseEpoch);
+        const groups = extractForms(root, mint, secrets, occlusionPass(this.win, mint), format === "compact");
+        result.forms = entriesWithinBudget(scrub(groups, secrets), limit);
+        if (format === "compact") result.compact_forms = formatCompactForms(result.forms);
+        continue;
+      }
+      const selector = { links: "a[href]", tables: "table" }[kind];
       const fullEntries = [];
       const matches = doc.createTreeWalker(root, this.win.NodeFilter.SHOW_ELEMENT);
       for (let el = root; el; el = matches.nextNode()) {
-        if (!el.matches?.(selector) || !isElementVisible(el)) {
+        if (!safeMatches(el, selector) || !isElementVisible(el)) {
           continue;
         }
         if (kind === "links") {
           fullEntries.push({ text: safeVisibleText(el, 4096) || accessibleName(el), href: String(el.href ?? "") });
-        } else if (kind === "forms") {
-          const field = {
-            ref: refs.get(el) ?? null,
-            tag: el.localName,
-            label: accessibleName(el),
-            type: String(el.type ?? ""),
-            name: String(el.name ?? ""),
-            value: outboundValue(el),
-            checked: !!el.checked,
-            options: Array.from(el.options ?? [], option => ({
-              label: String(option.label ?? ""),
-              value: String(option.value ?? ""),
-              selected: !!option.selected,
-            })),
-          };
-          if (fileInput(el)) {
-            field.files = Array.from(el.files ?? [], f => String(f.name ?? "")).filter(Boolean);
-          }
-          fullEntries.push(field);
         } else {
           fullEntries.push({
             caption: safeVisibleText(el.caption, 4096),
@@ -336,7 +1216,7 @@ export class AgentDomSnapshotAndExtract {
       result.next_offset = nextCursor;
       result.next_cursor = nextCursor;
     }
-    return result;
+    return scrub(result, secrets);
   }
 
   async fetchPage({ url, method = "GET", headers = {}, body, cache = "default",
@@ -647,7 +1527,7 @@ export class AgentDomSnapshotAndExtract {
     const root = scopeRef
       ? this.resolveRef(scopeRef, { expectedSnapshotGen: previousGen, leaseEpoch }).element
       : document.documentElement;
-    if (scopeRef && (!root || !isElementVisible(root))) {
+    if (scopeRef && (!root || !rendered(root))) {
       return { outcome: "stale_ref" };
     }
     // Generation zero is the read-only screenshot annotation pass.
@@ -674,6 +1554,39 @@ export class AgentDomSnapshotAndExtract {
       frames: [],
       frameOrdinal: 0,
     };
+    const secrets = collectSecrets(document);
+    // Allow some headroom for pruned subtrees without walking the entire
+    // document for a small or generation-zero annotation snapshot.
+    const links = discoverControls(root, secrets, { limit: Math.min(10000, maxNodes * 4), keepNodes: false });
+    const bindings = new WeakMap();
+    state.binding = element => {
+      if (bindings.has(element)) return bindings.get(element);
+      let elementIndex = this._elementIds.get(element);
+      if (elementIndex === undefined) {
+        while (this._usedElementIndices.has(state.nextElementIndex)) {
+          state.nextElementIndex++;
+        }
+        elementIndex = state.nextElementIndex++;
+        if (state.refs) {
+          this._elementIds.set(element, elementIndex);
+          this._usedElementIndices.add(elementIndex);
+          this._nextLocalElementIndex = Math.max(this._nextLocalElementIndex, elementIndex + 1);
+        }
+      } else if (state.refs) {
+        this._usedElementIndices.add(elementIndex);
+      }
+      const ref = this._refFor(element, frameIndex, elementIndex, snapshotGen, state.refs, state.leaseEpoch);
+      const binding = { ref, elementIndex };
+      bindings.set(element, binding);
+      return binding;
+    };
+    state.mint = el => state.binding(el).ref;
+    state.links = links.byTrigger;
+    state.occlusion = occlusionPass(win, state.mint);
+    const hiddenControls = links.hidden.filter(el => fileInput(el) && !links.byControl.has(el)).map(el => ({
+      ref: state.mint(el), tag: "input", input_type: "file", name: accessibleName(el),
+      accept: el.getAttribute("accept") ?? "", multiple: !!el.multiple,
+    }));
     const serializeChildren = (node, depth) => {
       const children = [];
       if (!node || state.nodes >= state.maxNodes) {
@@ -681,7 +1594,7 @@ export class AgentDomSnapshotAndExtract {
         return children;
       }
       const pushNodes = (list) => {
-        for (const child of Array.from(list ?? [])) {
+        for (const child of list ?? []) {
           if (state.nodes >= state.maxNodes) {
             state.truncated = true;
             break;
@@ -720,8 +1633,10 @@ export class AgentDomSnapshotAndExtract {
     }
 
     const challenge = detectChallengeInDocument(document);
-    return {
+    return scrub({
       ...this.snapshotMetadata(),
+      blockers: [...state.occlusion.blockers.values()],
+      hidden_controls: hiddenControls,
       ready_state: document.readyState,
       tree: scopeRef ? roots[0] ?? null : {
         role: "document",
@@ -736,11 +1651,11 @@ export class AgentDomSnapshotAndExtract {
       browsing_context_id: this.browsingContext.id,
       inner_window_id: this.innerWindowId,
       principal_origin: this.principalOrigin,
-    };
+    }, secrets);
   }
 
   _serializeElement(element, depth, context) {
-    const { frameIndex, snapshotGen, interactiveOnly, state, serializeChildren } = context;
+    const { frameIndex, interactiveOnly, state, serializeChildren } = context;
     if (!element || element.nodeType != 1 || depth > state.maxDepth) {
       if (depth > state.maxDepth) {
         state.truncated = true;
@@ -753,7 +1668,7 @@ export class AgentDomSnapshotAndExtract {
     }
     state.nodes++;
     const style = element.ownerDocument.defaultView.getComputedStyle(element);
-    if (hidesSubtree(element, style)) {
+    if (hidesSubtree(element, style, { includeInert: true })) {
       return null;
     }
     const children = serializeChildren(element, depth + 1);
@@ -763,17 +1678,19 @@ export class AgentDomSnapshotAndExtract {
     }
     const role = inferredRole(element);
     const interactive = isInteractiveElement(element);
+    const links = state.links.get(element);
+    const control = isControlCandidate(element) || !!links;
     const isFrame = tag === "iframe" || tag === "frame";
     const sensitiveKind = sensitiveKindFor(element);
     const text = sensitiveKind
       ? ""
       : compactText(
-          !element.childElementCount || interactive || explicitRole(element) || ["button", "a", "summary", "option", "label"].includes(tag)
+          !element.childElementCount || interactive || links || explicitRole(element) || ["button", "a", "summary", "option", "label"].includes(tag)
             ? safeVisibleText(element, 8192)
             : "",
         );
     const meaningful =
-      interactive || text || role !== "generic" ||
+      control || text || role !== "generic" ||
       explicitRole(element) ||
       ["form", "img", "input", "select", "textarea", "iframe", "frame", "details", "label"].includes(tag) ||
       children.length > 0;
@@ -782,28 +1699,13 @@ export class AgentDomSnapshotAndExtract {
         ? { role: "group", name: "", children, depth }
         : null;
     }
-    if (interactiveOnly && element !== state.scopeElement && !interactive && !isEditableElement(element) && !isFrame) {
+    if (interactiveOnly && element !== state.scopeElement && !control && !isEditableElement(element) && !isFrame) {
       return children.length
         ? { role: "group", name: "", children, depth }
         : null;
     }
 
-    this.ensureRefState(state.leaseEpoch);
-    let elementIndex = this._elementIds.get(element);
-    if (elementIndex === undefined) {
-      while (this._usedElementIndices.has(state.nextElementIndex)) {
-        state.nextElementIndex++;
-      }
-      elementIndex = state.nextElementIndex++;
-      if (state.refs) {
-        this._elementIds.set(element, elementIndex);
-        this._usedElementIndices.add(elementIndex);
-        this._nextLocalElementIndex = Math.max(this._nextLocalElementIndex, elementIndex + 1);
-      }
-    } else if (state.refs) {
-      this._usedElementIndices.add(elementIndex);
-    }
-    const ref = this._refFor(element, frameIndex, elementIndex, snapshotGen, state.refs, state.leaseEpoch);
+    const { ref, elementIndex } = state.binding(element);
     const type = tag == "input" ? (element.getAttribute("type") ?? "text").toLowerCase() : "";
     const node = {
       ref,
@@ -811,17 +1713,24 @@ export class AgentDomSnapshotAndExtract {
       element_index: elementIndex,
       tag,
       role,
-      name: accessibleName(element),
+      name: accessibleName(element) || (links ? text : ""),
       labels: labelsFor(element).map(label => compactText(label)),
       text,
       depth,
       interactive,
       editable: isEditableElement(element),
-      disabled: !!element.disabled || element.getAttribute("aria-disabled") == "true",
       hidden: false,
       box,
       children,
     };
+    if (control) {
+      node.control = true;
+      addLinks(node, links, state.mint);
+      state.occlusion.check(element, node, box);
+    }
+    controlState(element, node);
+    if (tag === "select") node.options_preview = optionsFor(element, 6);
+    if (tag === "img") Object.assign(node, imagePreviewMeta(element));
     if (element.id) {
       node.id = String(element.id);
     }
@@ -845,11 +1754,6 @@ export class AgentDomSnapshotAndExtract {
           ? Array.from(element.selectedOptions ?? [], option => option.value)
           : inputValue(element);
       }
-      node.checked = !!element.checked;
-      node.placeholder = element.getAttribute("placeholder") ?? "";
-      node.required = !!element.required;
-      node.readonly = !!element.readOnly;
-      node.multiple = !!element.multiple;
     }
     if (element.isContentEditable) {
       if (sensitiveKind) {
@@ -860,16 +1764,8 @@ export class AgentDomSnapshotAndExtract {
         node.value = outboundValue(element);
       }
     }
-    if (element.getAttribute("aria-expanded") != null) {
-      node.expanded = element.getAttribute("aria-expanded") == "true";
-    } else if (tag == "details") {
-      node.expanded = !!element.open;
-    }
-    if (element.getAttribute("aria-selected") != null) {
-      node.selected = element.getAttribute("aria-selected") == "true";
-    } else if (tag == "option") {
-      node.selected = !!element.selected;
-    }
+    if (tag === "details") node.expanded ??= !!element.open;
+    if (tag === "option") node.selected ??= !!element.selected;
     if (isFrame) {
       const ordinal = state.frameOrdinal++;
       let browsingContextId = 0;
@@ -1303,6 +2199,7 @@ export class AgentDomSnapshotAndExtract {
   }
 
   dispose() {
+    this.disarmEffects();
     this.abortAllFetches();
   }
 }

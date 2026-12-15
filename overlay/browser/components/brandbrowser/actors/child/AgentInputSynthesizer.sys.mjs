@@ -3,6 +3,7 @@
 import {
   BUTTON_BITS,
   acceleratorModifierName,
+  accessibleName,
   clamp,
   codeForKey,
   compactText,
@@ -10,17 +11,21 @@ import {
   elementBox,
   expectedInsertion,
   fileInput,
+  inferredRole,
   inputFailure,
   inputValue,
   isEditableElement,
+  isElementVisible,
   isSensitiveField,
   keyCodeFor,
   modifierBits,
   modifierNames,
   numberOrZero,
   outboundValue,
+  safeComputedStyle,
   setNativeControlValue,
 } from "resource:///modules/brandbrowser/actors/child/AgentDomSemantics.sys.mjs";
+import { isChallengeOrigin, isElementInsideChallenge } from "resource:///modules/brandbrowser/core/BrandAgentChallenges.mjs";
 import {
   DIRECT_VALUE_INPUT_TYPES,
   validateDirectInputValue,
@@ -28,10 +33,211 @@ import {
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { AgentRefStore } from "resource:///modules/brandbrowser/actors/child/AgentRefStore.sys.mjs";
 
+const EDITORS = ".ProseMirror, .ql-editor, [data-slate-editor], [data-lexical-editor], .ck-editor__editable, .public-DraftEditor-content, .mce-content-body";
+const BUTTONS = "button, [role='button'], input[type='button'], input[type='submit']";
+const FIELD_BOUNDARY = "body, html, main, form, [role='form'], [role='main']";
+const DIALOG = "dialog[open], [role='dialog'], [role='alertdialog'], [aria-modal='true']";
+
+function deepActiveElement(doc) {
+  let el = doc?.activeElement;
+  while (el?.shadowRoot?.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  return el;
+}
+
+function editingHost(element) {
+  while (element.isContentEditable && element.parentElement?.isContentEditable) {
+    element = element.parentElement;
+  }
+  return element;
+}
+
+function editorMatches(host, text, clear) {
+  // innerText preserves paragraph boundaries. Slate may insert zero-width
+  // spaces into empty blocks to give the caret somewhere to land.
+  const normalize = value => compactText(value.replaceAll("\u200B", ""), Infinity);
+  const actual = normalize(host.innerText ?? inputValue(host));
+  const expected = normalize(text);
+  return clear ? actual === expected : actual.includes(expected);
+}
+
+function humanRequired() {
+  return {
+    outcome: "human_required",
+    detail: "Target is inside an active challenge/CAPTCHA widget; request human handoff instead.",
+    hint: 'Call request_human_handoff with reason="captcha" instead of interacting with challenge widgets.',
+    try: [{ tool: "request_human_handoff", reason: "captcha" }],
+  };
+}
+
+function sensitiveField(ref) {
+  return {
+    outcome: "invalid_params",
+    detail: "Sensitive fields cannot be set directly; use fill_secret.",
+    hint: "Call fill_secret with a configured secret_ref or local secret source.",
+    try: [{ tool: "fill_secret", ref }],
+  };
+}
+
+function disabled(element) {
+  return element.disabled || element.matches?.(":disabled") || element.getAttribute("aria-disabled") === "true";
+}
+
+function unavailable(element, ref, visible = true) {
+  return {
+    outcome: visible ? "not_interactable" : "not_visible",
+    detail: describeElement(element) + (visible ? " is disabled" : " has no visible box"),
+    hint: visible ? "Complete any required fields and wait for the control to be enabled." : "Reveal the control and wait for it to become visible.",
+    try: ref != null ? [{ action: "wait_for", ref, state: visible ? "enabled" : "visible" }] : [],
+  };
+}
+
+function relatedElements(element, attributes) {
+  const root = element.getRootNode?.() ?? element.ownerDocument;
+  const targets = new Set();
+  for (const attr of attributes) {
+    for (const id of (element.getAttribute(attr) ?? "").split(/\s+/u)) {
+      const target = id && (root?.getElementById?.(id) ?? element.ownerDocument?.getElementById?.(id));
+      if (target) {
+        targets.add(target);
+      }
+    }
+  }
+  return [...targets];
+}
+
+// Prefer explicit links. Never guess between several sibling controls.
+function linkedControl(trigger, selector, depth) {
+  const label = trigger.closest?.("label") ?? (trigger.localName === "label" ? trigger : null);
+  const control = label?.control ?? (label && relatedElements(label, ["for"])[0]);
+  if (control?.matches(selector)) {
+    return control;
+  }
+  const controlled = relatedElements(trigger, ["aria-controls"]).filter(el => el.matches(selector));
+  if (controlled.length) {
+    return controlled.length === 1 ? controlled[0] : null;
+  }
+  let node = trigger;
+  for (let i = 0; node && i <= depth; i++, node = node.parentElement) {
+    if (node.matches?.(FIELD_BOUNDARY)) {
+      break;
+    }
+    const matches = node.querySelectorAll?.(selector);
+    if (matches?.length) {
+      return matches.length === 1 ? matches[0] : null;
+    }
+  }
+  return null;
+}
+
+function dateFormat(element) {
+  for (const sample of [element.getAttribute("placeholder"), element.getAttribute("pattern"), element.value]) {
+    const hint = String(sample ?? "").toLowerCase().replaceAll("\\/", "/");
+    if (/yyyy-mm-dd|\d{4}-\d\d-\d\d|\{4\}-/u.test(hint)) {
+      return "iso";
+    }
+    const firstPart = hint.split("/")[0];
+    if (hint.includes("dd/mm/yyyy") || firstPart === "dd" || firstPart.includes("3[01]") || firstPart.includes("[0-3]")) {
+      return "dmy";
+    }
+    const parts = /^(\d\d?)\/(\d\d?)\/\d{4}$/u.exec(hint);
+    if (parts) {
+      return Number(parts[1]) > 12 ? "dmy" : "mdy";
+    }
+    if (/mm\/dd\/yyyy|\{2\}\/.*\{4\}/u.test(hint) || firstPart.includes("1[0-2]")) {
+      return "mdy";
+    }
+  }
+  return null;
+}
+
+function formatDate(iso, format) {
+  const [year, month, day] = iso.split("-");
+  if (format === "dmy") {
+    return [day, month, year].join("/");
+  }
+  return format === "mdy" ? [month, day, year].join("/") : iso;
+}
+
+// Require a full date. A day number alone can occur in two adjacent months.
+function calendarDate(label, format) {
+  label = compactText(label).replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/giu, "$1");
+  const iso = /\b\d{4}-\d\d-\d\d\b/u.exec(label)?.[0];
+  if (iso) {
+    return iso;
+  }
+  const parts = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/u.exec(label);
+  if (parts) {
+    const [, first, second, year] = parts;
+    const [day, month] = (format === "dmy" && Number(second) <= 12) || Number(first) > 12 ? [first, second] : [second, first];
+    return [year, month.padStart(2, "0"), day.padStart(2, "0")].join("-");
+  }
+  const full = /\b(?:[a-z]{3,9} \d{1,2}|\d{1,2} [a-z]{3,9}),? \d{4}\b/iu.exec(label);
+  if (full) {
+    const time = Date.parse(full[0] + " UTC");
+    if (Number.isFinite(time)) {
+      return new Date(time).toISOString().slice(0, 10);
+    }
+  }
+  return null;
+}
+
+const COMBO_POPUP = "[role='listbox'], [role='menu']";
+
+function hasComboPopup(element) {
+  return relatedElements(element, ["aria-controls", "aria-owns"]).some(
+    node => node.matches(COMBO_POPUP) || Boolean(node.querySelector?.(COMBO_POPUP))
+  );
+}
+
+function isCombo(element) {
+  return inferredRole(element) === "combobox" ||
+    ["listbox", "menu"].includes(element.getAttribute("aria-haspopup")) ||
+    hasComboPopup(element);
+}
+
+function hiddenSelect(select) {
+  if (!isElementVisible(select) || select.matches(".select2-hidden-accessible, .sr-only")) {
+    return true;
+  }
+  const { width, height } = elementBox(select);
+  const style = safeComputedStyle(select);
+  return width <= 1 || height <= 1 || style?.opacity === "0" ||
+    Boolean((style?.clip && style.clip !== "auto") || (style?.clipPath && style.clipPath !== "none"));
+}
+
+// Compare the option label separately from a field caption and trailing icons.
+function displaysOption(display, name) {
+  const text = compactText(display).toLowerCase();
+  const label = compactText(name).toLowerCase();
+  if (!label) {
+    return false;
+  }
+  const start = text.lastIndexOf(label);
+  return start >= 0 && (start === 0 || /:\s*$/u.test(text.slice(0, start))) &&
+    /^[\s▾▿▼⌄∨×✕✖]*$/u.test(text.slice(start + label.length));
+}
+
+function overlayRoot(hit) {
+  let positioned = null;
+  for (let node = hit; node; node = node.parentElement ?? node.getRootNode?.()?.host) {
+    if (node.matches?.(DIALOG)) {
+      return node;
+    }
+    const style = !positioned && safeComputedStyle(node);
+    if (["fixed", "sticky"].includes(style?.position) && /^-?\d+$/u.test(style.zIndex)) {
+      positioned = node;
+    }
+  }
+  return positioned ?? hit;
+}
+
 export class AgentInputSynthesizer {
   constructor(actor, refStore = null) {
     this.actor = actor;
     this.refStore = refStore ?? actor.refStore ?? new AgentRefStore(actor);
+    this._popupByTrigger = new WeakMap();
   }
 
   _setTimer(fn, ms) {
@@ -71,6 +277,31 @@ export class AgentInputSynthesizer {
   }
   sendAsyncMessage(...args) { return this.actor.sendAsyncMessage(...args); }
 
+  _actionTarget(ref, { expectedSnapshotGen, leaseEpoch }, allowFocused = false) {
+    const { element, entry } = !ref && allowFocused
+      ? { element: deepActiveElement(this.win?.document) }
+      : this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
+    if (!element) {
+      return { failure: { outcome: "stale_ref" } };
+    }
+    // In an out-of-process frame the embedding frameElement may be inaccessible.
+    if (isElementInsideChallenge(element) || isChallengeOrigin(element.ownerDocument?.URL)) {
+      return { failure: humanRequired() };
+    }
+    return {
+      element, ref, frameIndex: entry?.frameIndex ?? 0,
+      expectedSnapshotGen: expectedSnapshotGen || entry?.snapshotGen || 0,
+      leaseEpoch: leaseEpoch || this._leaseEpoch || 0,
+    };
+  }
+
+  _mint(element, { frameIndex, expectedSnapshotGen, leaseEpoch }) {
+    if (leaseEpoch && this._leaseEpoch && leaseEpoch !== this._leaseEpoch) {
+      return null;
+    }
+    return this.refStore.mintOnDemandRef(element, frameIndex, expectedSnapshotGen, 0, leaseEpoch);
+  }
+
   async _nextFrame(win) {
     await new Promise((resolve) => {
       let frame;
@@ -109,36 +340,51 @@ export class AgentInputSynthesizer {
       return { outcome: "navigated", detail: "content window is gone" };
     }
     let element = null;
+    let rect = null;
     let point = useViewportCenter && x == null && y == null
       ? { x: win.innerWidth / 2, y: win.innerHeight / 2 }
       : { x, y };
     if (ref) {
-      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
-      if (!resolved.element) {
-        return { outcome: "stale_ref" };
+      const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch });
+      if (target.failure) {
+        return target.failure;
       }
-      element = resolved.element;
+      element = target.element;
       if (!verified) {
         this.scrollElementIntoView(element);
         await this._nextFrame(win);
+        const first = elementBox(element);
+        await this._nextFrame(win);
+        rect = elementBox(element);
+        if (["left", "top", "width", "height"].some(key => first[key] !== rect[key])) {
+          await this._nextFrame(win);
+          rect = elementBox(element);
+        }
+        if (!element.isConnected || (target.leaseEpoch && this._leaseEpoch && target.leaseEpoch !== this._leaseEpoch)) {
+          return { outcome: "stale_ref" };
+        }
+        if (isElementInsideChallenge(element)) {
+          return humanRequired();
+        }
+      } else {
+        rect = elementBox(element);
       }
-      const rect = element.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) {
-        return { outcome: "not_visible", detail: `${describeElement(element)} has no visible box` };
+      if (rect.width <= 0 || rect.height <= 0 || !isElementVisible(element)) {
+        return unavailable(element, ref, false);
       }
       point = {
         x: clamp(rect.left + rect.width / 2, 0, Math.max(0, win.innerWidth - 1)),
         y: clamp(rect.top + rect.height / 2, 0, Math.max(0, win.innerHeight - 1)),
       };
-      if (element.disabled || element.getAttribute("aria-disabled") == "true") {
-        return { outcome: "not_interactable", detail: `${describeElement(element)} is disabled` };
+      if (disabled(element)) {
+        return unavailable(element, ref);
       }
       if (verified && (point.x !== verified.x || point.y !== verified.y)) {
         return { outcome: "occluded", detail: "target moved during hit testing" };
       }
-      const occlusion = this.occlusionDetail(element, point.x, point.y);
+      const occlusion = this._occlusionInfo(element, point.x, point.y, target);
       if (occlusion) {
-        return { outcome: "occluded", detail: occlusion, x: point.x, y: point.y };
+        return occlusion;
       }
     } else if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
       return { outcome: "invalid_target", detail: "missing ref or coordinates" };
@@ -152,6 +398,9 @@ export class AgentInputSynthesizer {
           break;
         }
         hit = inner;
+      }
+      if (isElementInsideChallenge(hit) || isChallengeOrigin(win.document.URL)) {
+        return humanRequired();
       }
       if (hit?.localName === "iframe" || hit?.localName === "frame") {
         return { outcome: "occluded", detail: "target a reference inside the frame" };
@@ -167,39 +416,70 @@ export class AgentInputSynthesizer {
       is_file_input: fileInput(element),
       multiple: !!element?.multiple,
       tag: element?.localName?.toLowerCase() ?? "",
-      rect: element ? elementBox(element) : null,
+      rect,
     };
   }
 
   occlusionDetail(target, x, y) {
-    const document = this.win?.document;
-    if (!document) {
-      return "document is gone";
+    return this._occlusionInfo(target, x, y)?.detail ?? "";
+  }
+
+  _occlusionInfo(target, x, y, identity) {
+    if (!this.win?.document) {
+      return { outcome: "navigated", detail: "document is gone" };
     }
     let candidate = target;
     while (candidate) {
       const root = candidate.getRootNode();
       const hit = root.elementsFromPoint(x, y)[0];
       if (!hit || !(candidate === hit || candidate.contains(hit))) {
-        return `${describeElement(hit)} covers ${describeElement(candidate)}`;
+        const detail = `${describeElement(hit)} covers ${describeElement(candidate)}`;
+        if (!identity) {
+          return { detail };
+        }
+        const overlay = overlayRoot(hit);
+        const covering = overlay && {
+          ref: this._mint(overlay, identity),
+          role: overlay.localName === "dialog" && !overlay.getAttribute("role") ? "dialog" : inferredRole(overlay),
+          name: accessibleName(overlay),
+        };
+        const buttons = Array.from(overlay?.querySelectorAll?.(BUTTONS) ?? []);
+        if (overlay?.matches?.(BUTTONS)) {
+          buttons.unshift(overlay);
+        }
+        const dismiss = buttons.find(button =>
+          /\b(close|dismiss|reject|accept)\b|^[×✕]$/iu.test(accessibleName(button) || button.value) &&
+          isElementVisible(button) && !disabled(button) && !isElementInsideChallenge(button));
+        const dismissRef = dismiss ? this._mint(dismiss, identity) : null;
+        return {
+          outcome: "occluded", x, y, detail,
+          covered_by: covering ?? null,
+          hint: dismissRef != null ? "Review the covering dialog and its button before retrying." : "Try Escape to dismiss the overlay, then retry.",
+          try: dismissRef != null ? [{ action: "click", ref: dismissRef }] : [{ action: "press_key", key: "Escape" }],
+        };
+      }
+      if (isElementInsideChallenge(hit)) {
+        return humanRequired();
       }
       candidate = root.host;
     }
-    return "";
+    return null;
   }
 
-  _embeddingFrame({ browsingContextId, ref, expectedSnapshotGen }) {
-    const frame = this.resolveRef(ref, { expectedSnapshotGen }).element;
+  _embeddingFrame({ browsingContextId, ref, expectedSnapshotGen, leaseEpoch }) {
+    const { element: frame, entry } = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
     const context = frame?.frameLoader?.browsingContext ?? frame?.browsingContext;
-    return context?.id === browsingContextId ? frame : null;
+    return { frame: context?.id === browsingContextId ? frame : null, frameIndex: entry?.frameIndex };
   }
 
-  projectFrameBox({ box, ...identity }) {
-    const frame = this._embeddingFrame(identity);
+  projectFrameBox({ box, scrollIntoView = true, allowHandoffRead = false, ...identity }) {
+    const { frame } = this._embeddingFrame(identity);
     if (!frame) {
       return { outcome: "stale_ref" };
     }
-    this.scrollElementIntoView(frame);
+    if (scrollIntoView && !allowHandoffRead) {
+      this.scrollElementIntoView(frame);
+    }
     const [quad] = frame.getBoxQuads({ box: "content" });
     const width = frame.clientWidth;
     const height = frame.clientHeight;
@@ -223,7 +503,7 @@ export class AgentInputSynthesizer {
   }
 
   verifyFrameHit({ x, y, ...identity }) {
-    const frame = this._embeddingFrame(identity);
+    const { frame, frameIndex } = this._embeddingFrame(identity);
     if (!frame) {
       return { outcome: "stale_ref", detail: "embedding frame changed" };
     }
@@ -237,8 +517,8 @@ export class AgentInputSynthesizer {
     // Transform a viewport point into the embedding document's coordinates.
     const px = quad.p1.x + u * (quad.p2.x - quad.p1.x) + v * (quad.p4.x - quad.p1.x);
     const py = quad.p1.y + u * (quad.p2.y - quad.p1.y) + v * (quad.p4.y - quad.p1.y);
-    const detail = this.occlusionDetail(frame, px, py);
-    return detail ? { outcome: "occluded", detail } : { outcome: "ready", x: px, y: py };
+    return this._occlusionInfo(frame, px, py, { ...identity, frameIndex }) ??
+      { outcome: "ready", x: px, y: py };
   }
 
   _mouseData({
@@ -319,8 +599,8 @@ export class AgentInputSynthesizer {
     Services.obs.removeObserver(active.observer, "file-input-picker-opening");
   }
 
-  async click({ ref = null, x = null, y = null, button = "left", click_count = 1, clickCount = click_count, modifiers = 0, verifiedStart, expectedSnapshotGen = 0 } = {}) {
-    let target = await this.prepareTarget({ ref, x, y, expectedSnapshotGen, verified: verifiedStart });
+  async click({ ref = null, x = null, y = null, button = "left", click_count = 1, clickCount = click_count, modifiers = 0, verifiedStart, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    let target = await this.prepareTarget({ ref, x, y, expectedSnapshotGen, leaseEpoch, verified: verifiedStart });
     if (target.outcome != "ready") {
       return target;
     }
@@ -333,7 +613,7 @@ export class AgentInputSynthesizer {
       if (ref) {
         // Moving the pointer can collapse a previously hovered CSS :hover menu
         // and shift the target element; re-resolve before clicking.
-        const settled = await this.prepareTarget({ ref, expectedSnapshotGen });
+        const settled = await this.prepareTarget({ ref, expectedSnapshotGen, leaseEpoch });
         if (settled.outcome != "ready") {
           return settled;
         }
@@ -360,8 +640,8 @@ export class AgentInputSynthesizer {
     }
   }
 
-  async hover({ ref = null, x = null, y = null, steps = 8, verifiedStart, expectedSnapshotGen = 0 } = {}) {
-    const target = await this.prepareTarget({ ref, x, y, expectedSnapshotGen, verified: verifiedStart });
+  async hover({ ref = null, x = null, y = null, steps = 8, verifiedStart, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    const target = await this.prepareTarget({ ref, x, y, expectedSnapshotGen, leaseEpoch, verified: verifiedStart });
     if (target.outcome != "ready") {
       return target;
     }
@@ -394,12 +674,13 @@ export class AgentInputSynthesizer {
     button = "left",
     modifiers = 0,
     expectedSnapshotGen = 0,
+    leaseEpoch = 0,
   } = {}) {
-    const from = await this.prepareTarget({ ref: from_ref, x: from_x, y: from_y, expectedSnapshotGen, verified: verifiedStart });
+    const from = await this.prepareTarget({ ref: from_ref, x: from_x, y: from_y, expectedSnapshotGen, leaseEpoch, verified: verifiedStart });
     if (from.outcome != "ready") {
       return from;
     }
-    const to = await this.prepareTarget({ ref: to_ref, x: to_x, y: to_y, expectedSnapshotGen, verified: verifiedEnd });
+    const to = await this.prepareTarget({ ref: to_ref, x: to_x, y: to_y, expectedSnapshotGen, leaseEpoch, verified: verifiedEnd });
     if (to.outcome != "ready") {
       return to;
     }
@@ -425,11 +706,11 @@ export class AgentInputSynthesizer {
     }
   }
 
-  _scrollMeasurements(ref, x, y, expectedSnapshotGen, deltaX, deltaY) {
+  _scrollMeasurements(ref, x, y, expectedSnapshotGen, deltaX, deltaY, leaseEpoch) {
     const win = this.win;
     let element = null;
     if (ref) {
-      element = this.resolveRef(ref, { expectedSnapshotGen }).element;
+      element = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch }).element;
     }
     let container = element ?? win.document.elementFromPoint(x, y);
     while (container && container != win.document.documentElement) {
@@ -451,13 +732,13 @@ export class AgentInputSynthesizer {
     return { container, read };
   }
 
-  async scroll({ ref = null, x = null, y = null, delta_x = 0, delta_y = 0, deltaX = delta_x, deltaY = delta_y, modifiers = 0, verifiedStart, expectedSnapshotGen, useViewportCenter = false } = {}) {
+  async scroll({ ref = null, x = null, y = null, delta_x = 0, delta_y = 0, deltaX = delta_x, deltaY = delta_y, modifiers = 0, verifiedStart, expectedSnapshotGen, leaseEpoch, useViewportCenter = false } = {}) {
     const win = this.win;
-    const target = await this.prepareTarget({ ref, x, y, expectedSnapshotGen, verified: verifiedStart, useViewportCenter });
+    const target = await this.prepareTarget({ ref, x, y, expectedSnapshotGen, leaseEpoch, verified: verifiedStart, useViewportCenter });
     if (target.outcome != "ready") {
       return target;
     }
-    const measurement = this._scrollMeasurements(ref, target.x, target.y, expectedSnapshotGen, deltaX, deltaY);
+    const measurement = this._scrollMeasurements(ref, target.x, target.y, expectedSnapshotGen, deltaX, deltaY, leaseEpoch);
     const before = measurement.read();
     try {
       win.windowUtils.sendWheelEvent(
@@ -534,18 +815,21 @@ export class AgentInputSynthesizer {
 
   _focusEditable(element) {
     if (!element) {
-      return { element: null, outcome: "stale_ref" };
+      return { outcome: "stale_ref" };
     }
     if (!isEditableElement(element)) {
-      return { element, outcome: "not_editable" };
+      return { outcome: "not_editable" };
     }
     try {
       element.focus({ preventScroll: true });
     } catch (ex) {
       element.focus?.();
     }
+    if (isElementInsideChallenge(deepActiveElement(this.win?.document))) {
+      return humanRequired();
+    }
     if (element.getRootNode().activeElement !== element) {
-      return { element, outcome: "focus_failed" };
+      return { outcome: "focus_failed" };
     }
     return { element, outcome: "ready" };
   }
@@ -574,6 +858,34 @@ export class AgentInputSynthesizer {
     return keyEvents;
   }
 
+  async _fillEditor(host, text, clear, sensitive) {
+    const focused = this._focusEditable(host);
+    if (focused.outcome !== "ready") {
+      return focused;
+    }
+    try {
+      const tip = this._textInputProcessor();
+      if (clear) {
+        this.clearEditableWithKeyboard(tip);
+      }
+      const lines = text.split(/\r\n?|\n/u);
+      for (const [index, line] of lines.entries()) {
+        if (index) {
+          this._dispatchKey(tip, "Enter", {}, "down");
+          this._dispatchKey(tip, "Enter", {}, "up");
+        }
+        if (line) {
+          tip.commitCompositionWith(line);
+        }
+      }
+      await this._nextFrame(this.win);
+      const matches = editorMatches(host, text, clear);
+      return { outcome: matches ? "done" : "value_mismatch", value_after: outboundValue(host, sensitive) };
+    } catch (ex) {
+      return inputFailure(host, sensitive, ex);
+    }
+  }
+
   async fill({
     ref,
     text = "",
@@ -584,12 +896,32 @@ export class AgentInputSynthesizer {
     expectedSnapshotGen = 0,
     leaseEpoch = 0,
   } = {}) {
-    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
-    if (!resolved.element) {
-      return { outcome: "stale_ref" };
+    const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch });
+    if (target.failure) {
+      return target.failure;
     }
-    const sensitive = isSensitiveField(resolved.element);
-    const element = resolved.element;
+    const { element } = target;
+    const host = editingHost(element);
+    const sensitive = isSensitiveField(element) || (host !== element && isSensitiveField(host));
+    if (disabled(element) || (host !== element && disabled(host))) {
+      return unavailable(element, ref);
+    }
+    const sequential = mode === "type" || mode === "press_sequentially" || press_sequentially;
+    text = String(text ?? "");
+    // Keep the legacy explicit plain-text setter only for non-Gecko hosts
+    // without a text input service. Structured editors always require TIP.
+    const plainSetter = mode === "setter" && host === element && !element.childElementCount &&
+      !element.matches?.(EDITORS) && !/[\r\n]/u.test(text) &&
+      !this.actor._textInputProcessorOverride && !this._tip &&
+      (typeof Cc === "undefined" || !Cc["@mozilla.org/text-input-processor;1"]);
+    if (element.isContentEditable || element.matches?.(EDITORS)) {
+      if (sequential) {
+        return this.pressSequentially({ ref, text, clear, delay_ms, expectedSnapshotGen, leaseEpoch });
+      }
+      if (!plainSetter) {
+        return this._fillEditor(host, text, clear, sensitive);
+      }
+    }
     const tag = element.localName?.toLowerCase() ?? "";
     const inputType = tag === "input" ? (element.getAttribute?.("type") ?? element.type ?? "text").toLowerCase() : "";
 
@@ -597,13 +929,12 @@ export class AgentInputSynthesizer {
     if ((tag === "input" && DIRECT_VALUE_INPUT_TYPES.has(inputType)) || mode === "setter") {
       const focused = this._focusEditable(element);
       if (focused.outcome !== "ready") {
-        return { outcome: focused.outcome };
+        return focused;
       }
-      const strValue = String(text ?? "");
-      let normalized = strValue;
+      let normalized = text;
       if (tag === "input" && DIRECT_VALUE_INPUT_TYPES.has(inputType)) {
-        if (strValue !== "" || inputType === "color" || inputType === "range") {
-          const check = validateDirectInputValue(inputType, strValue, {
+        if (text !== "" || inputType === "color" || inputType === "range") {
+          const check = validateDirectInputValue(inputType, text, {
             min: element.getAttribute?.("min"),
             max: element.getAttribute?.("max"),
           });
@@ -637,7 +968,7 @@ export class AgentInputSynthesizer {
       }
     }
 
-    if (mode === "type" || press_sequentially) {
+    if (sequential) {
       return this.pressSequentially({
         ref,
         text,
@@ -650,21 +981,21 @@ export class AgentInputSynthesizer {
 
     const focused = this._focusEditable(element);
     if (focused.outcome !== "ready") {
-      return { outcome: focused.outcome };
+      return focused;
     }
-    const expected = clear ? String(text) : expectedInsertion(element, String(text));
+    const expected = clear ? text : expectedInsertion(element, text);
     try {
       const tip = this._textInputProcessor();
       if (clear) {
         this.clearEditableWithKeyboard(tip);
       }
-      if (String(text).length) {
-        tip.commitCompositionWith(String(text));
+      if (text.length) {
+        tip.commitCompositionWith(text);
       }
       await this._nextFrame(this.win);
       const valueAfter = inputValue(element);
       return {
-        outcome: (expected == null ? valueAfter.includes(String(text)) : valueAfter === expected) ? "done" : "value_mismatch",
+        outcome: (expected == null ? valueAfter.includes(text) : valueAfter === expected) ? "done" : "value_mismatch",
         value_after: outboundValue(element, sensitive),
       };
     } catch (ex) {
@@ -680,22 +1011,21 @@ export class AgentInputSynthesizer {
     expectedSnapshotGen = 0,
     leaseEpoch = 0,
   } = {}) {
-    let element = null;
-    if (ref) {
-      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
-      if (!resolved.element) {
-        return { outcome: "stale_ref" };
-      }
-      element = resolved.element;
-    } else {
-      element = this.win?.document?.activeElement;
+    const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch }, true);
+    if (target.failure) {
+      return target.failure;
     }
-    const sensitive = isSensitiveField(element);
+    const element = editingHost(target.element);
+    if (disabled(target.element) || (element !== target.element && disabled(element))) {
+      return unavailable(element, ref);
+    }
+    const sensitive = isSensitiveField(target.element) || (element !== target.element && isSensitiveField(element));
     const focused = this._focusEditable(element);
     if (focused.outcome !== "ready") {
-      return { outcome: focused.outcome };
+      return focused;
     }
-    const chars = Array.from(String(text ?? ""));
+    const content = String(text ?? "");
+    const chars = Array.from(element.isContentEditable ? content.replace(/\r\n?/gu, "\n") : content);
     const delayMs = clamp(Math.floor(Number(delay_ms) || 0), 0, 500);
     const targetEpoch = numberOrZero(leaseEpoch || this._leaseEpoch);
     let keyEvents = 0;
@@ -707,6 +1037,9 @@ export class AgentInputSynthesizer {
       for (let i = 0; i < chars.length; i++) {
         if (!element.isConnected || (targetEpoch && this._leaseEpoch && this._leaseEpoch !== targetEpoch)) {
           return { outcome: "stale_ref", chars_typed: i, key_events: keyEvents, value_after: "" };
+        }
+        if (isElementInsideChallenge(element) || isElementInsideChallenge(deepActiveElement(this.win.document))) {
+          return humanRequired();
         }
         const rawCh = chars[i];
         const keyName = rawCh === "\n" ? "Enter" : rawCh === "\t" ? "Tab" : rawCh;
@@ -735,7 +1068,7 @@ export class AgentInputSynthesizer {
       }
       await this._nextFrame(this.win);
       return {
-        outcome: "done",
+        outcome: element.isContentEditable && !editorMatches(element, content, clear) ? "value_mismatch" : "done",
         chars_typed: chars.length,
         key_events: keyEvents,
         value_after: outboundValue(element, sensitive),
@@ -746,30 +1079,29 @@ export class AgentInputSynthesizer {
   }
 
   async insertText({ ref = null, text = "", expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
-    let element = null;
-    if (ref) {
-      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
-      if (!resolved.element) {
-        return { outcome: "stale_ref" };
-      }
-      element = resolved.element;
-    } else {
-      element = this.win?.document?.activeElement;
+    const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch }, true);
+    if (target.failure) {
+      return target.failure;
     }
-    const sensitive = isSensitiveField(element);
+    const element = editingHost(target.element);
+    if (disabled(target.element) || (element !== target.element && disabled(element))) {
+      return unavailable(element, ref);
+    }
+    const sensitive = isSensitiveField(target.element) || (element !== target.element && isSensitiveField(element));
     const focused = this._focusEditable(element);
-    if (focused.outcome != "ready") {
-      return { outcome: focused.outcome == "not_editable" ? "not_editable" : focused.outcome };
+    if (focused.outcome !== "ready") {
+      return focused;
     }
+    text = String(text ?? "");
     try {
-      const expected = expectedInsertion(element, String(text));
+      const expected = expectedInsertion(element, text);
       const tip = this._textInputProcessor();
       if (text.length) {
         tip.commitCompositionWith(text);
       }
       await this._nextFrame(this.win);
       const actual = inputValue(element);
-      const matches = expected == null ? actual.includes(String(text)) : actual === expected;
+      const matches = expected == null ? actual.includes(text) : actual === expected;
       return { outcome: matches ? "done" : "value_mismatch", value_after: outboundValue(element, sensitive) };
     } catch (ex) {
       return inputFailure(element, sensitive, ex);
@@ -778,13 +1110,16 @@ export class AgentInputSynthesizer {
 
   async pressKey({ key, modifiers = [], ref = null, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
     if (ref) {
-      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
-      if (!resolved.element) {
-        return { outcome: "stale_ref" };
+      const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch });
+      if (target.failure) {
+        return target.failure;
       }
       try {
-        resolved.element.focus({ preventScroll: true });
+        target.element.focus({ preventScroll: true });
       } catch (ex) {}
+    }
+    if (isElementInsideChallenge(deepActiveElement(this.win?.document)) || isChallengeOrigin(this.win?.document?.URL)) {
+      return humanRequired();
     }
     try {
       const tip = this._textInputProcessor();
@@ -816,27 +1151,127 @@ export class AgentInputSynthesizer {
     }
   }
 
+  async setField({
+    ref, text, value, values, label, index, checked, date, clear = true, mode = "auto",
+    press_sequentially = false, expectedSnapshotGen = 0, leaseEpoch = 0,
+  } = {}) {
+    const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch });
+    if (target.failure) {
+      return target.failure;
+    }
+    const { element } = target;
+    if (isSensitiveField(element) || (element.isContentEditable && isSensitiveField(editingHost(element)))) {
+      return sensitiveField(ref);
+    }
+    if (disabled(element)) {
+      return unavailable(element, ref);
+    }
+
+    const role = inferredRole(element);
+    const type = element.localName === "input" ? element.type : "";
+    if (["checkbox", "radio", "switch"].includes(role) || ["checkbox", "radio"].includes(type)) {
+      return this._setChecked(target, checked ?? value);
+    }
+
+    const content = String(date ?? text ?? value ?? label ?? "");
+    if (DIRECT_VALUE_INPUT_TYPES.has(type)) {
+      return this.fill({ ref, text: content, expectedSnapshotGen, leaseEpoch });
+    }
+    if (["text", "search", "tel"].includes(type) && (date != null ||
+        (/^\d{4}-\d\d-\d\d$/u.test(content) && dateFormat(element)))) {
+      return this._setDate(target, content);
+    }
+
+    if (element.localName === "select" || isCombo(element) ||
+        (!isEditableElement(element) && !element.matches?.(EDITORS))) {
+      const selection = await this._select(target, { value, values, label: label ?? text, index });
+      if (selection.outcome !== "not_a_select") {
+        return selection;
+      }
+      return { outcome: "widget_unsupported", detail: "No supported control was found for this ref." };
+    }
+    return this.fill({ ref, text: content, clear, mode, press_sequentially, expectedSnapshotGen, leaseEpoch });
+  }
+
+  async _setChecked(target, checked) {
+    const { element, ref, leaseEpoch, expectedSnapshotGen } = target;
+    const native = element.localName === "input" && ["checkbox", "radio"].includes(element.type);
+    const read = () => {
+      if (native) {
+        return element.indeterminate ? "mixed" : element.checked;
+      }
+      const state = element.getAttribute("aria-checked");
+      return state === "mixed" ? state : state === "true";
+    };
+    if (typeof checked !== "boolean") {
+      return { outcome: "invalid_params", detail: "Provide a boolean checked state." };
+    }
+    if (!checked && (inferredRole(element) === "radio" || element.type === "radio")) {
+      return { outcome: "widget_unsupported", detail: "Radio buttons cannot be unchecked directly; select another radio in the group." };
+    }
+    if (read() === checked) {
+      return { outcome: "done", changed: false, checked };
+    }
+    const click = await this.click({ ref, expectedSnapshotGen, leaseEpoch });
+    if (click.outcome !== "done") {
+      return click;
+    }
+    const after = read();
+    return { outcome: after === checked ? "done" : "value_mismatch", changed: after === checked, checked: after };
+  }
+
   async selectOption({ ref, value, label, index, values, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
-    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
-    const select = resolved.element;
-    if (!select) {
-      return { outcome: "stale_ref" };
+    const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch });
+    if (target.failure) {
+      return target.failure;
     }
-    if (select.localName?.toLowerCase() != "select") {
-      return { outcome: "not_a_select" };
+    if (isSensitiveField(target.element)) {
+      return sensitiveField(ref);
     }
-    if (select.matches(":disabled")) {
-      return { outcome: "not_interactable", detail: "select is disabled" };
+    if (disabled(target.element)) {
+      return unavailable(target.element, ref);
     }
+    return this._select(target, { value, label, index, values });
+  }
+
+  async _select(target, params) {
+    const { element, ref } = target;
+    if (element.localName === "select") {
+      return this._selectNative(element, params);
+    }
+    if (!isElementVisible(element)) {
+      return unavailable(element, ref, false);
+    }
+    // An explicit popup takes precedence over unrelated controls in a shared form.
+    if (hasComboPopup(element)) {
+      return this._selectCombo(target, params);
+    }
+    // A portaled list may not exist until the first click. Only look for
+    // directly linked or contained selects when the trigger declares a popup.
+    const declaresPopup = ["listbox", "menu"].includes(element.getAttribute("aria-haspopup"));
+    const select = linkedControl(element, "select", declaresPopup ? 0 : 3);
+    if (select && hiddenSelect(select)) {
+      if (isElementInsideChallenge(select)) {
+        return humanRequired();
+      }
+      if (disabled(select)) {
+        return unavailable(select, this._mint(select, target));
+      }
+      return this._selectNative(select, params);
+    }
+    return isCombo(element) ? this._selectCombo(target, params) : { outcome: "not_a_select" };
+  }
+
+  async _selectNative(select, { value, label, index, values }) {
     const requested = new Set(Array.isArray(values) ? values.map(String) : []);
     if (value !== undefined) {
       requested.add(String(value));
     }
     const options = Array.from(select.options);
-    const matches = options.filter((option, i) => !option.matches(":disabled") &&
+    const matches = options.filter((option, i) => !disabled(option) &&
       (requested.has(option.value) || i === index || (label !== undefined && option.label === label)));
     if (!matches.length && !(select.multiple && Array.isArray(values) && !values.length)) {
-      return { outcome: "no_matching_option", selected_values: Array.from(select.selectedOptions, option => option.value) };
+      return { outcome: "no_matching_option", selected_values: Array.from(select.selectedOptions ?? [], option => option.value) };
     }
     if (select.multiple) {
       for (const option of options) {
@@ -848,10 +1283,285 @@ export class AgentInputSynthesizer {
     const win = this.win;
     select.dispatchEvent(new win.Event("input", { bubbles: true, cancelable: false, composed: true }));
     select.dispatchEvent(new win.Event("change", { bubbles: true, cancelable: false, composed: true }));
+    await this._nextFrame(win);
+    const selected = Array.from(select.selectedOptions ?? []);
+    const wanted = select.multiple ? matches : matches.slice(0, 1);
+    const committed = selected.length === wanted.length && wanted.every((option, i) => selected[i] === option);
     return {
-      outcome: "done",
-      selected_values: Array.from(select.selectedOptions ?? []).map((option) => option.value),
+      outcome: committed ? "done" : "value_mismatch",
+      selected_values: selected.map(option => option.value),
     };
+  }
+
+  // Account for portals and IDs that are only assigned while the popup is open.
+  async _openPopup(target, selector) {
+    const { element, ref, expectedSnapshotGen, leaseEpoch } = target;
+    const stale = () => !element.isConnected || (leaseEpoch && this._leaseEpoch !== leaseEpoch);
+    if (stale()) {
+      return { failure: { outcome: "stale_ref" } };
+    }
+    const roots = new Set([element.getRootNode(), element.ownerDocument]);
+    const visible = () => Array.from(roots).flatMap(root => Array.from(root?.querySelectorAll?.(selector) ?? []))
+      .filter(node => node.isConnected && isElementVisible(node));
+    const before = new Set(visible());
+    const alreadyExpanded = element.getAttribute("aria-expanded") === "true";
+    // A failed match leaves the menu open. Remember which portal this trigger
+    // opened so a retry cannot close it or pick an unrelated pre-existing menu.
+    const previous = this._popupByTrigger.get(element)?.deref();
+    const find = () => {
+      const linked = relatedElements(element, ["aria-controls", "aria-owns"]);
+      let hasLinkedPopup = false;
+      for (const node of linked) {
+        const popup = node.matches(selector) ? node : node.querySelector(selector);
+        if (popup) {
+          hasLinkedPopup = true;
+        }
+        if (popup?.isConnected && isElementVisible(popup)) {
+          return popup;
+        }
+      }
+      const current = visible();
+      const opened = current.filter(node => !before.has(node));
+      if (!opened.length && current.includes(previous)) {
+        return previous;
+      }
+      if (!opened.length && !hasLinkedPopup && alreadyExpanded && current.length === 1) {
+        return current[0];
+      }
+      return opened.length === 1 ? opened[0] : null;
+    };
+    let popup = find();
+    if (!popup) {
+      const click = await this.click({ ref, expectedSnapshotGen, leaseEpoch });
+      if (stale()) {
+        return { failure: { outcome: "stale_ref" } };
+      }
+      if (click.outcome !== "done") {
+        return { failure: click };
+      }
+      popup = find();
+    }
+    const deadline = Date.now() + 800;
+    while (!popup && Date.now() < deadline) {
+      await new Promise(resolve => this._setTimer(resolve, Math.min(40, deadline - Date.now())));
+      if (stale()) {
+        return { failure: { outcome: "stale_ref" } };
+      }
+      popup = find();
+    }
+    if (!popup) {
+      return { failure: { outcome: "widget_unsupported", detail: "No associated popup became visible." } };
+    }
+    if (isElementInsideChallenge(popup)) {
+      return { failure: humanRequired() };
+    }
+    this._popupByTrigger.set(element, new WeakRef(popup));
+    return { popup, find };
+  }
+
+  async _selectCombo(target, { label, value, values, index }) {
+    const { element, ref, expectedSnapshotGen, leaseEpoch } = target;
+    if (values && values.length !== 1) {
+      return { outcome: "widget_unsupported", detail: "Choose one custom option per action." };
+    }
+    const query = compactText(label ?? value ?? values?.[0], Infinity);
+    if (!query && !Number.isInteger(index)) {
+      return { outcome: "invalid_params", detail: "Provide an option label, value, or index." };
+    }
+    const opened = await this._openPopup(target, COMBO_POPUP);
+    if (opened.failure) {
+      return opened.failure;
+    }
+    let { popup } = opened;
+    const search = [element, ...element.querySelectorAll("input"), ...popup.querySelectorAll("input")]
+      .find(el => isEditableElement(el) && isElementVisible(el) && !disabled(el));
+    if (search && query) {
+      if (isElementInsideChallenge(search)) {
+        return humanRequired();
+      }
+      if (isSensitiveField(search)) {
+        return sensitiveField(ref);
+      }
+      const filtered = await this.fill({
+        ref: search === element ? ref : this._mint(search, target), text: query, expectedSnapshotGen, leaseEpoch,
+      });
+      if (filtered.outcome !== "done") {
+        return filtered;
+      }
+      popup = opened.find() ?? popup;
+      this._popupByTrigger.set(element, new WeakRef(popup));
+    }
+    const options = Array.from(popup.querySelectorAll("[role='option'], [role='menuitem']"))
+      .filter(el => isElementVisible(el) && !disabled(el));
+    const names = options.map(el => accessibleName(el) || compactText(el.innerText ?? el.textContent));
+    const needle = query.toLowerCase();
+    let matches = [];
+    if (Number.isInteger(index)) {
+      if (options[index]) {
+        matches = [index];
+      }
+    } else {
+      const folded = names.map(name => name.toLowerCase());
+      for (const test of [name => name === needle, name => name.startsWith(needle), name => name.includes(needle)]) {
+        matches = folded.flatMap((name, i) => test(name) ? [i] : []);
+        if (matches.length) {
+          break;
+        }
+      }
+    }
+    if (!matches.length) {
+      return { outcome: "option_not_found", detail: "No enabled option matched.", available: names.slice(0, 10) };
+    }
+    if (matches.length > 1) {
+      return { outcome: "ambiguous_option", detail: "Multiple options matched equally well.", candidates: matches.slice(0, 10).map(i => names[i]) };
+    }
+    const option = options[matches[0]];
+    const name = names[matches[0]];
+    const active = () => [element, search].some(node => option.id &&
+      node?.getAttribute("aria-activedescendant") === option.id);
+    const display = () => {
+      const parts = [element.innerText ?? element.textContent, element.getAttribute("aria-valuetext")];
+      if (search === element) {
+        // React-Select renders its chosen label outside the filter input.
+        parts.push(element.parentElement?.innerText, element.parentElement?.parentElement?.innerText);
+      }
+      return parts.map(part => displaysOption(part, name));
+    };
+    const before = { value: element.value, active: active(), display: display() };
+    // Moving the pointer over an option can highlight it before mousedown.
+    // A native change during mousedown can also be a blur of the filter.
+    let pressing = false;
+    let changed = false;
+    const onDown = () => {
+      before.active = active();
+      pressing = true;
+    };
+    const onUp = () => { pressing = false; };
+    const onChange = event => {
+      if (!pressing || !event.isTrusted) {
+        changed = true;
+      }
+    };
+    let result;
+    try {
+      option.addEventListener?.("mousedown", onDown, true);
+      option.addEventListener?.("mouseup", onUp, true);
+      search?.addEventListener?.("change", onChange, true);
+      const optionRef = this._mint(option, target);
+      if (!optionRef) {
+        return { outcome: "stale_ref" };
+      }
+      result = await this.click({ ref: optionRef, expectedSnapshotGen, leaseEpoch });
+    } finally {
+      option.removeEventListener?.("mousedown", onDown, true);
+      option.removeEventListener?.("mouseup", onUp, true);
+      search?.removeEventListener?.("change", onChange, true);
+    }
+    if (result.outcome !== "done") {
+      return result;
+    }
+    // Blurring an input can close the popup without committing its filter.
+    const valueMatches = (search !== element || before.value !== element.value) &&
+      displaysOption(element.value, name);
+    const activeCommit = !before.active && active() &&
+      (!search || !popup.isConnected || !isElementVisible(popup));
+    const committed = option.getAttribute("aria-selected") === "true" ||
+      activeCommit || valueMatches || (changed && displaysOption(search?.value, name)) ||
+      display().some((matches, i) => matches && (search !== element || !before.display[i]));
+    return { outcome: committed ? "done" : "value_mismatch", selected_values: committed ? [name] : [] };
+  }
+
+  async _setDate(target, content) {
+    const { element, ref, expectedSnapshotGen, leaseEpoch } = target;
+    const check = validateDirectInputValue("date", content);
+    if (!check.ok) {
+      return { outcome: "invalid_format", detail: check.detail, expected: check.expected };
+    }
+    const iso = check.normalized;
+    const format = dateFormat(element);
+    if (element.readOnly || element.getAttribute("aria-readonly") === "true") {
+      return this._pickCalendarDate(target, iso, format);
+    }
+    const text = formatDate(iso, format);
+    const filled = await this.fill({ ref, text, expectedSnapshotGen, leaseEpoch });
+    const matchesDate = () => element.value === text || calendarDate(element.value, format) === iso;
+    if (filled.outcome !== "done" && !(filled.outcome === "value_mismatch" && matchesDate())) {
+      return filled;
+    }
+    const escape = await this.pressKey({ ref, key: "Escape", expectedSnapshotGen, leaseEpoch });
+    if (escape.outcome !== "done") {
+      return escape;
+    }
+    element.blur();
+    await this._nextFrame(this.win);
+    return { outcome: matchesDate() ? "done" : "value_mismatch", value_after: outboundValue(element) };
+  }
+
+  async _pickCalendarDate(target, iso, format) {
+    const opened = await this._openPopup(target, "[role='grid']");
+    if (opened.failure) {
+      return opened.failure;
+    }
+    const { element, expectedSnapshotGen, leaseEpoch } = target;
+    const click = node => {
+      const nodeRef = this._mint(node, target);
+      return nodeRef
+        ? this.click({ ref: nodeRef, expectedSnapshotGen, leaseEpoch })
+        : Promise.resolve({ outcome: "stale_ref" });
+    };
+    for (let moves = 0; moves <= 24; moves++) {
+      const grid = opened.find() ?? (opened.popup.isConnected && isElementVisible(opened.popup) ? opened.popup : null);
+      if (!grid) {
+        break;
+      }
+      if (isElementInsideChallenge(grid)) {
+        return humanRequired();
+      }
+      const cells = Array.from(grid.querySelectorAll("[data-date], [aria-label]"))
+        .filter(isElementVisible)
+        .map(node => ({ node, date: calendarDate(node.getAttribute("data-date"), format) ??
+          calendarDate(node.getAttribute("aria-label"), format) }))
+        .filter(cell => cell.date);
+      const match = cells.find(cell => cell.date === iso && !disabled(cell.node));
+      if (match) {
+        const result = await click(match.node);
+        if (result.outcome !== "done") {
+          return result;
+        }
+        const committed = calendarDate(element.value, format) === iso ||
+          match.node.getAttribute("aria-selected") === "true";
+        return { outcome: committed ? "done" : "value_mismatch", value_after: outboundValue(element) };
+      }
+      if (!cells.length || moves === 24) {
+        break;
+      }
+      const month = cells[Math.floor(cells.length / 2)].date.slice(0, 7);
+      if (iso.startsWith(month)) {
+        break;
+      }
+      const direction = iso < month ? /\bprev(?:ious)?\b/iu : /\bnext\b/iu;
+      const findNavigation = container => Array.from(container.querySelectorAll(BUTTONS)).find(button => {
+        const name = accessibleName(button);
+        return direction.test(name) && !/\byear\b/iu.test(name) && isElementVisible(button) && !disabled(button);
+      });
+      let container = grid;
+      let nav = findNavigation(container);
+      for (let depth = 0; !nav && depth < 3 && container.parentElement; depth++) {
+        if (container.matches(DIALOG) || container.parentElement.matches(FIELD_BOUNDARY)) {
+          break;
+        }
+        container = container.parentElement;
+        nav = findNavigation(container);
+      }
+      if (!nav) {
+        break;
+      }
+      const result = await click(nav);
+      if (result.outcome !== "done") {
+        return result;
+      }
+    }
+    return { outcome: "option_not_found", detail: "No enabled cell for the requested date was found within 24 months." };
   }
 
   _verifiedFileList(fileList) {
@@ -892,12 +1602,49 @@ export class AgentInputSynthesizer {
     }));
   }
 
-  async directUpload({ ref, assets = [], drop = false, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
-    const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
-    const target = resolved.element;
-    if (!target) {
-      return { outcome: "stale_ref" };
+  _uploadTarget(ref, identity, drop) {
+    const target = this._actionTarget(ref, identity);
+    if (target.failure) {
+      return target;
     }
+    if (disabled(target.element)) {
+      return { failure: unavailable(target.element, ref) };
+    }
+    if (drop || fileInput(target.element)) {
+      return target;
+    }
+    const input = isElementVisible(target.element) && linkedControl(target.element, "input[type='file']", 4);
+    if (!input) {
+      return { failure: {
+        outcome: "not_file_input",
+        detail: "No file input is linked to the target.",
+        hint: "Target a <input type=file> ref, its linked upload button, or pass drop: true for a dropzone.",
+        try: [{ action: "upload_file", ref, drop: true }],
+      } };
+    }
+    if (isElementInsideChallenge(input)) {
+      return { failure: humanRequired() };
+    }
+    const inputRef = this._mint(input, target);
+    if (disabled(input)) {
+      return { failure: unavailable(input, inputRef) };
+    }
+    return { element: input, ref: inputRef };
+  }
+
+  resolveUploadTarget({ ref, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    const target = this._uploadTarget(ref, { expectedSnapshotGen, leaseEpoch }, false);
+    return target.failure ?? {
+      outcome: "ready", target_ref: target.ref, is_file_input: true, multiple: !!target.element.multiple,
+    };
+  }
+
+  async directUpload({ ref, assets = [], drop = false, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+    const resolved = this._uploadTarget(ref, { expectedSnapshotGen, leaseEpoch }, drop);
+    if (resolved.failure) {
+      return resolved.failure;
+    }
+    const target = resolved.element;
     const win = this.win;
     const toContentBytes = rawBytes => {
       const src = rawBytes instanceof Uint8Array
@@ -960,9 +1707,6 @@ export class AgentInputSynthesizer {
         return { outcome: "input_failed", detail: ex?.message ?? String(ex) };
       }
     }
-    if (!fileInput(target)) {
-      return { outcome: "not_file_input" };
-    }
     if (typeof target.mozSetFileArray != "function") {
       return { outcome: "unsupported", detail: "mozSetFileArray is unavailable" };
     }
@@ -982,6 +1726,7 @@ export class AgentInputSynthesizer {
       target.dispatchEvent(new win.Event("change", { bubbles: true, cancelable: false, composed: true }));
       return {
         outcome: "done",
+        target_ref: resolved.ref,
         files: this._uploadResultFiles(verified),
       };
     } catch (ex) {

@@ -68,17 +68,18 @@ export function compactText(value, max = MAX_TEXT_LENGTH) {
 }
 
 export function explicitRole(element) {
-  const role = element.getAttribute?.("role")?.trim().toLowerCase();
+  const role = element?.getAttribute?.("role")?.trim().toLowerCase();
   return role ? role.split(/\s+/u)[0] : "";
 }
 
 export function inferredRole(element) {
+  if (!element) return "generic";
   const explicit = explicitRole(element);
   if (explicit) {
     return explicit;
   }
   const tag = element.localName?.toLowerCase() ?? "";
-  if (tag == "a" && element.hasAttribute("href")) {
+  if (tag == "a" && element.hasAttribute?.("href")) {
     return "link";
   }
   if (tag == "button") {
@@ -106,7 +107,7 @@ export function inferredRole(element) {
     return "frame";
   }
   if (tag == "input") {
-    const type = (element.getAttribute("type") ?? "text").toLowerCase();
+    const type = (element.getAttribute?.("type") ?? element.type ?? "text").toLowerCase();
     return {
       button: "button",
       checkbox: "checkbox",
@@ -152,8 +153,21 @@ export function inferredRole(element) {
   return "generic";
 }
 
+export function referencedElement(element, id) {
+  try {
+    const target = element.getRootNode?.()?.getElementById?.(id);
+    if (target) return target;
+  } catch {}
+  try {
+    return element.ownerDocument?.getElementById?.(id);
+  } catch {
+    return null;
+  }
+}
+
 export function labelsFor(element) {
   const labels = [];
+  if (!element) return labels;
   try {
     if (element.labels) {
       for (const label of element.labels) {
@@ -163,8 +177,7 @@ export function labelsFor(element) {
     const aria = element.getAttribute?.("aria-labelledby");
     if (aria) {
       for (const id of aria.split(/\s+/u)) {
-        const root = element.getRootNode();
-        const target = root?.getElementById?.(id) ?? element.ownerDocument?.getElementById?.(id);
+        const target = referencedElement(element, id);
         if (target) {
           labels.push(target.innerText ?? target.textContent ?? "");
         }
@@ -175,6 +188,7 @@ export function labelsFor(element) {
 }
 
 export function accessibleName(element) {
+  if (!element) return "";
   // Use Gecko's computed name where the accessibility tree is available.
   try {
     const accessible = Services.appinfo.accessibilityEnabled && Cc["@mozilla.org/accessibilityService;1"]
@@ -198,7 +212,7 @@ export function accessibleName(element) {
   }
   const tag = element.localName?.toLowerCase() ?? "";
   if (!sensitiveKindFor(element) && (["button", "a", "summary", "option"].includes(tag) || explicitRole(element))) {
-    return compactText(safeVisibleText(element, 120), 120);
+    return compactText(safeVisibleText(element, 120, { maxNodes: 160 }), 120);
   }
   return "";
 }
@@ -227,10 +241,10 @@ export function readableMarkdown(root, refs, limit) {
     let descend = false;
     if (node.nodeType === 3) {
       append(node.data.replace(/\s+/gu, " "));
-    } else if (node.nodeType === 1 && !node.matches?.("script,style,template,noscript,head") &&
+    } else if (node.nodeType === 1 && !safeMatches(node, "script,style,template,noscript,head") &&
                !hidesSubtree(node, safeComputedStyle(node))) {
       const tag = node.localName;
-      if (node.matches?.("h1,h2,h3,h4,h5,h6,p,li,br,div,section,tr")) {
+      if (safeMatches(node, "h1,h2,h3,h4,h5,h6,p,li,br,div,section,tr")) {
         newline();
       }
       if (/^h[1-6]$/u.test(tag)) {
@@ -241,12 +255,12 @@ export function readableMarkdown(root, refs, limit) {
         append(" | ");
       }
       const ref = refs.get(node);
-      if (node.matches?.("a[href]")) {
+      if (safeMatches(node, "a[href]")) {
         if (isElementVisible(node)) {
           const text = compactText(safeVisibleText(node, limit) || accessibleName(node), limit);
           append(`[${text}](${node.href})${ref ? " " + ref : ""}`);
         }
-      } else if (node.matches?.("button,input,textarea,select") || (node.isContentEditable && isSensitiveField(node))) {
+      } else if (safeMatches(node, "button,input,textarea,select") || (node.isContentEditable && isSensitiveField(node))) {
         if (isElementVisible(node)) {
           append(`[${inferredRole(node)} ${accessibleName(node)}]${ref ? " " + ref : ""}`);
         }
@@ -260,7 +274,7 @@ export function readableMarkdown(root, refs, limit) {
     }
     while (node !== root && !node.nextSibling) {
       node = node.parentNode;
-      if (node.matches?.("p,li,div,section,h1,h2,h3,h4,h5,h6,tr")) {
+      if (safeMatches(node, "p,li,div,section,h1,h2,h3,h4,h5,h6,tr")) {
         newline();
       }
     }
@@ -287,8 +301,18 @@ export function elementBox(element) {
   }
 }
 
-export function hidesSubtree(element, style) {
-  return Boolean(element?.matches?.("[hidden], [aria-hidden='true'], [inert]")) || style?.display === "none";
+export function safeMatches(element, selector) {
+  try {
+    return !!element?.matches?.(selector);
+  } catch {
+    return false;
+  }
+}
+
+export function hidesSubtree(element, style, { includeInert = false } = {}) {
+  const selector = includeInert ? "[hidden], [aria-hidden='true']" : "[hidden], [aria-hidden='true'], [inert]";
+  return safeMatches(element, selector) || style?.display === "none" ||
+    !!element?.hidden || element?.getAttribute?.("aria-hidden") === "true" || (!includeInert && !!element?.inert);
 }
 
 export function hasVisibleBox(style, box) {
@@ -296,10 +320,11 @@ export function hasVisibleBox(style, box) {
     box.width > 0 && box.height > 0;
 }
 
-export function isElementVisible(element) {
+export function isElementVisible(element, { includeInert = false } = {}) {
+  if (!element) return false;
   const hasView = Boolean(element?.ownerDocument?.defaultView);
   for (let node = element; node; node = node.parentElement ?? node.getRootNode?.()?.host) {
-    if (hidesSubtree(node, safeComputedStyle(node))) {
+    if (hidesSubtree(node, safeComputedStyle(node), { includeInert })) {
       return false;
     }
   }
@@ -322,7 +347,7 @@ export function isEditableElement(element) {
   if (tag != "input") {
     return false;
   }
-  const type = (element.getAttribute("type") ?? "text").toLowerCase();
+  const type = (element.getAttribute?.("type") ?? element.type ?? "text").toLowerCase();
   return !element.disabled && !element.readOnly && [
     "color",
     "date",
@@ -342,20 +367,115 @@ export function isEditableElement(element) {
 }
 
 export function isInteractiveElement(element) {
-  if (!element || element.disabled) {
-    return false;
-  }
+  return !!element && !element.disabled && hasInteractiveSemantics(element);
+}
+
+export function isControlCandidate(element) {
+  return !!element && (hasInteractiveSemantics(element) || explicitRole(element) === "listbox");
+}
+
+function hasInteractiveSemantics(element) {
   const tag = element.localName?.toLowerCase() ?? "";
   const role = inferredRole(element);
   return (
-    (tag == "a" && element.hasAttribute("href")) ||
+    (tag == "a" && element.hasAttribute?.("href")) ||
     ["button", "select", "textarea", "summary", "option"].includes(tag) ||
     tag == "input" ||
     element.isContentEditable ||
-    element.hasAttribute("onclick") ||
-    element.hasAttribute("tabindex") ||
+    element.hasAttribute?.("onclick") ||
+    element.hasAttribute?.("tabindex") ||
     ["button", "checkbox", "combobox", "link", "menuitem", "option", "radio", "slider", "spinbutton", "switch", "tab", "textbox"].includes(role)
   );
+}
+
+export function isEffectivelyDisabled(element) {
+  if (element?.disabled || safeMatches(element, ":disabled") ||
+      element?.getAttribute?.("aria-disabled") === "true") {
+    return true;
+  }
+  for (let node = element; node; node = node.parentElement ?? node.getRootNode?.()?.host) {
+    if (node.inert || node.hasAttribute?.("inert")) return true;
+  }
+  return false;
+}
+
+function ariaState(element, attr) {
+  const value = element?.getAttribute?.(attr);
+  if (value === "mixed") return value;
+  if (value === "true" || value === "false") return value === "true";
+  return undefined;
+}
+
+export function ariaCheckedState(element) {
+  if (element?.indeterminate) return "mixed";
+  const state = ariaState(element, "aria-checked");
+  if (state !== undefined) return state;
+  if (element?.localName === "input" && ["checkbox", "radio"].includes((element.type || element.getAttribute?.("type"))?.toLowerCase())) {
+    return !!element.checked;
+  }
+  return undefined;
+}
+
+export function ariaPressedState(element) {
+  return ariaState(element, "aria-pressed");
+}
+
+export function hasInvalidMarker(element) {
+  return element?.getAttribute?.("aria-invalid") === "true" || safeMatches(element, ":user-invalid");
+}
+
+export function isFieldInvalid(element) {
+  return hasInvalidMarker(element) || element?.validity?.valid === false;
+}
+
+function referencedText(element, attr, max) {
+  const ids = element?.getAttribute?.(attr)?.trim();
+  if (!ids) return "";
+  const parts = [];
+  for (const id of ids.split(/\s+/u, 8)) {
+    const target = referencedElement(element, id);
+    if (target) parts.push(safeVisibleText(target, max, { includeHidden: true, maxNodes: 64 }));
+  }
+  return compactText(parts.join(" "), max);
+}
+
+export function describedByText(element, max = 120) {
+  return referencedText(element, "aria-describedby", max);
+}
+
+export function errorMessageText(element, max = 160) {
+  return referencedText(element, "aria-errormessage", max);
+}
+
+export function passiveValidationMessage(element) {
+  return errorMessageText(element) || compactText(element?.validationMessage);
+}
+
+export function imagePreviewMeta(element) {
+  if (!element) return null;
+  const box = elementBox(element);
+  const src = element.currentSrc || element.src || element.getAttribute?.("src") || "";
+  const naturalWidth = numberOrZero(element.naturalWidth);
+  return {
+    alt: compactText(element.alt ?? element.getAttribute?.("alt")),
+    natural_width: naturalWidth,
+    natural_height: numberOrZero(element.naturalHeight),
+    width: numberOrZero(element.width ?? box.width),
+    height: numberOrZero(element.height ?? box.height),
+    complete: !!element.complete,
+    broken: !!element.complete && !naturalWidth,
+    src_scheme: /^[a-z][a-z0-9+.-]*:/iu.exec(src)?.[0].toLowerCase() ?? "",
+  };
+}
+
+export function classifyControlWidget(element) {
+  if (!element) return "native";
+  if (fileInput(element)) return "file";
+  if (element.localName === "select") return "native";
+  if (explicitRole(element) === "combobox" || explicitRole(element) === "listbox") return "aria_combobox";
+  if (element.isContentEditable) return "richtext";
+  if (["date", "datetime-local", "time", "month", "week"].includes(String(element.type ?? element.getAttribute?.("type") ?? "").toLowerCase())) return "date_picker";
+  return "native";
 }
 
 export function describeElement(element) {
@@ -477,14 +597,14 @@ export function isSensitiveField(element) {
   return Boolean(sensitiveKindFor(element));
 }
 
-export function safeVisibleText(root, maxChars = 65536, { includeHidden = false } = {}) {
+export function safeVisibleText(root, maxChars = 65536, { includeHidden = false, maxNodes = Infinity } = {}) {
   if (!root || root.nodeType !== 1 || isSensitiveField(root)) {
     return "";
   }
   const chunks = [];
   let len = 0;
   const walk = node => {
-    if (!node || len >= maxChars) {
+    if (!node || len >= maxChars || maxNodes-- <= 0) {
       return;
     }
     if (node.nodeType === 3) {
@@ -500,7 +620,7 @@ export function safeVisibleText(root, maxChars = 65536, { includeHidden = false 
       return;
     }
     const tag = node.localName?.toLowerCase() ?? "";
-    if (["script", "style", "noscript", "template", "head", "textarea", "input", "select"].includes(tag)) {
+    if (["script", "style", "noscript", "template", "head", "svg", "textarea", "input", "select"].includes(tag)) {
       return;
     }
     if (isSensitiveField(node)) {
@@ -509,24 +629,24 @@ export function safeVisibleText(root, maxChars = 65536, { includeHidden = false 
     if (!includeHidden) {
       try {
         const style = safeComputedStyle(node);
-        if (hidesSubtree(node, style)) {
+        if (hidesSubtree(node, style, { includeInert: true })) {
           return;
         }
       } catch {}
     }
     const kids = node.childNodes?.length
-      ? Array.from(node.childNodes)
-      : (node.children?.length ? Array.from(node.children) : (node.firstChild ? [node.firstChild] : []));
+      ? node.childNodes
+      : (node.children?.length ? node.children : (node.firstChild ? [node.firstChild] : []));
     for (const child of kids) {
       walk(child);
-      if (len >= maxChars) {
+      if (len >= maxChars || maxNodes <= 0) {
         return;
       }
     }
     if (node.shadowRoot?.mode === "open") {
-      for (const sc of Array.from(node.shadowRoot.children ?? [])) {
+      for (const sc of node.shadowRoot.childNodes ?? node.shadowRoot.children ?? []) {
         walk(sc);
-        if (len >= maxChars) {
+        if (len >= maxChars || maxNodes <= 0) {
           return;
         }
       }
@@ -631,5 +751,5 @@ export function expectedInsertion(element, text) {
 
 export function fileInput(element) {
   return element?.localName?.toLowerCase() == "input" &&
-    (element.getAttribute("type") ?? "").toLowerCase() == "file";
+    (element.getAttribute?.("type") ?? element.type ?? "").toLowerCase() == "file";
 }

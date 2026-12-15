@@ -97,6 +97,12 @@ export class BrandAgentChild extends JSWindowActorChild {
     this._ensureConsoleCapture();
     switch (message.name) {
       case "BrandAgent:CaptureSnapshot": return this.captureSnapshot(args);
+      case "BrandAgent:CollectObserveSignals": return this.collectObserveSignals(args);
+      case "BrandAgent:ArmEffects": return this.armEffects(args);
+      case "BrandAgent:CollectEffects": return this.collectEffects(args);
+      case "BrandAgent:DisarmEffects": return this.disarmEffects();
+      case "BrandAgent:SetField": return this.inputSynthesizer.setField(args);
+      case "BrandAgent:ResolveUploadTarget": return this.inputSynthesizer.resolveUploadTarget(args);
       case "BrandAgent:ExtractPage": return this.extractPage(args);
       case "BrandAgent:CancelFetch": return this.cancelFetch(args);
       case "BrandAgent:FetchPage": return this.fetchPage(args);
@@ -140,6 +146,10 @@ export class BrandAgentChild extends JSWindowActorChild {
   _walkElements(...args) { return this.domSnapshotAndExtract._walkElements(...args); }
   _serializeElement(...args) { return this.domSnapshotAndExtract._serializeElement(...args); }
   captureSnapshot(args) { return this.domSnapshotAndExtract.captureSnapshot(args); }
+  collectObserveSignals(args) { return this.domSnapshotAndExtract.collectObserveSignals(args); }
+  armEffects(args) { return this.domSnapshotAndExtract.armEffects(args); }
+  collectEffects(args) { return this.domSnapshotAndExtract.collectEffects(args); }
+  disarmEffects() { return this._domSnapshotAndExtract?.disarmEffects() ?? { outcome: "done" }; }
   extractPage(args) { return this.domSnapshotAndExtract.extractPage(args); }
   fetchPage(args) { return this.domSnapshotAndExtract.fetchPage(args); }
   cancelFetch(args) { return this.domSnapshotAndExtract.cancelFetch(args); }
@@ -189,6 +199,7 @@ export class BrandAgentChild extends JSWindowActorChild {
   fillSecretValue(args) { return this.evalAndSecrets.fillSecretValue(args); }
 
   didDestroy() {
+    try { this.disarmEffects(); } catch {}
     try { this._domSnapshotAndExtract?.abortAllFetches(); } catch {}
     try { this._inputSynthesizer?.dispose(); } catch {}
     try { this._consoleObserver?.dispose(); } catch {}
