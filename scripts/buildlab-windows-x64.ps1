@@ -16,6 +16,21 @@ function Invoke-Checked {
     }
 }
 
+function Invoke-QuietCapture {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = ((& $FilePath @Arguments 2>$null) | Out-String).Trim()
+        return @{ ExitCode = $LASTEXITCODE; Output = $out }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Remove-LongPathTree {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -56,8 +71,8 @@ function Save-FileToCache {
     $dest = Join-Path $CacheDir $name
     if (Test-Path -LiteralPath $dest -PathType Leaf) {
         if ($PythonExe) {
-            $same = ((& $PythonExe -c 'import os, sys; print(int(os.path.samefile(sys.argv[1], sys.argv[2])))' $Source $dest 2>$null) | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $same -eq '1') { return }
+            $sameRes = Invoke-QuietCapture $PythonExe @('-c', 'import os, sys; print(int(os.path.samefile(sys.argv[1], sys.argv[2])))', $Source, $dest)
+            if ($sameRes.ExitCode -eq 0 -and $sameRes.Output -eq '1') { return }
         } else {
             $srcHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
             $dstHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
@@ -77,9 +92,7 @@ function Save-FileToCache {
 function Stop-SccacheServer {
     param([string]$SccacheExe)
     if (-not $SccacheExe -or -not (Test-Path -LiteralPath $SccacheExe -PathType Leaf)) { return }
-    try {
-        & $SccacheExe --stop-server *> $null
-    } catch { }
+    $null = Invoke-QuietCapture $SccacheExe @('--stop-server')
     $global:LASTEXITCODE = 0
 }
 
@@ -256,8 +269,8 @@ $env:MSYS2_PATH_TYPE = 'inherit'
 $Py312 = $null
 $MbPython = Join-Path $MozillaBuildDir 'python3\python.exe'
 if (Test-Path -LiteralPath $MbPython -PathType Leaf) {
-    $ver = ((& $MbPython -c 'import sys; print(sys.version_info[0], sys.version_info[1], sep=chr(46))') | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and $ver -eq '3.12') {
+    $verRes = Invoke-QuietCapture $MbPython @('-c', 'import sys; print(sys.version_info[0], sys.version_info[1], sep=chr(46))')
+    if ($verRes.ExitCode -eq 0 -and $verRes.Output -eq '3.12') {
         $Py312 = $MbPython
     }
 }
@@ -285,13 +298,14 @@ if (-not $Py312) {
         [IO.File]::WriteAllText($UvReady, 'ok')
         $UvExe = (Get-ChildItem -LiteralPath $UvDir -Recurse -Filter 'uv.exe' -File | Select-Object -First 1).FullName
     }
-    $cachedPy = ((& $UvExe python find --managed-python 3.12 2>$null) | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and $cachedPy -and (Test-Path -LiteralPath $cachedPy -PathType Leaf)) {
-        $Py312 = $cachedPy
+    $cachedPyRes = Invoke-QuietCapture $UvExe @('python', 'find', '--managed-python', '3.12')
+    if ($cachedPyRes.ExitCode -eq 0 -and $cachedPyRes.Output -and (Test-Path -LiteralPath $cachedPyRes.Output -PathType Leaf)) {
+        $Py312 = $cachedPyRes.Output
     } else {
         Invoke-Checked $UvExe @('python', 'install', '3.12')
-        $Py312 = ((& $UvExe python find --managed-python 3.12) | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $Py312) {
+        $pyRes = Invoke-QuietCapture $UvExe @('python', 'find', '--managed-python', '3.12')
+        $Py312 = $pyRes.Output
+        if ($pyRes.ExitCode -ne 0 -or -not $Py312) {
             throw 'Failed to resolve uv managed Python 3.12'
         }
     }
@@ -636,8 +650,8 @@ $env:PATH = (($extraPaths -join ';') + ';' + $env:PATH)
 $CbindgenExe = Join-Path $env:CARGO_HOME 'bin\cbindgen.exe'
 $cbindgenOk = $false
 if (Test-Path -LiteralPath $CbindgenExe -PathType Leaf) {
-    $cbOut = ((& $CbindgenExe --version 2>$null) | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and $cbOut -match 'cbindgen\s+(\d+)\.(\d+)\.(\d+)') {
+    $cbRes = Invoke-QuietCapture $CbindgenExe @('--version')
+    if ($cbRes.ExitCode -eq 0 -and $cbRes.Output -match 'cbindgen\s+(\d+)\.(\d+)\.(\d+)') {
         $cbVer = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
         if ($cbVer -ge [version]'0.29.4') {
             $cbindgenOk = $true
@@ -744,7 +758,7 @@ if ($UseCache -and $SccacheExe) {
     $env:SCCACHE_VERBOSE_STATS = '1'
     Stop-SccacheServer -SccacheExe $SccacheExe
     Invoke-Checked $SccacheExe @('--start-server')
-    & $SccacheExe --zero-stats *> $null
+    $null = Invoke-QuietCapture $SccacheExe @('--zero-stats')
     $global:LASTEXITCODE = 0
 }
 
