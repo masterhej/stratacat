@@ -6,7 +6,7 @@ import {
   parseFrameRef,
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 import { detectChallengeInDocument } from "resource:///modules/brandbrowser/core/BrandAgentChallenges.mjs";
-import { CONSENT_VENDOR_RULES } from "resource:///modules/brandbrowser/core/BrandAgentPageClassifier.mjs";
+import { CONSENT_VENDOR_RULES, isSuccessNotice } from "resource:///modules/brandbrowser/core/BrandAgentPageClassifier.mjs";
 import { formatBlockAttribution } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 import {
   cleanExtractedMarkdown,
@@ -936,7 +936,7 @@ export class AgentDomSnapshotAndExtract {
     for (const [el, kind] of state.messages) {
       if (!el.isConnected || !rendered(el)) continue;
       const text = messageText(el);
-      const category = /\b(?:success|succeeded|successfully|saved|thank you)\b/iu.test(text) ? "notices" : kind;
+      const category = isSuccessNotice(text) ? "notices" : kind;
       if (text && !result[category].includes(text)) result[category].push(text);
     }
     const seen = new Set();
@@ -972,7 +972,8 @@ export class AgentDomSnapshotAndExtract {
   collectObserveSignals({
     scope_ref, max_actions = 25, include_images = true, frameIndex = parseFrameRef(scope_ref)?.frameIndex ?? 0, expectedSnapshotGen = 0, leaseEpoch = 0,
   } = {}) {
-    const deadline = Date.now() + 10;
+    const start = Date.now();
+    const deadline = start + 100;
     this.ensureRefState(leaseEpoch);
     const win = this.win;
     const doc = win?.document;
@@ -985,7 +986,7 @@ export class AgentDomSnapshotAndExtract {
     const maxActions = clamp(numberOrZero(max_actions), 1, 100);
     const forms = new Map();
     const secrets = collectSecrets(doc);
-    const links = discoverControls(root, secrets, { limit: 1024, deadline });
+    const links = discoverControls(root, secrets, { limit: 1024, deadline: start + 40 });
     const signals = {
       outcome: "done", title: doc.title, url: doc.location?.href ?? "", ready_state: doc.readyState,
       headings: [], textSample: safeVisibleText(root, 2000, { maxNodes: 512 }).slice(0, 2000),
@@ -1027,7 +1028,7 @@ export class AgentDomSnapshotAndExtract {
         const text = messageText(el);
         if (text && !signals.messages.includes(text)) {
           signals.messages.push(text);
-          if (message === "errors") signals.errors.push(text);
+          if (message === "errors" && !isSuccessNotice(text)) signals.errors.push(text);
         }
       }
       if (image && !["none", "presentation"].includes(explicitRole(el)) && el.getAttribute("alt") !== "") {

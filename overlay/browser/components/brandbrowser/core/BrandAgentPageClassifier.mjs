@@ -289,6 +289,23 @@ function sortLabels(labels) {
   );
 }
 
+const SUCCESS_NOTICE_RE = /\b(?:success|succeeded|successfully|submitted|complete|completed|thank you|confirmed|saved|sent|created|updated|published|verified|received)\b/iu;
+const NEGATED_NOTICE_RE = /\b(?:not|never|failed|unable|cannot|can['\u2019]t|couldn['\u2019]t|wasn['\u2019]t|weren['\u2019]t|isn['\u2019]t|hasn['\u2019]t|haven['\u2019]t|didn['\u2019]t|won['\u2019]t|error)\b/iu;
+const PAGE_SUCCESS_RE = /\b(?:successfully|thank you|order confirmed|submission received)\b/iu;
+
+function clauseSuccess(clause, pattern) {
+  const success = pattern.exec(clause);
+  return Boolean(success && !NEGATED_NOTICE_RE.test(clause.slice(0, success.index)));
+}
+
+export function isSuccessNotice(message) {
+  return String(message ?? "").split(/[.!?\n;]+/u).some(clause => clauseSuccess(clause, SUCCESS_NOTICE_RE));
+}
+
+function hasSuccessPhrase(text) {
+  return String(text ?? "").split(/[.!?\n;]+/u).some(clause => clauseSuccess(clause, PAGE_SUCCESS_RE));
+}
+
 /**
  * Multi-label page classifier. `signals` is deliberately duck-typed so parent,
  * child, and tests can provide bounded observations without sharing DOM objects.
@@ -397,8 +414,7 @@ export function classifyPage(signals = {}) {
   }
 
   const messages = asArray(signals.messages ?? signals.notices).filter(value => typeof value === "string");
-  if (signals.success === true || signals.success_message || messages.some(message => /\b(?:success|succeeded|complete|completed|thank you|confirmed|saved|sent)\b/iu.test(message)) ||
-      /\b(?:successfully|thank you|order confirmed|submission received)\b/iu.test(lowerText)) {
+  if (signals.success === true || signals.success_message || messages.some(isSuccessNotice) || hasSuccessPhrase(text)) {
     addLabel(labels, "success", 0.68);
   }
 
@@ -626,7 +642,7 @@ export function classifyActionEffects(input = {}) {
   const successMessage = truthyFirst(input, ["success", "success_message_present", "successMessage"])
     || typeof input.success_message === "string" && input.success_message.length > 0
     || typeof input.successMessage === "string" && input.successMessage.length > 0
-    || notices.some(message => /\b(?:success|succeeded|complete|completed|thank you|confirmed|saved|sent)\b/iu.test(message));
+    || notices.some(isSuccessNotice);
   const download = downloads.length > 0 || truthyFirst(input, ["download_started", "downloadStarted", "downloaded"]);
   const domChanged = truthyFirst(input, ["dom_changed", "domChanged", "gen_changed", "genChanged", "snapshot_changed", "snapshotChanged"])
     || (input.before_gen !== undefined && input.after_gen !== undefined && input.before_gen !== input.after_gen)

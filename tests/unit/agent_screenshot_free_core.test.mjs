@@ -13,6 +13,7 @@ import {
   CONSENT_VENDOR_RULES,
   classifyActionEffects,
   classifyPage,
+  isSuccessNotice,
   sanitizeNetworkPath,
 } from "../../overlay/browser/components/brandbrowser/core/BrandAgentPageClassifier.mjs";
 import {
@@ -309,6 +310,48 @@ test("classifyActionEffects implements verdict precedence and next recommendatio
   assert.equal(classifyActionEffects({}).verdict, "nothing_changed");
   assert.equal(classifyActionEffects({ challenge: { type: "recaptcha_passive", passive: true } }).verdict, "nothing_changed");
   assert.equal(classifyActionEffects({ challenge: { type: "hcaptcha" } }).next, "request_human_handoff");
+});
+
+test("success notices cover real confirmations and reject negated notices", () => {
+  for (const notice of [
+    "Listing submitted successfully!",
+    "Profile created",
+    "Listing updated",
+    "Changes published",
+    "Email verified",
+    "Payment received",
+    "Optional field not provided. Listing submitted successfully!",
+  ]) {
+    assert.equal(isSuccessNotice(notice), true, notice);
+    assert.equal(classifyActionEffects({ notices: [notice] }).verdict, "success_message", notice);
+    assert.equal(classifyPage({ messages: [notice] }).kind, "success", notice);
+  }
+  for (const notice of [
+    "Form not submitted",
+    "Failed to save",
+    "Could not be saved",
+    "Unable to complete request",
+    "Changes weren't saved",
+    "Failed to complete",
+  ]) {
+    assert.equal(isSuccessNotice(notice), false, notice);
+    assert.equal(classifyActionEffects({ notices: [notice] }).verdict, "nothing_changed", notice);
+    assert.ok(!classifyPage({ messages: [notice] }).kinds.some(label => label.kind === "success"), notice);
+  }
+});
+
+test("classifyPage uses strict clause-local success phrases in page text", () => {
+  for (const text of [
+    "Last updated 2026",
+    "Complete the form below",
+    "Payment was not successfully processed",
+  ]) {
+    assert.equal(classifyPage({ text }).kind, "content", text);
+  }
+  assert.equal(
+    classifyPage({ text: "Do not close this window. Thank you for your order!" }).kind,
+    "success",
+  );
 });
 
 test("classifyActionEffects scrubs sensitive values of four or more characters", () => {

@@ -289,6 +289,45 @@ test("observe supplies classifier signals, vendor choices, form counts, and sche
   assert.equal(query("CollectObserveSignals", { scope_ref: "@e999" }).outcome, "stale_ref");
 });
 
+test("observe timing budget keeps medium forms through layout flush and enforces ceiling", () => {
+  const build = () => {
+    const state = fixture();
+    const form = state.add(state.body, "form", { name: "Listing" });
+    for (let i = 0; i < 10; i++) {
+      const row = state.add(form, "div");
+      state.add(row, "label", {}, "Field " + i);
+      state.add(row, "input", { name: "field" + i, value: "value" + i });
+    }
+    const submit = state.add(form, "button", {}, "Submit listing");
+    return { ...state, submit };
+  };
+  const withClock = (times, fn) => {
+    const originalNow = Date.now;
+    let index = 0;
+    Date.now = () => times[Math.min(index++, times.length - 1)];
+    try {
+      return fn();
+    } finally {
+      Date.now = originalNow;
+    }
+  };
+
+  const complete = build();
+  const signals = withClock([0, 25, 50, 75], () => complete.query("CollectObserveSignals"));
+  assert.equal(signals.forms[0].fields_count, 10);
+  assert.equal(complete.resolve(signals.forms[0].submit_ref), complete.submit);
+
+  const discoveryCapped = build();
+  const capped = withClock([0, 45, 50], () => discoveryCapped.query("CollectObserveSignals"));
+  assert.equal(capped.forms[0].fields_count, 10);
+  assert.equal(capped.forms[0].submit_ref, undefined);
+
+  const expired = build();
+  const truncated = withClock([0, 20, 125, 150], () => expired.query("CollectObserveSignals"));
+  assert.equal(truncated.forms[0].fields_count, 10);
+  assert.equal(truncated.forms[0].submit_ref, undefined);
+});
+
 test("effects capture invalid events, queued live regions and opened controls, cap churn and clean up", () => {
   const { add, query, resolve, body, listeners, win, child } = fixture();
   const pw = add(body, "input", { type: "password", value: "secret123" });
@@ -335,6 +374,20 @@ test("effects capture invalid events, queued live regions and opened controls, c
   child.didDestroy();
   assert.ok(win.observer.disconnected);
   assert.equal(listeners.size, 0);
+});
+
+test("effects keep negated alerts in errors and move success alerts to notices", () => {
+  const { add, body, query, win } = fixture();
+  query("ArmEffects");
+  const observer = win.observer;
+  const failure = add(body, "div", { role: "alert" }, "Could not be saved");
+  const success = add(body, "div", { role: "alert" }, "Profile created");
+  observer.callback([{ target: body, addedNodes: [failure, success] }]);
+  const effects = query("CollectEffects");
+  assert.ok(effects.errors.includes("Could not be saved"));
+  assert.ok(!effects.notices.includes("Could not be saved"));
+  assert.ok(effects.notices.includes("Profile created"));
+  assert.ok(!effects.errors.includes("Profile created"));
 });
 
 test("actor routes field and upload resolution only for the active owner", () => {
