@@ -367,6 +367,21 @@ export function isNonFatalNavigationError(errorName, httpStatus) {
   }
 }
 
+export function concreteMime(value) {
+  const mime = String(value ?? "").split(";", 1)[0].trim().toLowerCase();
+  return mime === "application/x-unknown-content-type" ? "" : mime;
+}
+
+function updateResponseMetadata(entry, status, mime, bytes) {
+  if (Number.isFinite(Number(status)) && Number(status) > 0) {
+    entry.status = Number(status);
+  }
+  entry.mime = concreteMime(mime) || entry.mime;
+  if (Number.isInteger(Number(bytes)) && Number(bytes) > 0) {
+    entry.bytes = Number(bytes);
+  }
+}
+
 export class TabNetworkRing {
   constructor({ maxEntries = DEFAULT_NETWORK_RING_SIZE, maxCaptureBytes = MAX_TAB_CAPTURE_BYTES } = {}) {
     this._maxEntries = Math.max(10, Number(maxEntries) || DEFAULT_NETWORK_RING_SIZE);
@@ -452,12 +467,8 @@ export class TabNetworkRing {
     while (this._entries.length > this._maxEntries) {
       const dropped = this._entries.shift();
       this._byId.delete(dropped.id);
-      const droppedKey = this._keyById.get(dropped.id);
-      if (droppedKey !== undefined) {
-        this._keyById.delete(dropped.id);
-        if (this._inFlight.get(droppedKey) === dropped) {
-          this._inFlight.delete(droppedKey);
-        }
+      if (this._keyById.has(dropped.id)) {
+        this._finishEntry(dropped, entry.started_at, true);
       }
       const body = this._bodies.get(dropped.id);
       if (body) {
@@ -468,14 +479,55 @@ export class TabNetworkRing {
     return entry;
   }
 
+  _finishEntry(entry, now, pruned = false) {
+    const key = this._keyById.get(entry.id);
+    this._keyById.delete(entry.id);
+    this._inFlight.delete(key);
+    entry.ms = Math.max(0, now - entry.started_at);
+    entry.finished = true;
+    const onPruned = entry.onPruned;
+    entry.isPending = null;
+    entry.onPruned = null;
+    if (pruned) {
+      onPruned?.(key);
+    }
+  }
+
+  pruneStaleInFlight(now = Date.now()) {
+    let pruned = 0;
+    for (const entry of this._inFlight.values()) {
+      try {
+        if (entry.isPending?.(now - entry.started_at) === false) {
+          this._finishEntry(entry, now, true);
+          pruned++;
+        }
+      } catch {
+        // A temporarily inaccessible channel is not evidence of completion.
+      }
+    }
+    if (pruned) {
+      this._lastActivityAt = now;
+      this._notifyActivity();
+    }
+    return pruned;
+  }
+
   recordRequestStart({
     key = null,
     method = "GET",
     url = "",
     type = "other",
     requestHeaders = null,
+    isPending = null,
+    onPruned = null,
     now = Date.now(),
   } = {}) {
+    // Auth retries can repeat modify-request without a matching stop.
+    const previous = this._inFlight.get(key);
+    if (previous) {
+      // The same key still belongs to the retry, so do not untrack it.
+      this._finishEntry(previous, now);
+    }
     const gen = ++this._gen;
     const id = `n${gen}`;
     const entry = {
@@ -492,6 +544,8 @@ export class TabNetworkRing {
       net_error: null,
       started_at: now,
       finished: false,
+      isPending,
+      onPruned,
       request_headers: redactHeaders(requestHeaders),
       response_headers: null,
     };
@@ -518,17 +572,9 @@ export class TabNetworkRing {
     if (!entry) {
       return null;
     }
-    if (Number.isFinite(Number(status)) && Number(status) > 0) {
-      entry.status = Number(status);
-    }
-    if (mime) {
-      entry.mime = String(mime);
-    }
+    updateResponseMetadata(entry, status, mime, bytes);
     if (responseHeaders) {
       entry.response_headers = redactHeaders(responseHeaders);
-    }
-    if (Number.isFinite(Number(bytes)) && Number(bytes) > 0) {
-      entry.bytes = Number(bytes);
     }
     entry.ms = Math.max(0, now - entry.started_at);
     this._lastActivityAt = now;
@@ -540,29 +586,20 @@ export class TabNetworkRing {
     id = null,
     status = null,
     bytes = null,
+    mime = "",
     netError = null,
     now = Date.now(),
   } = {}) {
     const entry = (key != null ? this._inFlight.get(key) : null) ?? (id ? this._byId.get(id) : null);
-    if (key != null) {
-      this._inFlight.delete(key);
-    }
     if (entry) {
-      this._keyById.delete(entry.id);
-      if (status != null && Number.isFinite(Number(status)) && Number(status) > 0) {
-        entry.status = Number(status);
-      }
-      if (bytes != null && Number.isFinite(Number(bytes)) && Number(bytes) >= 0) {
-        entry.bytes = Number(bytes);
-      }
+      updateResponseMetadata(entry, status, mime, entry.decodedBytes || bytes);
       if (netError) {
         entry.net_error = String(netError);
       }
-      entry.ms = Math.max(0, now - entry.started_at);
-      entry.finished = true;
+      this._finishEntry(entry, now);
+      this._lastActivityAt = now;
+      this._notifyActivity();
     }
-    this._lastActivityAt = now;
-    this._notifyActivity();
     return entry ?? null;
   }
 
@@ -578,11 +615,8 @@ export class TabNetworkRing {
     const blocked = formatBlockAttribution({ url, reason, stage });
     if (key != null && this._inFlight.has(key)) {
       const existing = this._inFlight.get(key);
-      this._inFlight.delete(key);
-      this._keyById.delete(existing.id);
       existing.blocked = blocked;
-      existing.finished = true;
-      existing.ms = Math.max(0, now - existing.started_at);
+      this._finishEntry(existing, now);
       this._lastActivityAt = now;
       this._notifyActivity();
       return existing;
@@ -612,12 +646,23 @@ export class TabNetworkRing {
     return entry;
   }
 
+  recordBodySize(id, bytes, decoded = false) {
+    const entry = this._byId.get(id);
+    if (entry && bytes > 0 && (decoded || !entry.bytes)) {
+      entry.bytes = bytes;
+      if (decoded) {
+        entry.decodedBytes = bytes;
+      }
+    }
+  }
+
   recordResponseBody(id, bodyText, { mime = "", truncated = false } = {}) {
     const entry = this._byId.get(String(id ?? ""));
     if (!entry) {
       return false;
     }
-    const effectiveMime = mime || entry.mime || "";
+    entry.mime ||= concreteMime(mime);
+    const effectiveMime = entry.mime;
     const redacted = redactBodySecrets(bodyText, effectiveMime);
     const encoder = new TextEncoder();
     let encoded = encoder.encode(redacted);
@@ -734,6 +779,7 @@ export class TabNetworkRing {
   }
 
   summary() {
+    this.pruneStaleInFlight();
     let failedRequests = 0;
     for (const entry of this._entries) {
       if (entry.blocked || entry.net_error || (Number.isFinite(Number(entry.status)) && Number(entry.status) >= 400)) {
@@ -753,11 +799,8 @@ export class TabNetworkRing {
   clearInFlight(now = Date.now()) {
     if (this._inFlight.size) {
       for (const entry of this._inFlight.values()) {
-        entry.finished = true;
-        entry.ms = Math.max(0, now - entry.started_at);
+        this._finishEntry(entry, now, true);
       }
-      this._inFlight.clear();
-      this._keyById.clear();
       this._lastActivityAt = now;
       this._notifyActivity();
     }
@@ -851,12 +894,25 @@ export class TabNavigationTracker {
     this.finalUrl = "";
     this.title = "";
     this.staleChannelKeys = new Set();
+    this.pendingDocChannels = new Set();
     this._listeners = new Set();
   }
 
   ignoreChannelKey(key) {
     if (key !== null && key !== undefined && key !== "") {
       this.staleChannelKeys.add(key);
+    }
+  }
+
+  noteDocChannelStart(key) {
+    if (key !== null && key !== undefined && key !== "") {
+      this.pendingDocChannels.add(key);
+    }
+  }
+
+  noteDocChannelStop(key) {
+    if (key !== null && key !== undefined && key !== "") {
+      this.pendingDocChannels.delete(key);
     }
   }
 

@@ -10,6 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Minor releases (`1.x.0`):** Backward-compatible additive RPC methods, optional parameters, and new response fields. Protocol version bumps minor (`1.1` to `1.2`). Clients negotiate capabilities via `agent.info`.
 - **Major releases (`x.0.0`):** Breaking RPC schema, authentication, or CLI contract changes. Protocol version bumps major.
 
+## [1.2.4] - 2026-12-14
+
+### Fixed
+- **HTTP 401 tab URL & auth retry:** `tab.list`, `session.status`, and persisted session snapshots now share the same effective URL resolver so 401-challenged tabs report the challenged URL instead of `about:blank` across `tab.open` and `tab.navigate`; fixed Fission `RemoteWebProgressRequest` location updates wiping `pendingAuthChallenge`; cleared `pendingAuthChallenge` on same-channel `ContinueDoAuthRetry` 200 responses; and guarded `onStateChange` against stale prior-document `STATE_STOP` events while a retry document channel is still in flight.
+- **Network log bytes & MIME:** Stopped zero `decodedBodySize` on uncompressed, cached, or 304 responses from overwriting real byte counts, added `encodedBodySize` / `contentLength` / response-tee fallback sizing, registered `http-on-examine-merged-response` for HTTP 304 cached/merged headers and sizes, ignored Gecko's `application/x-unknown-content-type` placeholder until sniffing settles, and re-evaluated response MIME and byte counts at `http-on-stop-request`.
+- **Reliable `network_idle` waits:** Tracked channel-to-tab ownership independently of `BrowsingContext` so discarded iframes, process swaps, and redirects cannot leak in-flight entries; registered `http-on-failed-opening-request`; pruned non-pending or GC'd channels via `WeakRef` liveness probes; and clamped `page.wait_for` (`network_idle_ms`) sleep timers to the remaining deadline.
+
 ## [1.2.3] - 2026-12-14
 
 ### Fixed

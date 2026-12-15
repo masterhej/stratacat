@@ -3,6 +3,7 @@ import {
   agentError,
   numberOrZero,
   randomHexToken,
+  rememberBlockedPromptUrl,
 } from "resource:///modules/brandbrowser/agent/BrandAgentCommon.sys.mjs";
 import { BrandAgentRegistry } from "resource:///modules/brandbrowser/agent/BrandAgentRegistry.sys.mjs";
 import { BrandAgentPolicyEnforcer } from "resource:///modules/brandbrowser/agent/BrandAgentPolicyEnforcer.sys.mjs";
@@ -254,13 +255,16 @@ export class BrandAgentNavigationAndWait {
       action: operation,
       waitUntil: effectiveWaitUntil,
     });
-    if (record._lastDocChannelKey) {
+    if (record._lastDocChannelKey != null) {
       tracker.ignoreChannelKey(record._lastDocChannelKey);
+      record._lastDocChannelKey = null;
     }
-    if (record.pendingAuthChallenge?.channelKey) {
+    if (record.pendingAuthChallenge?.channelKey != null) {
       tracker.ignoreChannelKey(record.pendingAuthChallenge.channelKey);
     }
-    record.pendingAuthChallenge = null;
+    if (record.pendingAuthPrompt || record.pendingAuthChallenge) {
+      this.dialogsAndAuth.cancelHttpAuth(session, record);
+    }
     record.activeNavigation = tracker;
     if (record.beforeUnloadOverrideTimer != null) {
       this._untrackTimer(record.beforeUnloadOverrideTimer);
@@ -297,6 +301,7 @@ export class BrandAgentNavigationAndWait {
       if (!session.tabs.has(record.id) || !this.registry.isLeaseCurrent(session.jobOwnerId, context.leaseEpoch, record.id)) {
         return { outcome: "lease_revoked" };
       }
+      rememberBlockedPromptUrl(record, navResult);
       if (record.lastAutoHandledDialog && (record.autoDialogSeq ?? 0) > autoBefore) {
         navResult.dialog_auto_handled = {
           type: record.lastAutoHandledDialog.type,
@@ -781,6 +786,7 @@ export class BrandAgentNavigationAndWait {
           download,
         }];
     const expectsDialog = criteria.some(c => c && c.dialog === true);
+    const expectsIdle = criteria.some(c => c && c.network_idle_ms != null);
 
     if (!expectsDialog) {
       const existingDialogs = this.dialogsAndAuth.pendingDialogsForTab(session, initialRecord.id);
@@ -824,6 +830,7 @@ export class BrandAgentNavigationAndWait {
     const unsubEvents = session.events ? session.events.addListener(wakeNow) : () => {};
 
     let lastState = null;
+    let nextIdleAt;
     const evaluateCriterion = async (criterion, record, actor, pageStateCache) => {
       const currentUrl = record.browser?.currentURI?.spec ?? pageStateCache?.url ?? "";
       const currentTitle = record.browser?.contentTitle ?? pageStateCache?.title ?? "";
@@ -862,8 +869,15 @@ export class BrandAgentNavigationAndWait {
 
       if (criterion.network_idle_ms != null) {
         const requiredMs = Math.max(1, Number(criterion.network_idle_ms) || 500);
-        if (record.network && record.network.inFlightCount === 0 && record.network.idleDurationMs(this._now()) >= requiredMs) {
-          return { matched: true, url: currentUrl, title: currentTitle };
+        const now = this._now();
+        record.network?.pruneStaleInFlight?.(now);
+        if (record.network?.inFlightCount === 0) {
+          // A delayed timer can still observe an idle window completed by the deadline.
+          const remaining = requiredMs - record.network.idleDurationMs(Math.min(now, deadline));
+          if (remaining <= 0) {
+            return { matched: true, url: currentUrl, title: currentTitle };
+          }
+          nextIdleAt = Math.min(nextIdleAt, now + remaining);
         }
         return { matched: false };
       }
@@ -1014,7 +1028,12 @@ export class BrandAgentNavigationAndWait {
     };
 
     try {
-      while (this._now() <= deadline) {
+      while (true) {
+        const pastDeadline = this._now() > deadline;
+        if (pastDeadline && !expectsIdle) {
+          break;
+        }
+        nextIdleAt = Infinity;
         if (abortedReason) {
           throw agentError("lease_revoked", `Wait cancelled: ${abortedReason}`);
         }
@@ -1043,7 +1062,7 @@ export class BrandAgentNavigationAndWait {
 
         for (let idx = 0; idx < criteria.length; idx++) {
           const criterion = criteria[idx];
-          if (!criterion || typeof criterion !== "object") {
+          if (!criterion || typeof criterion !== "object" || (pastDeadline && criterion.network_idle_ms == null)) {
             continue;
           }
           const needsDefaultState = !criterion.ref && !criterion.selector &&
@@ -1087,11 +1106,14 @@ export class BrandAgentNavigationAndWait {
           }
         }
 
-        const remaining = deadline - this._now();
-        if (remaining <= 0) {
+        const now = this._now();
+        if (now >= deadline) {
+          if (expectsIdle && !pastDeadline && nextIdleAt <= deadline) {
+            continue;
+          }
           break;
         }
-        const sleepMs = Math.min(WAIT_POLL_MS, remaining);
+        const sleepMs = Math.max(1, Math.min(WAIT_POLL_MS, deadline - now, nextIdleAt - now));
         await new Promise(resolve => {
           const timer = this._trackTimer(() => {
             wakeSleep = null;

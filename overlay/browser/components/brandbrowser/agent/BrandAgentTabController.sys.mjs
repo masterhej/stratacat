@@ -3,11 +3,13 @@ import {
   DEFAULT_VIEWPORT,
   agentError,
   channelCorrelationKey,
+  clearHttpAuthState,
   isSuccessNsResult,
   markAgentTabAttributes,
   normalizeViewport,
   numberOrZero,
   randomHexToken,
+  rememberBlockedPromptUrl,
   summarizeDialog,
   tabJobOwnerId,
   tabUserContextId,
@@ -39,6 +41,7 @@ import {
 const ACTOR_NAME = "BrandAgent";
 const RELEASE_INPUT_TIMEOUT_MS = 500;
 const NETWORK_IDLE_DEFAULT_MS = 500;
+const NETWORK_PENDING_POLL_MS = 50;
 const missingOverrideWarnings = new Set();
 
 function structuredOverrideWarning(api, details = {}) {
@@ -257,12 +260,27 @@ export class BrandAgentTabController {
         QueryInterface: typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function"
           ? ChromeUtils.generateQI(["nsIWebProgressListener", "nsISupportsWeakReference"])
           : function() { return this; },
-        onLocationChange(webProgress, request, location, flags = 0) {
+        onLocationChange: (webProgress, request, location, flags = 0) => {
           if (!webProgress?.isTopLevel) {
             return;
           }
           const spec = location?.spec ?? browser.currentURI?.spec ?? "";
           record.url = spec || record.url;
+          const challenge = record.pendingAuthChallenge;
+          if (challenge && spec && spec !== "about:blank") {
+            // Gecko can commit the challenged response's own HTML body; Fission
+            // RemoteWebProgressRequest lacks nsIIdentChannel.channelId.
+            const key = channelCorrelationKey(request);
+            const hasComparableKeys = key != null && challenge.channelKey != null &&
+              typeof key !== "symbol" && typeof challenge.channelKey !== "symbol";
+            const sameDocument = key != null && key === challenge.channelKey
+              ? true
+              : (hasComparableKeys ? false : spec === challenge.url);
+            if (!sameDocument) {
+              clearHttpAuthState(this.registry.getSession?.(record.ownerSessionId), record);
+              this._notifyStatus();
+            }
+          }
           const tracker = record.activeNavigation;
           if (!tracker) {
             return;
@@ -297,11 +315,22 @@ export class BrandAgentTabController {
           }
           if ((stateFlags & stateStop) && (stateFlags & stateDocument) && !(stateFlags & stateWindow) && !(stateFlags & stateNetwork)) {
             if (isSuccessNsResult(status)) {
+              const tracker = record.activeNavigation;
+              const waitingForFinalResponse = tracker &&
+                !tracker.committed &&
+                (tracker.httpStatus == null || (tracker.httpStatus >= 300 && tracker.httpStatus < 400));
+              const staleStop = tracker && (
+                tracker.pendingDocChannels?.size > 0 ||
+                (tracker.staleChannelKeys?.size > 0 && waitingForFinalResponse)
+              );
+              if (staleStop) {
+                return;
+              }
               const currentUrl = browser.currentURI?.spec ?? "";
               const currentTitle = browser.contentTitle ?? record.tab?.label ?? "";
-              if (!(record.activeNavigation?.requestedUrl && record.activeNavigation.requestedUrl !== "about:blank" && currentUrl === "about:blank")) {
+              if (!(tracker?.requestedUrl && tracker.requestedUrl !== "about:blank" && currentUrl === "about:blank")) {
                 record.url = currentUrl || record.url;
-                record.activeNavigation?.noteDomContentLoaded(currentUrl, currentTitle);
+                tracker?.noteDomContentLoaded(currentUrl, currentTitle);
               }
             }
             return;
@@ -324,11 +353,21 @@ export class BrandAgentTabController {
             }
             return;
           }
-          if (record.activeNavigation?.requestedUrl && record.activeNavigation.requestedUrl !== "about:blank" && currentUrl === "about:blank") {
+          const tracker = record.activeNavigation;
+          const waitingForFinalResponse = tracker &&
+            !tracker.committed &&
+            (tracker.httpStatus == null || (tracker.httpStatus >= 300 && tracker.httpStatus < 400));
+          if (tracker && (
+            tracker.pendingDocChannels?.size > 0 ||
+            (tracker.staleChannelKeys?.size > 0 && waitingForFinalResponse)
+          )) {
+            return;
+          }
+          if (tracker?.requestedUrl && tracker.requestedUrl !== "about:blank" && currentUrl === "about:blank") {
             return;
           }
           record.url = currentUrl || record.url;
-          record.activeNavigation?.noteLoad(currentUrl, currentTitle);
+          tracker?.noteLoad(currentUrl, currentTitle);
         },
         onProgressChange() {},
         onStatusChange() {},
@@ -354,6 +393,9 @@ export class BrandAgentTabController {
     const { record } = found;
     const currentUrl = url || record.browser?.currentURI?.spec || record.url || "";
     const currentTitle = title || record.browser?.contentTitle || record.tab?.label || "";
+    if (record.activeNavigation?.pendingDocChannels?.size > 0) {
+      return;
+    }
     if (record.activeNavigation?.requestedUrl && record.activeNavigation.requestedUrl !== "about:blank" && currentUrl === "about:blank") {
       return;
     }
@@ -384,6 +426,7 @@ export class BrandAgentTabController {
         pending.resolve?.({ ok: false, username: "", password: "" });
       }
       record.network?.clearInFlight?.();
+      this.registry.untrackChannelsForRecord(record);
     }
   }
 
@@ -819,22 +862,30 @@ export class BrandAgentTabController {
           this._clearTimer(idleTimer);
           idleTimer = null;
         }
-        if (tracker.isMilestoneReached(record.network, this._now(), NETWORK_IDLE_DEFAULT_MS)) {
+        const now = this._now();
+        if (tracker.waitUntil === "networkidle" && record.network?.pruneStaleInFlight?.(now)) {
+          // Pruning synchronously notified the network listener and re-ran check.
+          return;
+        }
+        if (tracker.isMilestoneReached(record.network, now, NETWORK_IDLE_DEFAULT_MS)) {
           finish(tracker.buildResult({
             fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
             fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
           }));
           return;
         }
-        if (tracker.waitUntil === "networkidle" && tracker.loaded && record.network?.inFlightCount === 0) {
-          const waitMore = Math.max(1, NETWORK_IDLE_DEFAULT_MS - record.network.idleDurationMs(this._now()));
+        if (tracker.waitUntil === "networkidle" && tracker.loaded && record.network) {
+          const waitMore = record.network.inFlightCount === 0
+            ? Math.max(1, NETWORK_IDLE_DEFAULT_MS - record.network.idleDurationMs(now))
+            : NETWORK_PENDING_POLL_MS;
           idleTimer = this._setTimer(check, waitMore);
         }
       };
       const signalResult = (outcome, payloadKey, payload) => {
         let fallbackUrl = browser?.currentURI?.spec ?? record.url ?? "";
         if (outcome === "prompt_blocked") {
-          const challengeUrl = payload?.type === "http_auth" && record.pendingAuthChallenge?.url;
+          const challengeUrl = payload?.type === "http_auth" &&
+            (record.pendingAuthChallenge?.url || record.pendingAuthPrompt?.url);
           const target = tracker.targetUrl;
           const stale = fallbackUrl === "about:blank" || (!tracker.committed && fallbackUrl !== target);
           fallbackUrl = payload?.url || challengeUrl || (stale && target) || fallbackUrl;
@@ -865,6 +916,9 @@ export class BrandAgentTabController {
       const unsubTracker = tracker.onUpdate(check);
       const unsubNetwork = record.network?.onActivityChange?.(check) ?? (() => {});
       timeoutTimer = this._setTimer(() => {
+        if (tracker.waitUntil === "networkidle") {
+          check();
+        }
         finish(tracker.buildResult({
           fallbackUrl: browser?.currentURI?.spec ?? record.url ?? "",
           fallbackTitle: browser?.contentTitle ?? record.tab?.label ?? "",
@@ -942,6 +996,7 @@ export class BrandAgentTabController {
       }
       this._notifyStatus();
       navResult = await waitPromise;
+      rememberBlockedPromptUrl(record, navResult);
     } catch (error) {
       waitPromise?.catch?.(() => {});
       if (!record) {

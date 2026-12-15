@@ -3,7 +3,7 @@ import { agentError, numberOrZero } from "resource:///modules/brandbrowser/agent
 import { BrandAgentRegistry } from "resource:///modules/brandbrowser/agent/BrandAgentRegistry.sys.mjs";
 import { BrandAgentPolicyEnforcer } from "resource:///modules/brandbrowser/agent/BrandAgentPolicyEnforcer.sys.mjs";
 import { BrandAgentTabController } from "resource:///modules/brandbrowser/agent/BrandAgentTabController.sys.mjs";
-import { BrandAgentNetworkObserver } from "resource:///modules/brandbrowser/agent/BrandAgentNetworkObserver.sys.mjs";
+import { BrandAgentNetworkObserver, OBSERVER_TOPICS } from "resource:///modules/brandbrowser/agent/BrandAgentNetworkObserver.sys.mjs";
 import { BrandAgentDialogsAndAuth } from "resource:///modules/brandbrowser/agent/BrandAgentDialogsAndAuth.sys.mjs";
 import { BrandAgentCookiePersistence } from "resource:///modules/brandbrowser/agent/BrandAgentCookiePersistence.sys.mjs";
 import { BrandAgentHandoffService } from "resource:///modules/brandbrowser/agent/BrandAgentHandoffService.sys.mjs";
@@ -27,10 +27,7 @@ const ADMIN_RPC_MAP = Object.freeze({
   "brand.storage.export": "exportStorage", "brand.storage.import": "importStorage",
   "catalog.backup": "backupCatalog", "catalog.restore": "restoreCatalog",
 });
-const NETWORK_TOPICS = new Set([
-  "http-on-modify-request", "http-on-examine-response",
-  "http-on-examine-cached-response", "http-on-stop-request",
-]);
+const NETWORK_TOPICS = new Set(OBSERVER_TOPICS);
 const DIALOG_TOPICS = new Set([
   "brandbrowser-agent-prompt", "brandbrowser-agent-webauthn",
   "brandbrowser-agent-auth", "brandbrowser-agent-blocked-action",

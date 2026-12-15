@@ -3,6 +3,7 @@ import {
   KeyedWaiterQueue,
   agentError,
   constantTimeEqual,
+  effectiveTabUrl,
   markAgentTabAttributes,
   numberOrZero,
   randomHexToken,
@@ -85,11 +86,6 @@ function snakeBrandStatus(brand) {
     return "deleting";
   }
   return brand.archived ? "archived" : "active";
-}
-
-function sessionTabUrl(record) {
-  const current = record.browser?.currentURI?.spec;
-  return current && current !== "about:blank" ? current : record.url || current || "";
 }
 
 function joinSessionDir(downloadRoot, sessionId) {
@@ -824,7 +820,7 @@ export class BrandAgentSessionService {
         reason = result.blocked_reason ?? result.blocked?.reason ?? "origin_not_allowed";
       } else if (result.outcome === "error" || result.outcome === "timeout") {
         reason = result.outcome;
-      } else if (!this.policyEnforcer.isNavigationAllowedForTab(session, record, sessionTabUrl(record))) {
+      } else if (!this.policyEnforcer.isNavigationAllowedForTab(session, record, effectiveTabUrl(record))) {
         reason = "origin_not_allowed";
       }
       if (reason) {
@@ -1260,7 +1256,6 @@ export class BrandAgentSessionService {
 
   summarizeTab(record) {
     const base = this.registry.serializeTab(record);
-    base.url = sessionTabUrl(record);
     base.block_media = Boolean(record.blockMedia);
     if (record?.lastChallenge) {
       return { ...base, challenge: record.lastChallenge };
@@ -1486,7 +1481,7 @@ export class BrandAgentSessionService {
       }
       const tabs = Array.from(s.tabs.values(), t => ({
         tab_id: t.id,
-        url: sessionTabUrl(t),
+        url: effectiveTabUrl(t),
         viewport: t.viewport,
         block_media: Boolean(t.blockMedia),
       }));

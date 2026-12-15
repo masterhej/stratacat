@@ -1,6 +1,7 @@
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
   agentError,
+  clearHttpAuthState,
   numberOrZero,
   randomHexToken,
   summarizeDialog,
@@ -574,12 +575,17 @@ export class BrandAgentDialogsAndAuth {
       record.pendingAuthPrompt = null;
       previous.resolve?.({ ok: false, username: "", password: "" });
     }
+    const uri = promptArgs?.uri?.spec ?? promptArgs?.uri;
+    const promptUrl = (typeof uri === "string" && uri) || promptArgs?.channel?.URI?.spec || "";
+    const navigation = record.activeNavigation;
+    const url = promptUrl || record.pendingAuthChallenge?.url ||
+      (!navigation?.committed && navigation?.targetUrl) || "";
     let origin = "";
     const candidates = [
       promptArgs?.promptPrincipal?.isNullPrincipal ? "" : promptArgs?.promptPrincipal?.originNoSuffix,
       promptArgs?.authOrigin,
       promptArgs?.origin,
-      extractUrlOrigin(promptArgs?.uri ?? promptArgs?.channel?.URI?.spec ?? ""),
+      extractUrlOrigin(promptUrl),
     ];
     for (const candidate of candidates) {
       const text = String(candidate ?? "").trim();
@@ -588,11 +594,6 @@ export class BrandAgentDialogsAndAuth {
         break;
       }
     }
-    this.recordBlockedPrompt(session, record, {
-      type: "http_auth",
-      origin,
-      detail: String(promptArgs?.text || promptArgs?.promptType || "http_auth"),
-    });
     const timeoutMs = Math.max(1, Math.min(AUTH_PROMPT_TIMEOUT_MS, numberOrZero(session.expiresAt) - this._now()));
     return new Promise(resolve => {
       let settled = false;
@@ -623,7 +624,12 @@ export class BrandAgentDialogsAndAuth {
         );
         done({ ok: false });
       }, timeoutMs);
-      record.pendingAuthPrompt = { resolve: done, createdAt: this._now(), origin };
+      record.pendingAuthPrompt = { resolve: done, createdAt: this._now(), origin, url };
+      this.recordBlockedPrompt(session, record, {
+        type: "http_auth",
+        origin,
+        detail: String(promptArgs?.text || promptArgs?.promptType || "http_auth"),
+      });
     });
   }
 
@@ -651,31 +657,49 @@ export class BrandAgentDialogsAndAuth {
     return "";
   }
 
+  cancelHttpAuth(session, record) {
+    const current = record.browser?.currentURI?.spec;
+    if (!current || current === "about:blank") {
+      record.url = "about:blank";
+    }
+    clearHttpAuthState(session, record);
+    this._notifyStatus();
+  }
+
   async fillHttpAuth({ session_id, tab_id, username = "", password = undefined, cancel = false, expected_origin = "", ...rest } = {}) {
     const session = this.registry.requireSession(session_id);
     const record = this.registry.getTabRecord(session, tab_id);
     const hasSecretRef = Boolean(rest?.secret_ref);
     const expectedOriginNorm = expected_origin ? extractUrlOrigin(expected_origin) : "";
 
+    if (!record.pendingAuthPrompt && !record.pendingAuthChallenge) {
+      throw agentError("auth_prompt_not_found", "No pending or blocked HTTP auth prompt on this tab");
+    }
+    if (cancel) {
+      if (!this.registry.isLeaseCurrent(session.jobOwnerId, null, record.id)) {
+        throw agentError("lease_revoked", "Tab lease changed before HTTP auth cancellation");
+      }
+      this.cancelHttpAuth(session, record);
+      return { ok: true, outcome: "cancelled" };
+    }
+
     if (record.pendingAuthPrompt) {
       const pending = record.pendingAuthPrompt;
-      if (!cancel) {
-        if (hasSecretRef && !expectedOriginNorm) {
-          throw agentError("secret_origin_mismatch", "expected_origin is required when resolving HTTP auth credentials via secret_ref");
-        }
-        if (expected_origin && (!pending.origin || !expectedOriginNorm || pending.origin !== expectedOriginNorm)) {
-          throw agentError(
-            "secret_origin_mismatch",
-            `HTTP auth prompt origin (${pending.origin || "unverified"}) does not match expected origin (${expected_origin})`,
-          );
-        }
-        if (pending.origin && typeof this.policyEnforcer?.isNavigationAllowedForTab === "function" &&
-            Array.isArray(session.allowedOrigins) && session.allowedOrigins.length &&
-            !this.policyEnforcer.isNavigationAllowedForTab(session, record, pending.origin)) {
-          throw agentError("origin_not_allowed", `HTTP auth origin is outside session allowlist: ${pending.origin}`);
-        }
+      if (hasSecretRef && !expectedOriginNorm) {
+        throw agentError("secret_origin_mismatch", "expected_origin is required when resolving HTTP auth credentials via secret_ref");
       }
-      const passwordValue = cancel ? "" : await this._resolveAuthPassword({
+      if (expected_origin && (!pending.origin || !expectedOriginNorm || pending.origin !== expectedOriginNorm)) {
+        throw agentError(
+          "secret_origin_mismatch",
+          `HTTP auth prompt origin (${pending.origin || "unverified"}) does not match expected origin (${expected_origin})`,
+        );
+      }
+      if (pending.origin && typeof this.policyEnforcer?.isNavigationAllowedForTab === "function" &&
+          Array.isArray(session.allowedOrigins) && session.allowedOrigins.length &&
+          !this.policyEnforcer.isNavigationAllowedForTab(session, record, pending.origin)) {
+        throw agentError("origin_not_allowed", `HTTP auth origin is outside session allowlist: ${pending.origin}`);
+      }
+      const passwordValue = await this._resolveAuthPassword({
         ...rest,
         session_id,
         tab_id,
@@ -687,43 +711,39 @@ export class BrandAgentDialogsAndAuth {
         throw agentError("lease_revoked", "HTTP auth prompt or tab lease changed before credentials could be delivered");
       }
       record.pendingAuthPrompt = null;
-      pending.resolve({ ok: !cancel, username: String(username ?? ""), password: passwordValue });
+      record.pendingAuthChallenge = null;
+      pending.resolve({ ok: true, username: String(username ?? ""), password: passwordValue });
       session.blockedPrompts = (session.blockedPrompts ?? []).filter(
         prompt => !(prompt.tab_id === record.id && prompt.type === "http_auth"),
       );
       this._notifyStatus();
-      return { ok: true, outcome: cancel ? "cancelled" : "done" };
+      return { ok: true, outcome: "done" };
     }
 
     const challenge = record.pendingAuthChallenge;
-    if (!challenge) {
-      throw agentError("auth_prompt_not_found", "No pending or blocked HTTP auth prompt on this tab");
-    }
     const challengeOrigin = extractUrlOrigin(challenge.url ?? "");
-    if (!cancel) {
-      if (challenge.proxy) {
-        throw agentError("auth_unsupported", "Proxy authentication cannot be seeded via tab HTTP auth");
-      }
-      if (hasSecretRef && !expectedOriginNorm) {
-        throw agentError("secret_origin_mismatch", "expected_origin is required when resolving HTTP auth credentials via secret_ref");
-      }
-      if (expected_origin && (!challengeOrigin || !expectedOriginNorm || challengeOrigin !== expectedOriginNorm)) {
-        throw agentError(
-          "secret_origin_mismatch",
-          `HTTP auth challenge origin (${challengeOrigin || "unverified"}) does not match expected origin (${expected_origin})`,
-        );
-      }
-      if (challengeOrigin && typeof this.policyEnforcer?.isNavigationAllowedForTab === "function" &&
-          Array.isArray(session.allowedOrigins) && session.allowedOrigins.length &&
-          !this.policyEnforcer.isNavigationAllowedForTab(session, record, challengeOrigin)) {
-        throw agentError("origin_not_allowed", `HTTP auth origin is outside session allowlist: ${challengeOrigin}`);
-      }
+    if (challenge.proxy) {
+      throw agentError("auth_unsupported", "Proxy authentication cannot be seeded via tab HTTP auth");
     }
-    const authManager = cancel ? null : Cc?.["@mozilla.org/network/http-auth-manager;1"]?.getService?.(Ci.nsIHttpAuthManager);
-    if (!cancel && !authManager?.setAuthIdentity) {
+    if (hasSecretRef && !expectedOriginNorm) {
+      throw agentError("secret_origin_mismatch", "expected_origin is required when resolving HTTP auth credentials via secret_ref");
+    }
+    if (expected_origin && (!challengeOrigin || !expectedOriginNorm || challengeOrigin !== expectedOriginNorm)) {
+      throw agentError(
+        "secret_origin_mismatch",
+        `HTTP auth challenge origin (${challengeOrigin || "unverified"}) does not match expected origin (${expected_origin})`,
+      );
+    }
+    if (challengeOrigin && typeof this.policyEnforcer?.isNavigationAllowedForTab === "function" &&
+        Array.isArray(session.allowedOrigins) && session.allowedOrigins.length &&
+        !this.policyEnforcer.isNavigationAllowedForTab(session, record, challengeOrigin)) {
+      throw agentError("origin_not_allowed", `HTTP auth origin is outside session allowlist: ${challengeOrigin}`);
+    }
+    const authManager = Cc?.["@mozilla.org/network/http-auth-manager;1"]?.getService?.(Ci.nsIHttpAuthManager);
+    if (!authManager?.setAuthIdentity) {
       throw agentError("auth_unavailable", "HTTP auth manager is unavailable in this runtime");
     }
-    const passwordValue = cancel ? "" : await this._resolveAuthPassword({
+    const passwordValue = await this._resolveAuthPassword({
       ...rest,
       session_id,
       tab_id,
@@ -734,14 +754,14 @@ export class BrandAgentDialogsAndAuth {
     if (!this.registry.isLeaseCurrent(session.jobOwnerId, null, record.id) || record.pendingAuthChallenge !== challenge) {
       throw agentError("lease_revoked", "HTTP auth challenge or tab lease changed before credentials could be delivered");
     }
+    if (challenge.channelKey != null && record._lastDocChannelKey == null) {
+      record._lastDocChannelKey = challenge.channelKey;
+    }
     record.pendingAuthChallenge = null;
     session.blockedPrompts = (session.blockedPrompts ?? []).filter(
       prompt => !(prompt.tab_id === record.id && prompt.type === "http_auth"),
     );
     this._notifyStatus();
-    if (cancel) {
-      return { ok: true, outcome: "cancelled" };
-    }
     const principal = authPrincipal(challenge, session.userContextId);
     const defaultPort = challenge.scheme === "https" ? 443 : 80;
     authManager.setAuthIdentity(

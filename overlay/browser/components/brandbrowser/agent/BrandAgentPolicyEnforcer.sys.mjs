@@ -420,16 +420,16 @@ export class BrandAgentPolicyEnforcer {
     this._unregisterNavigationPolicy?.();
   }
 
-  mayLoadDocument(uri, info) {
-    const type = contentPolicyType(info);
+  mayLoadDocument(uri, info, tracked = null) {
+    const type = tracked?.policyType ?? contentPolicyType(info);
     const topDocument = isDocumentType(type);
     const subdocument = isSubdocumentType(type);
-    if (!info || (!topDocument && !subdocument)) {
+    if (!topDocument && !subdocument) {
       return true;
     }
-    const context = info.targetBrowsingContext ?? info.frameBrowsingContext ?? info.browsingContext;
+    const context = info?.targetBrowsingContext ?? info?.frameBrowsingContext ?? info?.browsingContext;
     const top = context?.top ?? context;
-    const owner = numberOrZero(top?.agentJobOwnerId);
+    const owner = numberOrZero(tracked?.record?.jobOwnerId) || numberOrZero(top?.agentJobOwnerId);
     if (!owner) {
       return true;
     }
@@ -438,7 +438,7 @@ export class BrandAgentPolicyEnforcer {
       return false;
     }
     const found = this.registry.findTabByBrowsingContext(top);
-    const record = found?.session === session ? found.record : null;
+    const record = tracked?.record ?? (found?.session === session ? found.record : null);
     const policy = this.policyForTab(session, record);
     const spec = uri?.spec ?? String(uri ?? "");
     const now = this._now();
@@ -463,14 +463,11 @@ export class BrandAgentPolicyEnforcer {
 
   asyncOnChannelRedirect(oldChannel, newChannel, flags, callback) {
     let result = statusAbort();
+    const key = channelCorrelationKey(oldChannel);
+    const tracked = this.registry.findTabForChannelKey(key);
     try {
-      const hasTracked = this.registry.sessions.size > 0 || this.registry.poolTabs.size > 0;
-      const allowed = this.mayLoadDocument(newChannel?.URI, oldChannel?.loadInfo) &&
+      const allowed = this.mayLoadDocument(newChannel?.URI, oldChannel?.loadInfo, tracked) &&
         this.mayLoadDocument(newChannel?.URI, newChannel?.loadInfo);
-      if (allowed && !hasTracked) {
-        callback?.onRedirectVerifyCallback?.(statusOk());
-        return;
-      }
       const bc =
         oldChannel?.loadInfo?.targetBrowsingContext ??
         oldChannel?.loadInfo?.frameBrowsingContext ??
@@ -478,36 +475,37 @@ export class BrandAgentPolicyEnforcer {
         newChannel?.loadInfo?.targetBrowsingContext ??
         newChannel?.loadInfo?.frameBrowsingContext ??
         newChannel?.loadInfo?.browsingContext;
-      const found = hasTracked ? this.registry.findTabByBrowsingContext(bc) : null;
+      const found = tracked ?? this.registry.findTabByBrowsingContext(bc);
+      const type = tracked?.policyType ?? contentPolicyType(oldChannel?.loadInfo);
+      const navigation = tracked ? tracked.navigation : found?.record?.activeNavigation;
       if (allowed) {
         result = statusOk();
         if (found?.record) {
-          const key = channelCorrelationKey(oldChannel);
           let redirectStatus = null;
           try {
             redirectStatus = oldChannel.QueryInterface?.(Ci.nsIHttpChannel)?.responseStatus ?? oldChannel.responseStatus ?? null;
           } catch {}
           found.record.network?.recordFinished({ key, status: redirectStatus });
-          const type = contentPolicyType(oldChannel?.loadInfo);
           if (isDocumentType(type)) {
-            found.record.activeNavigation?.noteRedirect(newChannel?.URI?.spec ?? "");
+            navigation?.noteDocChannelStop?.(key);
+            navigation?.noteRedirect(newChannel?.URI?.spec ?? "");
           }
         }
       } else {
         if (found?.record) {
-          const type = contentPolicyType(oldChannel?.loadInfo);
           const stage = isSubdocumentType(type) ? "subframe" : "redirect";
           const url = newChannel?.URI?.spec ?? "";
           const attribution = formatBlockAttribution({ url, stage });
           found.record.network?.recordBlocked({
-            key: channelCorrelationKey(oldChannel),
+            key,
             url,
             reason: attribution.reason,
             stage,
             type: isSubdocumentType(type) ? "subdocument" : "document",
           });
           if (isDocumentType(type)) {
-            found.record.activeNavigation?.noteBlocked(attribution);
+            navigation?.noteDocChannelStop?.(key);
+            navigation?.noteBlocked(attribution);
           }
         }
         try {
@@ -516,6 +514,10 @@ export class BrandAgentPolicyEnforcer {
       }
     } catch {
       result = statusAbort();
+      tracked?.navigation?.noteDocChannelStop?.(key);
+      tracked?.record?.network?.recordFinished({ key });
+    } finally {
+      this.registry.untrackChannel(key);
     }
     callback?.onRedirectVerifyCallback?.(result);
   }

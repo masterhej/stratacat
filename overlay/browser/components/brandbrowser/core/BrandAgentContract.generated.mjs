@@ -2,7 +2,7 @@
 // Do not edit directly. Run: node scripts/gen-agent-contract.mjs
 
 export const CONTRACT_PROTOCOL_VERSION = "1.2";
-export const CONTRACT_SERVER_VERSION = "1.2.3";
+export const CONTRACT_SERVER_VERSION = "1.2.4";
 
 export const CONTRACT_RPC_METHODS = Object.freeze([
   "audit.query",

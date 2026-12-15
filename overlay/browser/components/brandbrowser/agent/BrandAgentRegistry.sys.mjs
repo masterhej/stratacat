@@ -3,6 +3,7 @@ import {
   KeyedWaiterQueue,
   agentError,
   constantTimeEqual,
+  effectiveTabUrl,
   numberOrZero,
   sha256HexString,
   summarizeDialog,
@@ -54,6 +55,7 @@ export class BrandAgentRegistry {
     this.sessions = new Map();
     this.jobOwnerIds = new Map();
     this.tabsById = new Map();
+    this.inFlightChannels = new Map();
     this.tabByElement = new WeakMap();
     this.poolTabs = new Map();
     this.handoffs = new Map();
@@ -144,6 +146,9 @@ export class BrandAgentRegistry {
     if (!session) {
       return null;
     }
+    for (const record of session.tabs?.values() ?? []) {
+      this.untrackChannelsForRecord(record);
+    }
     this.sessions.delete(String(session.id));
     if (this.jobOwnerIds.get(numberOrZero(session.jobOwnerId)) === session) {
       this.jobOwnerIds.delete(numberOrZero(session.jobOwnerId));
@@ -171,6 +176,7 @@ export class BrandAgentRegistry {
     if (!record?.id) {
       return false;
     }
+    this.untrackChannelsForRecord(record);
     const removed = session?.tabs?.delete(record.id) ?? true;
     if (!keepInRegistry) {
       this.tabsById.delete(record.id);
@@ -367,6 +373,29 @@ export class BrandAgentRegistry {
     return Boolean(left && right && left === right);
   }
 
+  trackChannel(key, record, { isDoc, policyType }) {
+    this.inFlightChannels.set(key, {
+      record, isDoc, policyType,
+      navigation: isDoc ? record.activeNavigation : null,
+    });
+  }
+
+  findTabForChannelKey(key) {
+    return this.inFlightChannels.get(key) ?? null;
+  }
+
+  untrackChannel(key) {
+    this.inFlightChannels.delete(key);
+  }
+
+  untrackChannelsForRecord(record) {
+    for (const [key, tracked] of this.inFlightChannels) {
+      if (tracked.record === record) {
+        this.untrackChannel(key);
+      }
+    }
+  }
+
   findTabByBrowsingContext(browsingContext) {
     const top = browsingContext?.top ?? browsingContext;
     if (!top) {
@@ -505,7 +534,7 @@ export class BrandAgentRegistry {
     return {
       tab_id: record?.id ?? "",
       browsing_context_id: numberOrZero(record?.browser?.browsingContext?.id),
-      url: record?.browser?.currentURI?.spec ?? record?.url ?? "",
+      url: effectiveTabUrl(record),
       title: record?.browser?.contentTitle ?? record?.tab?.label ?? "",
       shared_by_user: record?.sharedByUser === true,
       opener_tab_id: record?.openerTabId ?? null,
@@ -628,6 +657,7 @@ export class BrandAgentRegistry {
   }
 
   clear() {
+    this.inFlightChannels.clear();
     this.sessions.clear();
     this.jobOwnerIds.clear();
     this.tabsById.clear();

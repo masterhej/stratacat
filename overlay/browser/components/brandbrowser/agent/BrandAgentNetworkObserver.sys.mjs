@@ -2,6 +2,7 @@ import {
   agentError,
   arrayInputStreamForBytes,
   channelCorrelationKey,
+  clearHttpAuthState,
   isSuccessNsResult,
   numberOrZero,
 } from "resource:///modules/brandbrowser/agent/BrandAgentCommon.sys.mjs";
@@ -10,6 +11,7 @@ import { BrandAgentPolicyEnforcer } from "resource:///modules/brandbrowser/agent
 import {
   MAX_TAB_CAPTURE_BYTES,
   classifyResourceType,
+  concreteMime,
   formatBlockAttribution,
   httpAuthTarget,
   isNonFatalNavigationError,
@@ -20,20 +22,22 @@ import {
 const TYPE_DOCUMENT = 6;
 const TYPE_SUBDOCUMENT = 7;
 const MAX_CAPTURE_RULES_PER_TAB = 32;
-const OBSERVER_TOPICS = Object.freeze([
+export const OBSERVER_TOPICS = Object.freeze([
   "http-on-modify-request",
   "http-on-examine-response",
   "http-on-examine-cached-response",
+  "http-on-examine-merged-response",
+  "http-on-failed-opening-request",
   "http-on-stop-request",
 ]);
 
 function collectChannelHeaders(channel, kind = "request") {
   const list = [];
   const fn = kind === "response" ? "visitResponseHeaders" : "visitRequestHeaders";
-  if (typeof channel?.[fn] !== "function") {
-    return list;
-  }
   try {
+    if (typeof channel?.[fn] !== "function") {
+      return list;
+    }
     channel[fn]({
       visitHeader(name, value) {
         list.push([name, value]);
@@ -45,6 +49,63 @@ function collectChannelHeaders(channel, kind = "request") {
     } catch {}
   }
   return list;
+}
+
+// Necko exposes different counters at examine, cache merge and stop. Any
+// individual getter can throw before the corresponding data is available.
+function readChannelValue(read) {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
+
+function responseHeader(httpChan, headers, name) {
+  return headers.find(([key]) => String(key).toLowerCase() === name)?.[1] ??
+    readChannelValue(() => httpChan.getResponseHeader?.(name));
+}
+
+function responseBytes(httpChan, channel, headers) {
+  for (const read of [
+    () => httpChan.decodedBodySize,
+    () => httpChan.encodedBodySize,
+    () => httpChan.contentLength,
+    () => channel.contentLength,
+    () => responseHeader(httpChan, headers, "content-length"),
+    () => httpChan.transferSize,
+  ]) {
+    const bytes = readChannelValue(() => Number(read()));
+    if (Number.isInteger(bytes) && bytes > 0) {
+      return bytes;
+    }
+  }
+  return 0;
+}
+
+function responseMime(httpChan, channel, headers) {
+  return concreteMime(readChannelValue(() => httpChan.contentType)) ||
+    concreteMime(readChannelValue(() => channel.contentType)) ||
+    concreteMime(responseHeader(httpChan, headers, "content-type"));
+}
+
+function responseEncoding(httpChan, headers) {
+  return String(responseHeader(httpChan, headers, "content-encoding") ?? "").trim().toLowerCase();
+}
+
+function channelLiveness(channel) {
+  const ref = new WeakRef(channel);
+  return age => {
+    const current = ref.deref();
+    if (!current) {
+      return false;
+    }
+    if (typeof current.isPending !== "function" || current.isPending() !== false) {
+      return true;
+    }
+    // ContinueDoAuthRetry briefly clears isPending during modify-request.
+    return age < 200 && isSuccessNsResult(current.status);
+  };
 }
 
 function bytesFromByteArray(data) {
@@ -115,7 +176,7 @@ export class BrandAgentNetworkObserver {
     this.policyEnforcer = policyEnforcer ?? new BrandAgentPolicyEnforcer({ registry: this.registry });
     this._notifyStatus = typeof notifyStatus === "function" ? notifyStatus : () => {};
     this._captureMetaByRecord = new WeakMap();
-    this._docChannelTracker = new Map();
+    this._teeEntryByChannel = new WeakMap();
     this._registeredWith = null;
     if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function") {
       this.QueryInterface = ChromeUtils.generateQI(["nsIObserver"]);
@@ -151,8 +212,11 @@ export class BrandAgentNetworkObserver {
   observe(subject, topic) {
     if (topic === "http-on-modify-request") {
       this.onHttpModifyRequest(subject);
-    } else if (topic === "http-on-examine-response" || topic === "http-on-examine-cached-response") {
-      this.onHttpExamineResponse(subject);
+    } else if (topic === "http-on-examine-response" || topic === "http-on-examine-cached-response" ||
+               topic === "http-on-examine-merged-response") {
+      this.onHttpExamineResponse(subject, topic);
+    } else if (topic === "http-on-failed-opening-request") {
+      this.onHttpFailedOpeningRequest(subject);
     } else if (topic === "http-on-stop-request") {
       this.onHttpStopRequest(subject);
     }
@@ -186,8 +250,24 @@ export class BrandAgentNetworkObserver {
     return { ...found, info };
   }
 
+  _responseOwner(channel, key) {
+    // The original owner survives context disposal, process swaps and lease pauses.
+    const tracked = this.registry.findTabForChannelKey(key);
+    const found = tracked ?? this.findTabForChannel(channel);
+    if (!found) {
+      return null;
+    }
+    const { record } = found;
+    const info = readChannelValue(() => channel.loadInfo);
+    const isDoc = tracked?.isDoc ?? (numberOrZero(info?.externalContentPolicyType) === TYPE_DOCUMENT);
+    const current = tracked ? tracked.navigation === record.activeNavigation :
+      !record.activeNavigation?.staleChannelKeys?.has(key);
+    return { record, info, isDoc, current, navigation: tracked?.navigation ?? null };
+  }
+
   _hasTrackedTabs() {
-    return this.registry.sessions.size > 0 || this.registry.poolTabs.size > 0;
+    return this.registry.sessions.size > 0 || this.registry.poolTabs.size > 0 ||
+      this.registry.inFlightChannels.size > 0;
   }
 
   onHttpModifyRequest(subject) {
@@ -222,6 +302,7 @@ export class BrandAgentNetworkObserver {
           method: httpChan?.requestMethod ?? "GET",
           type: classifyResourceType(policyType),
         });
+        this.registry.untrackChannel(key);
         if (isDoc) {
           found.record.activeNavigation?.noteBlocked(attribution);
         }
@@ -247,20 +328,20 @@ export class BrandAgentNetworkObserver {
         httpChan.setRequestHeader("User-Agent", found.session.overrides.userAgent, false);
       } catch {}
     }
+    // Activity listeners can synchronously prune a failed request at start.
+    this.registry.trackChannel(key, found.record, { isDoc, policyType });
     found.record.network?.recordRequestStart({
       key,
       method: httpChan?.requestMethod ?? channel.requestMethod ?? "GET",
       url,
       type: classifyResourceType(policyType),
       requestHeaders: collectChannelHeaders(httpChan, "request"),
+      isPending: channelLiveness(channel),
+      onPruned: this.registry.untrackChannel.bind(this.registry),
     });
-    if (policyType === TYPE_DOCUMENT && key) {
+    if (isDoc) {
       found.record._lastDocChannelKey = key;
-      this._docChannelTracker.set(key, found.record.activeNavigation ?? null);
-      if (this._docChannelTracker.size > 500) {
-        const oldestKey = this._docChannelTracker.keys().next().value;
-        this._docChannelTracker.delete(oldestKey);
-      }
+      found.record.activeNavigation?.noteDocChannelStart?.(key);
     }
   }
 
@@ -379,6 +460,7 @@ export class BrandAgentNetworkObserver {
     try {
       const chunks = [];
       let total = 0;
+      let rawBytesReceived = 0;
       let truncated = false;
       const observer = this;
       const listener = {
@@ -387,6 +469,7 @@ export class BrandAgentNetworkObserver {
           this.originalListener?.onStartRequest?.(request);
         },
         onDataAvailable(request, inputStream, offset, count) {
+          rawBytesReceived += count;
           let outStream = inputStream;
           let outLen = count;
           let readConsumed = false;
@@ -422,6 +505,23 @@ export class BrandAgentNetworkObserver {
           }
         },
         onStopRequest(request, statusCode) {
+          // A retry can leave the previous tee in the listener chain.
+          const activeEntry = observer._teeEntryByChannel.get(channel);
+          if (activeEntry != null && activeEntry !== entryId) {
+            this.originalListener?.onStopRequest?.(request, statusCode);
+            return;
+          }
+          // Cache merging and sniffing can complete after listener attachment.
+          if (!contentEncoding || !mime) {
+            const headers = collectChannelHeaders(channel, "response");
+            contentEncoding ||= responseEncoding(channel, headers);
+            mime ||= responseMime(channel, request, headers);
+          }
+          if (contentEncoding && readChannelValue(() =>
+            observer._asInterface(channel, Ci.nsIEncodedChannel)?.hasContentDecompressed)) {
+            contentEncoding = "";
+          }
+          record.network?.recordBodySize(entryId, rawBytesReceived, !contentEncoding);
           const encoded = concatChunks(chunks, total);
           observer.decodeCompressedBytes(encoded, contentEncoding, channel, maxBodyBytes, truncated).then(decoded => {
             const meta = observer._captureMeta(record);
@@ -432,6 +532,9 @@ export class BrandAgentNetworkObserver {
                 mime,
               });
               return;
+            }
+            if (contentEncoding && !truncated && !decoded.truncated) {
+              record.network?.recordBodySize(entryId, decoded.bytes.byteLength, true);
             }
             const text = new TextDecoder("utf-8", { fatal: false }).decode(decoded.bytes);
             record.network?.recordResponseBody(entryId, text, { mime, truncated: Boolean(truncated || decoded.truncated) });
@@ -460,7 +563,7 @@ export class BrandAgentNetworkObserver {
     }
   }
 
-  onHttpExamineResponse(subject) {
+  onHttpExamineResponse(subject, topic = "http-on-examine-response") {
     if (!this._hasTrackedTabs()) {
       return;
     }
@@ -468,19 +571,17 @@ export class BrandAgentNetworkObserver {
     if (!httpChan) {
       return;
     }
-    const found = this.findTabForChannel(httpChan);
+    const key = channelCorrelationKey(httpChan);
+    const found = this._responseOwner(httpChan, key);
     if (!found) {
       return;
     }
-    const { record, info } = found;
-    const key = channelCorrelationKey(httpChan);
+    const { record, info, isDoc, current } = found;
     let status = 0;
-    let mime = "";
-    let bytes = 0;
     try { status = httpChan.responseStatus; } catch {}
-    try { mime = httpChan.contentType ?? ""; } catch {}
-    try { bytes = Math.max(0, Number(httpChan.contentLength) || 0); } catch {}
     const responseHeaders = collectChannelHeaders(httpChan, "response");
+    const mime = responseMime(httpChan, subject, responseHeaders);
+    const bytes = responseBytes(httpChan, subject, responseHeaders);
     const entry = record.network?.recordResponse({
       key,
       status,
@@ -488,13 +589,19 @@ export class BrandAgentNetworkObserver {
       responseHeaders,
       bytes,
     });
-    const isDoc = numberOrZero(info?.externalContentPolicyType) === TYPE_DOCUMENT;
-    const hasTrackedNav = this._docChannelTracker.has(key);
-    const trackedNav = hasTrackedNav ? this._docChannelTracker.get(key) : undefined;
-    if (isDoc && status > 0 && (!hasTrackedNav || trackedNav === record.activeNavigation)) {
+    if (isDoc && status > 0 && current) {
       record.activeNavigation?.noteResponseStatus(status);
     }
-    if (isDoc && status === 401) {
+    // An early prompt may already have settled the navigation waiter.
+    // A same-channel ContinueDoAuthRetry reuses key when credentials succeed,
+    // so any non-401/407 response on the current document clears the challenge.
+    const latestDocument = !record.activeNavigation && record._lastDocChannelKey === key;
+    if (isDoc && status > 0 && status !== 401 && status !== 407 && (current || latestDocument) &&
+        record.pendingAuthChallenge) {
+      clearHttpAuthState(this.registry.getSession?.(record.ownerSessionId), record);
+      this._notifyStatus();
+    }
+    if (isDoc && status === 401 && (current || latestDocument)) {
       let wwwAuth = "";
       try {
         wwwAuth = httpChan.getResponseHeader?.("WWW-Authenticate") ?? "";
@@ -525,31 +632,30 @@ export class BrandAgentNetworkObserver {
         };
       } catch {}
     }
-    if (!entry) {
+    // The initial 304 lacks the cached representation's headers. Wait for
+    // http-on-examine-merged-response before attaching a listener.
+    if (!entry || (topic === "http-on-examine-response" && status === 304) ||
+        this._teeEntryByChannel.get(httpChan) === entry.id) {
       return;
     }
     const rule = record.network?.shouldCapture(entry.url);
     if (!rule) {
       return;
     }
-    let contentEncoding = (responseHeaders.find(([name]) => /^content-encoding$/iu.test(name))?.[1] ?? "")
-      .trim().toLowerCase();
-    try {
-      if (typeof Ci !== "undefined" && Ci?.nsIEncodedChannel &&
-          httpChan instanceof Ci.nsIEncodedChannel && httpChan.hasContentDecompressed) {
-        contentEncoding = "";
-      }
-    } catch {}
-    const converterNeeded = Boolean(encodingConverterName(contentEncoding));
-    if (converterNeeded && !this._streamConverterService()) {
+    const contentEncoding = responseEncoding(httpChan, responseHeaders);
+    if (this.installResponseBodyTee(httpChan, record, entry.id, rule.maxBodyBytes, mime, contentEncoding)) {
+      this._teeEntryByChannel.set(httpChan, entry.id);
+    } else if (encodingConverterName(contentEncoding) && !this._streamConverterService()) {
       this._captureMeta(record).set(String(entry.id), {
         capture_status: "compressed_unavailable",
         encoding: encodingConverterName(contentEncoding),
         mime,
       });
-      return;
     }
-    this.installResponseBodyTee(httpChan, record, entry.id, rule.maxBodyBytes, mime, contentEncoding);
+  }
+
+  onHttpFailedOpeningRequest(subject) {
+    this.onHttpStopRequest(subject);
   }
 
   onHttpStopRequest(subject) {
@@ -560,37 +666,36 @@ export class BrandAgentNetworkObserver {
     if (!channel) {
       return;
     }
-    const found = this.findTabForChannel(channel);
+    const key = channelCorrelationKey(channel);
+    const found = this._responseOwner(channel, key);
     if (!found) {
       return;
     }
-    const { record, info } = found;
+    const { record, isDoc, current } = found;
     const httpChan = this._asInterface(channel, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null) ?? channel;
-    const key = channelCorrelationKey(channel);
-    let status = null;
-    let bytes = null;
-    try { status = httpChan.responseStatus; } catch {}
-    try {
-      const size = Number(httpChan.decodedBodySize ?? httpChan.transferSize ?? httpChan.contentLength ?? channel.contentLength);
-      if (Number.isFinite(size) && size >= 0) {
-        bytes = size;
+    const status = readChannelValue(() => httpChan.responseStatus);
+    const headers = collectChannelHeaders(httpChan, "response");
+    const bytes = responseBytes(httpChan, channel, headers);
+    let mime = responseMime(httpChan, channel, headers);
+    if (!mime && isDoc) {
+      const url = readChannelValue(() => channel.URI?.spec);
+      if (url && url === readChannelValue(() => record.browser?.currentURI?.spec)) {
+        mime = concreteMime(readChannelValue(() => record.browser.documentContentType));
       }
-    } catch {}
-    const nsStatus = channel.status ?? 0;
-    const netError = !isSuccessNsResult(nsStatus) ? nsResultName(nsStatus) : null;
-    const hasTrackedNav = this._docChannelTracker.has(key);
-    const trackedNav = hasTrackedNav ? this._docChannelTracker.get(key) : undefined;
-    if (hasTrackedNav) {
-      this._docChannelTracker.delete(key);
     }
-    const isDoc = numberOrZero(info?.externalContentPolicyType) === TYPE_DOCUMENT;
-    const tracker = isDoc && (!hasTrackedNav || trackedNav === record.activeNavigation)
-      ? record.activeNavigation : null;
+    const nsStatus = readChannelValue(() => channel.status) ?? 0;
+    const netError = !isSuccessNsResult(nsStatus) ? nsResultName(nsStatus) : null;
+    const tracker = isDoc && current ? record.activeNavigation : null;
     const effectiveStatus = status || tracker?.httpStatus || 0;
     const isTransition = netError === "NS_BINDING_REDIRECTED" ||
       ((netError === "NS_ERROR_NET_EMPTY_RESPONSE" || netError === "NS_ERROR_NET_ERROR_RESPONSE") &&
         effectiveStatus >= 400);
-    record.network?.recordFinished({ key, status, bytes, netError: isTransition ? null : netError });
+    this.registry.untrackChannel(key);
+    if (isDoc) {
+      found.navigation?.noteDocChannelStop?.(key);
+      record.activeNavigation?.noteDocChannelStop?.(key);
+    }
+    record.network?.recordFinished({ key, status, bytes, mime, netError: isTransition ? null : netError });
     if (!tracker) {
       return;
     }

@@ -157,19 +157,58 @@ export function isSuccessNsResult(status) {
   return (code & 0x80000000) === 0;
 }
 
+// A fallback key must not keep a channel without nsIIdentChannel alive.
+const anonymousChannelKeys = new WeakMap();
+
 export function channelCorrelationKey(channel) {
   if (!channel) {
     return null;
   }
   try {
-    if (typeof Ci !== "undefined" && Ci.nsIIdentChannel && channel instanceof Ci.nsIIdentChannel) {
+    if (typeof Ci !== "undefined" && Ci.nsIIdentChannel && channel instanceof Ci.nsIIdentChannel &&
+        channel.channelId != null) {
       return channel.channelId;
     }
   } catch {}
-  if (channel.channelId != null) {
-    return channel.channelId;
+  try {
+    if (channel.channelId != null) {
+      return channel.channelId;
+    }
+  } catch {}
+  if (!anonymousChannelKeys.has(channel)) {
+    anonymousChannelKeys.set(channel, Symbol());
   }
-  return channel;
+  return anonymousChannelKeys.get(channel);
+}
+
+export function effectiveTabUrl(record) {
+  for (const url of [record?.pendingAuthChallenge?.url, record?.pendingAuthPrompt?.url]) {
+    if (typeof url === "string" && url) {
+      return url;
+    }
+  }
+  const current = record?.browser?.currentURI?.spec;
+  return current && current !== "about:blank" ? current : record?.url || current || "";
+}
+
+export function rememberBlockedPromptUrl(record, result) {
+  const current = record.browser?.currentURI?.spec;
+  if (result.outcome === "prompt_blocked" && typeof result.url === "string" &&
+      result.url && result.url !== "about:blank" && (!current || current === "about:blank")) {
+    record.url = result.url;
+  }
+}
+
+export function clearHttpAuthState(session, record) {
+  const pending = record.pendingAuthPrompt;
+  record.pendingAuthPrompt = null;
+  record.pendingAuthChallenge = null;
+  if (Array.isArray(session?.blockedPrompts)) {
+    session.blockedPrompts = session.blockedPrompts.filter(
+      prompt => !(prompt.tab_id === record.id && prompt.type === "http_auth"),
+    );
+  }
+  pending?.resolve?.({ ok: false });
 }
 
 export function summarizeDialog(dialog) {
