@@ -849,6 +849,221 @@ brands:
 	}
 }
 
+func TestBrandUpdateShorthandPatchFlags(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+	const mgmtTok = "brand-update-mgmt-token-test"
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", mgmtTok)
+
+	type updateCall struct {
+		brand string
+		patch map[string]any
+	}
+	var mu sync.Mutex
+	var updates []updateCall
+	socket := testserver.Start(t, runtimeDir, "brandupd", "updateprof", func(r testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case "auth":
+			if r.String("token") != mgmtTok {
+				return nil, &protocol.Error{Code: -32001, Message: "bad token"}
+			}
+			return map[string]bool{"ok": true}, nil
+		case "brand.update":
+			var patch map[string]any
+			if err := json.Unmarshal(r.Params["patch"], &patch); err != nil {
+				return nil, &protocol.Error{Code: -32602, Message: "bad patch"}
+			}
+			updates = append(updates, updateCall{brand: r.String("brand"), patch: patch})
+			return map[string]any{"ok": true, "echo": mgmtTok}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	patchFile := filepath.Join(t.TempDir(), "brand-patch.json")
+	fileSpec := `{"agent":{"enabled":true,"navigate_allow":["https://file.example"]},"file_only":"keep","icon":"file-icon"}`
+	if err := os.WriteFile(patchFile, []byte(fileSpec), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		args      []string
+		wantBrand string
+		wantPatch map[string]any
+	}{
+		{
+			name:      "agent after positional brand",
+			args:      []string{"brand", "update", "Beta", "--agent", `{"enabled":true,"max_sessions":4}`},
+			wantBrand: "Beta",
+			wantPatch: map[string]any{"agent": map[string]any{"enabled": true, "max_sessions": float64(4)}},
+		},
+		{
+			name:      "positional brand after agent",
+			args:      []string{"brand", "update", "--agent", `{"enabled":false}`, "Beta"},
+			wantBrand: "Beta",
+			wantPatch: map[string]any{"agent": map[string]any{"enabled": false}},
+		},
+		{
+			name:      "brand flag",
+			args:      []string{"brand", "update", "--brand", "Beta", "--agent", `{"enabled":true}`},
+			wantBrand: "Beta",
+			wantPatch: map[string]any{"agent": map[string]any{"enabled": true}},
+		},
+		{
+			name: "all peer shorthand flags",
+			args: []string{"brand", "update", "Beta",
+				"--name", "New Name", "--slug", "new-name", "--color", "#123456", "--icon", "A",
+				"--archived=false", "--network", `{"route":"direct"}`, "--locale", `{"timezone":"UTC"}`,
+				"--privacy", `{"clear_on_exit":true}`, "--provenance-ack", `{"source":"test"}`},
+			wantBrand: "Beta",
+			wantPatch: map[string]any{
+				"name": "New Name", "slug": "new-name", "color": "#123456", "icon": "A", "archived": false,
+				"network": map[string]any{"route": "direct"}, "locale": map[string]any{"timezone": "UTC"},
+				"privacy": map[string]any{"clear_on_exit": true}, "provenance_ack": map[string]any{"source": "test"},
+			},
+		},
+		{
+			name:      "archived true when passed",
+			args:      []string{"brand", "update", "Beta", "--archived"},
+			wantBrand: "Beta",
+			wantPatch: map[string]any{"archived": true},
+		},
+		{
+			name: "patch merges with agent and scalar shorthand",
+			args: []string{"brand", "update", "Beta",
+				"--patch", `{"agent":{"enabled":true,"navigate_allow":["https://a.example"]},"color":"red","patch_only":true}`,
+				"--agent", `{"enabled":false,"max_sessions":2}`, "--color", "#00ff00"},
+			wantBrand: "Beta",
+			wantPatch: map[string]any{
+				"agent":      map[string]any{"enabled": false, "navigate_allow": []any{"https://a.example"}, "max_sessions": float64(2)},
+				"color":      "#00ff00",
+				"patch_only": true,
+			},
+		},
+		{
+			name: "from file merges with shorthand flags",
+			args: []string{"brand", "update", "Beta", "--from-file", patchFile,
+				"--agent", `{"max_sessions":3}`, "--icon", "cli-icon"},
+			wantBrand: "Beta",
+			wantPatch: map[string]any{
+				"agent":     map[string]any{"enabled": true, "navigate_allow": []any{"https://file.example"}, "max_sessions": float64(3)},
+				"file_only": "keep",
+				"icon":      "cli-icon",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			before := len(updates)
+			mu.Unlock()
+
+			var out, errOut bytes.Buffer
+			argv := append([]string{"--socket", socket, "--json"}, tc.args...)
+			code := Run(context.Background(), argv, strings.NewReader(""), &out, &errOut)
+			if code != 0 {
+				t.Fatalf("%v exit %d: %s", argv, code, errOut.String())
+			}
+			if strings.Contains(out.String(), mgmtTok) {
+				t.Fatalf("%v leaked management token in stdout: %s", argv, out.String())
+			}
+
+			mu.Lock()
+			if len(updates) != before+1 {
+				mu.Unlock()
+				t.Fatalf("update count = %d, want %d", len(updates), before+1)
+			}
+			got := updates[len(updates)-1]
+			mu.Unlock()
+			if got.brand != tc.wantBrand {
+				t.Fatalf("brand = %q, want %q", got.brand, tc.wantBrand)
+			}
+			if !reflect.DeepEqual(got.patch, tc.wantPatch) {
+				t.Fatalf("patch = %#v, want %#v", got.patch, tc.wantPatch)
+			}
+		})
+	}
+}
+
+func TestBrandUpdateRejectsInvalidPatchInputs(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", "brand-update-invalid-token")
+	missingSocket := filepath.Join(runtimeDir, "missing.sock")
+
+	tmp := t.TempDir()
+	badJSONFile := filepath.Join(tmp, "bad-patch.json")
+	if err := os.WriteFile(badJSONFile, []byte(`{"color":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	arrayJSONFile := filepath.Join(tmp, "array-patch.json")
+	if err := os.WriteFile(arrayJSONFile, []byte(`[{"color":"red"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	emptyJSONFile := filepath.Join(tmp, "empty-patch.json")
+	if err := os.WriteFile(emptyJSONFile, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	nullJSONFile := filepath.Join(tmp, "null-patch.json")
+	if err := os.WriteFile(nullJSONFile, []byte(`null`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name         string
+		args         []string
+		wantMessages []string
+	}{
+		{"missing brand", []string{"brand", "update", "--agent", `{"enabled":true}`}, []string{"requires <brand>"}},
+		{"invalid agent", []string{"brand", "update", "Beta", "--agent", `{"enabled":`}, []string{"--agent"}},
+		{"empty agent", []string{"brand", "update", "Beta", "--agent", ""}, []string{"--agent"}},
+		{"null agent", []string{"brand", "update", "Beta", "--agent", "null"}, []string{"--agent"}},
+		{"invalid network", []string{"brand", "update", "Beta", "--network", `{"route":`}, []string{"--network"}},
+		{"invalid locale", []string{"brand", "update", "Beta", "--locale", `{"timezone":`}, []string{"--locale"}},
+		{"invalid privacy", []string{"brand", "update", "Beta", "--privacy", `{"clear_on_exit":`}, []string{"--privacy"}},
+		{"invalid provenance ack", []string{"brand", "update", "Beta", "--provenance-ack", `{"source":`}, []string{"--provenance-ack"}},
+		{"invalid patch", []string{"brand", "update", "Beta", "--patch", `{"color":`}, []string{"--patch"}},
+		{"empty patch string", []string{"brand", "update", "Beta", "--patch", ""}, []string{"--patch"}},
+		{"empty patch object", []string{"brand", "update", "Beta", "--patch", `{}`}, []string{"--patch", "--agent"}},
+		{"empty from-file path", []string{"brand", "update", "Beta", "--from-file", ""}, []string{"--from-file"}},
+		{"invalid patch file", []string{"brand", "update", "Beta", "--from-file", badJSONFile}, nil},
+		{"array patch file", []string{"brand", "update", "Beta", "--from-file", arrayJSONFile}, nil},
+		{"null patch file", []string{"brand", "update", "Beta", "--from-file", nullJSONFile}, nil},
+		{"empty patch file", []string{"brand", "update", "Beta", "--from-file", emptyJSONFile}, []string{"--patch", "--from-file"}},
+		{"missing patch input", []string{"brand", "update", "Beta"}, []string{"--patch", "--from-file", "--agent", "--archived", "--provenance-ack"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			argv := append([]string{"--socket", missingSocket, "--json"}, tc.args...)
+			code := Run(context.Background(), argv, strings.NewReader(""), &out, &errOut)
+			if code != 2 {
+				t.Fatalf("%v exit = %d, want 2; stdout = %s, stderr = %s", argv, code, out.String(), errOut.String())
+			}
+			var payload struct {
+				Error browser.StructuredError `json:"error"`
+			}
+			if err := json.Unmarshal(errOut.Bytes(), &payload); err != nil {
+				t.Fatalf("stderr is not structured JSON: %q (%v)", errOut.String(), err)
+			}
+			if payload.Error.Code != "invalid_params" {
+				t.Fatalf("error code = %q, want invalid_params; stderr = %s", payload.Error.Code, errOut.String())
+			}
+			for _, want := range tc.wantMessages {
+				if !strings.Contains(payload.Error.Message, want) {
+					t.Fatalf("error message %q does not contain %q", payload.Error.Message, want)
+				}
+			}
+		})
+	}
+}
+
 func TestBrandApplyYAMLDiffingAndDryRun(t *testing.T) {
 	runtimeDir := testserver.Runtime(t)
 	t.Setenv("STRATACAT_SESSION", "")

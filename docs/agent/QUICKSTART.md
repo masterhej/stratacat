@@ -44,6 +44,13 @@ stratacat-agent brand create \
   --agent '{"enabled":true,"navigate_allow":["https://*.example.com"],"max_sessions_per_brand":4}'
 ```
 
+Update the agent policy on an existing brand with `brand update`. Shorthand flags are merged into the patch, and `--patch` or `--from-file` can be used for larger changes:
+
+```bash
+stratacat-agent brand update "Acme Local" \
+  --agent '{"enabled":true,"navigate_allow":["https://*.example.com","https://portal.example.com"],"max_sessions_per_brand":4}'
+```
+
 ## 3. Start a Session and Take Your First Actions
 
 ```bash

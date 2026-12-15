@@ -87,6 +87,11 @@ function snakeBrandStatus(brand) {
   return brand.archived ? "archived" : "active";
 }
 
+function sessionTabUrl(record) {
+  const current = record.browser?.currentURI?.spec;
+  return current && current !== "about:blank" ? current : record.url || current || "";
+}
+
 function joinSessionDir(downloadRoot, sessionId) {
   if (!downloadRoot) {
     return "";
@@ -725,7 +730,7 @@ export class BrandAgentSessionService {
       throw error;
     }
     this.policyEnforcer.publishContentPolicies();
-    this.persistSessionRegistry().catch(() => {});
+    await this.persistSessionRegistry();
     this._notifyStatus();
     return {
       session_id: session.id,
@@ -743,6 +748,95 @@ export class BrandAgentSessionService {
       orphan_grace_s: session.orphanGraceS,
       holder: summarizeHolder(session),
     };
+  }
+
+  _waitForStartupWindow(session) {
+    const topic = "browser-delayed-startup-finished";
+    return new Promise(resolve => {
+      let timer;
+      const finish = () => {
+        if (session._cancelStartupWait !== finish) {
+          return;
+        }
+        delete session._cancelStartupWait;
+        if (timer != null) {
+          this._clearTimer(timer);
+        }
+        try { Services.obs.removeObserver(finish, topic); } catch {}
+        resolve();
+      };
+      session._cancelStartupWait = finish;
+      try {
+        timer = this._setTimer(finish, 2000);
+        Services.obs.addObserver(finish, topic);
+      } catch {
+        // Fall through to the normal window check if startup observation is unavailable.
+        finish();
+      }
+    });
+  }
+
+  async _restoreSessionTabs(session) {
+    const lost = [];
+    const pending = session._pendingRestoreTabs;
+    if (!pending.length) {
+      return lost;
+    }
+    if (typeof Services !== "undefined" && Services.startup?.startingUp &&
+        Services.obs?.addObserver && !this.tabController._browserWindow()) {
+      await this._waitForStartupWindow(session);
+    }
+
+    const seen = new Set();
+    // Keep the current entry available to registry writes until its open attempt settles.
+    for (; pending.length; pending.shift()) {
+      this.requireSession(session.id);
+      const saved = pending[0];
+      const tab_id = typeof saved?.tab_id === "string" ? saved.tab_id : "";
+      const url = typeof saved?.url === "string" ? saved.url : "";
+      if (!tab_id) {
+        lost.push({ tab_id, url, reason: "invalid_tab_id" });
+        continue;
+      }
+      if (seen.has(tab_id)) {
+        continue;
+      }
+      seen.add(tab_id);
+      if (url !== "about:blank" && !/^https?:\/\//iu.test(url)) {
+        lost.push({ tab_id, url, reason: "invalid_scheme" });
+        continue;
+      }
+      let result;
+      try {
+        result = await this.tabController.openTab(session, {
+          tab_id, url, viewport: saved.viewport, block_media: saved.block_media === true,
+        });
+      } catch (error) {
+        lost.push({ tab_id, url, reason: error?.agentData?.reason ?? error?.agentCode ?? "tab_open_failed" });
+        continue;
+      }
+      this.requireSession(session.id);
+      const record = session.tabs.get(tab_id);
+      let reason;
+      if (!record) {
+        reason = "tab_closed";
+      } else if (result.outcome === "blocked" || result.blocked) {
+        reason = result.blocked_reason ?? result.blocked?.reason ?? "origin_not_allowed";
+      } else if (result.outcome === "error" || result.outcome === "timeout") {
+        reason = result.outcome;
+      } else if (!this.policyEnforcer.isNavigationAllowedForTab(session, record, sessionTabUrl(record))) {
+        reason = "origin_not_allowed";
+      }
+      if (reason) {
+        if (record) {
+          this.tabController.discardOpenedTab(session, record);
+        }
+        lost.push({ tab_id, url, reason });
+      }
+    }
+    // Stop and expiry cancel pending navigation. Never return a partial attach in that case.
+    this.requireSession(session.id);
+    return lost;
   }
 
   async attachSession({ session_id, session_token } = {}, meta = {}) {
@@ -801,13 +895,7 @@ export class BrandAgentSessionService {
         if (!this.registry.recoveredSessions.has(sid) || this.registry.getSession(sid)) {
           const live = this.registry.getSession(sid);
           if (live && !this.registry.isTerminalSession(live)) {
-            if (!constantTimeEqual(live.token, session_token)) {
-              throw agentError("invalid_session_token", "Invalid per-session token", { rpcCode: -32001 });
-            }
-            if (meta.connectionId || typeof meta.sendEvent === "function") {
-              this.bindConnectionToSession(sid, meta.connectionId ?? null, { sendEvent: meta.sendEvent });
-            }
-            return { ok: true, recovered: false, ...this.sessionStatus(sid) };
+            return this.attachSession({ session_id: sid, session_token }, meta);
           }
           if (this.registry.expiredTokenMatchesSession(sid, session_token)) {
             throw agentError("session_expired", "Agent session has expired", { rpcCode: -32001 });
@@ -866,12 +954,15 @@ export class BrandAgentSessionService {
           connectionId: meta.connectionId ?? null,
           peerPid: meta.peerPid,
         });
-        if (recovered.requestedNarrowOrigins && !filteredRequested?.length) {
+        if ((recovered.requestedNarrowOrigins || savedPatterns) && !filteredRequested?.length) {
+          // Keep the restriction on subsequent policy refreshes, even when no pattern currently matches.
+          rehydrated.requestedOriginPatterns = Object.freeze([...(savedPatterns ?? [])]);
           rehydrated.requestedNarrowOrigins = true;
           rehydrated.allowedOrigins = [];
           rehydrated.policyOrigins = [];
         }
 
+        rehydrated._pendingRestoreTabs = Array.isArray(recovered.tabs) ? [...recovered.tabs] : [];
         this.registry.registerSession(rehydrated);
         this.syncBrandGeoOverride(brandRecord.uuid);
         this.rescheduleSessionExpiry(rehydrated);
@@ -879,12 +970,24 @@ export class BrandAgentSessionService {
           this.bindConnectionToSession(sid, meta.connectionId ?? null, { sendEvent: meta.sendEvent });
         }
         this.policyEnforcer.publishContentPolicies();
-        this.persistSessionRegistry().catch(() => {});
+        // Publish the promise before opening a tab can trigger synchronous browser callbacks.
+        rehydrated.restorePromise = Promise.resolve().then(() => {
+          this.requireSession(sid);
+          return this._restoreSessionTabs(rehydrated);
+        });
+        let lostTabs;
+        try {
+          lostTabs = await rehydrated.restorePromise;
+        } finally {
+          delete rehydrated._pendingRestoreTabs;
+          delete rehydrated.restorePromise;
+        }
+        await this.persistSessionRegistry();
         this._notifyStatus();
         return {
           ok: true,
           recovered: true,
-          lost_tabs: Array.isArray(recovered.tabs) ? recovered.tabs : [],
+          lost_tabs: lostTabs,
           ...this.sessionStatus(sid),
         };
       }
@@ -906,9 +1009,13 @@ export class BrandAgentSessionService {
         });
       }
     }
+    if (existing.restorePromise) {
+      await existing.restorePromise;
+    }
     this.requireSession(sid);
     this.bindConnectionToSession(existing.id, meta.connectionId ?? null, { sendEvent: meta.sendEvent });
     this.touchSession(existing);
+    await this.persistSessionRegistry();
     return {
       ok: true,
       recovered: false,
@@ -1091,8 +1198,12 @@ export class BrandAgentSessionService {
     }
   }
 
-  withSessionMutation(sessionId, controlLane, operation, tabId = null, { captureTabDelta = false, allowDuringHandoff = false } = {}) {
+  async withSessionMutation(sessionId, controlLane, operation, tabId = null, { captureTabDelta = false, allowDuringHandoff = false } = {}) {
     const session = this.requireSession(sessionId);
+    if (!controlLane && session.restorePromise) {
+      await session.restorePromise;
+      this.requireSession(sessionId);
+    }
     this.touchSession(session);
     const record = tabId != null ? this._tabResolver(session, tabId) : null;
     if (!controlLane) {
@@ -1149,6 +1260,8 @@ export class BrandAgentSessionService {
 
   summarizeTab(record) {
     const base = this.registry.serializeTab(record);
+    base.url = sessionTabUrl(record);
+    base.block_media = Boolean(record.blockMedia);
     if (record?.lastChallenge) {
       return { ...base, challenge: record.lastChallenge };
     }
@@ -1240,6 +1353,7 @@ export class BrandAgentSessionService {
     session.status = finalStatus;
     session.stopReason = reason;
     session.paused = true;
+    session._cancelStartupWait?.();
     if (session.expiryTimer != null) {
       this._clearTimer(session.expiryTimer);
       session.expiryTimer = null;
@@ -1320,7 +1434,7 @@ export class BrandAgentSessionService {
     this.registry.unregisterSession(session);
     this.syncBrandGeoOverride(session.brandUuid);
     if (reason !== "shutdown") {
-      this.persistSessionRegistry().catch(() => {});
+      await this.persistSessionRegistry();
     }
     this.wakeBrandSlotWaiters(session.brandUuid);
     this._notifyStatus();
@@ -1370,6 +1484,18 @@ export class BrandAgentSessionService {
       if (this.registry.isTerminalSession(s) || numberOrZero(s.expiresAt) <= now) {
         continue;
       }
+      const tabs = Array.from(s.tabs.values(), t => ({
+        tab_id: t.id,
+        url: sessionTabUrl(t),
+        viewport: t.viewport,
+        block_media: Boolean(t.blockMedia),
+      }));
+      // openTab registers the live record before its navigation finishes.
+      for (const saved of s._pendingRestoreTabs ?? []) {
+        if (!s.tabs.has(saved?.tab_id)) {
+          tabs.push(saved);
+        }
+      }
       entries.push({
         id: s.id,
         brandUuid: s.brandUuid,
@@ -1390,11 +1516,14 @@ export class BrandAgentSessionService {
         overrides: s.overrides ?? null,
         trace: Boolean(s.trace),
         onErrorScreenshot: Boolean(s.onErrorScreenshot),
-        tabs: Array.from(s.tabs.values(), t => ({
-          tab_id: t.id,
-          url: t.browser?.currentURI?.spec ?? t.url ?? "",
-        })),
+        tabs,
       });
+    }
+    // A write for one session must not erase other sessions awaiting attachment.
+    for (const recovered of this.registry.recoveredSessions.values()) {
+      if (Number(recovered.expiresAt) > now && !this.registry.getSession(recovered.id)) {
+        entries.push(recovered);
+      }
     }
     return entries;
   }
@@ -1632,7 +1761,7 @@ export class BrandAgentSessionService {
     this._shuttingDown = true;
     this.stopDailyCatalogBackup();
 
-    // Snapshot active sessions & their live tabs BEFORE closing them so lost_tabs on restart is accurate.
+    // Snapshot active sessions and their tabs before shutdown closes them.
     const shutdownSnapshot = this._buildRegistryEntries();
 
     // Clear every session expiry/orphan timer upfront, then run cancellation-first teardown.
@@ -1657,7 +1786,7 @@ export class BrandAgentSessionService {
     this.registry.brandLocks.clearAll();
     this._brandSlotWaiters.cancelAll("shutdown");
 
-    // Rewrite persisted session registry after shutdown teardown so lost_tabs matches live pre-shutdown tabs.
+    // Save the pre-shutdown snapshot for session.attach.
     await this.persistSessionRegistry(shutdownSnapshot).catch(() => {});
     await this.writer?.flush?.().catch(() => {});
     this._downloadsObserverReady = null;

@@ -10,6 +10,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Minor releases (`1.x.0`):** Backward-compatible additive RPC methods, optional parameters, and new response fields. Protocol version bumps minor (`1.1` to `1.2`). Clients negotiate capabilities via `agent.info`.
 - **Major releases (`x.0.0`):** Breaking RPC schema, authentication, or CLI contract changes. Protocol version bumps major.
 
+## [1.2.3] - 2026-12-14
+
+### Fixed
+- Crash recovery via `session.attach` (`recovered: true`) now reopens persisted session tabs with their original `tab_id`, URL, viewport, and `block_media` settings instead of placing them in `lost_tabs`, and awaits `agent-sessions.json` persistence across session and tab mutations so immediate `SIGKILL` crashes do not lose live tab state.
+- Added `--agent` and peer shorthand patch flags (`--name`, `--slug`, `--color`, `--icon`, `--archived`, `--network`, `--locale`, `--privacy`, `--provenance-ack`) to `stratacat-agent brand update` alongside `--patch` and `--from-file`.
+
 ## [1.2.2] - 2026-12-13
 
 ### Fixed

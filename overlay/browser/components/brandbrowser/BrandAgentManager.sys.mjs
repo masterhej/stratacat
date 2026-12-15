@@ -299,6 +299,8 @@ export const BrandAgentManager = {
     const validation = validateRpcParams(method, params);
     if (!validation.ok) throw agentError("invalid_params", validation.errors.join("; "), { rpcCode: -32602 });
     const cleanParams = Object.fromEntries(Object.entries(params).filter(([, v]) => v != null));
+    // Only session recovery may supply an ID when opening a tab.
+    if (method === "tab.open") delete cleanParams.tab_id;
     return artifactsService.runWithTrace(method, cleanParams, () => this._dispatchCore(method, cleanParams, meta), {
       errorScreenshotHook: (s, m, p) => this._maybeAttachErrorScreenshot(s, m, p),
     });
@@ -312,36 +314,41 @@ export const BrandAgentManager = {
     const observerLane = isObserverLaneMethod(method);
     const mutate = (op, { control = controlLane, captureTabDelta = false, allowDuringHandoff = false } = {}) =>
       sessionService.withSessionMutation(params.session_id, control, op, params.tab_id, { captureTabDelta, allowDuringHandoff });
-    const persist = () => sessionService.persistSessionRegistry().catch(() => {});
+    const persistMutation = async mutation => {
+      const result = await mutation;
+      await sessionService.persistSessionRegistry();
+      return result;
+    };
 
     if (INPUT_ACTIONS.has(method)) {
       return mutate(s => navService.performInput(s, method.slice(6), params), { captureTabDelta: true });
     }
     switch (method) {
       case "tab.open":
-        return mutate(async s => { const r = await tabController.openTab(s, params); persist(); return r; });
+        return mutate(s => persistMutation(tabController.openTab(s, params)));
       case "tab.claim": {
         const s = sessionService.requireSession(params.session_id);
         sessionService.touchSession(s);
         sessionService.assertSessionMutable(s);
-        const r = await tabController.claimTab(params);
-        persist();
-        return r;
+        return persistMutation(tabController.claimTab(params));
       }
       case "tab.close":
       case "tab.release": {
         const s = sessionService.requireSession(params.session_id);
+        // These paths resolve the tab before entering the mutation queue.
+        if (!controlLane && s.restorePromise) {
+          await s.restorePromise;
+          sessionService.requireSession(params.session_id);
+        }
         const rec = this._tab(s, params.tab_id);
         if (method === "tab.close" && !rec.sharedByUser) {
-          return mutate(async sess => { const r = await tabController.closeTab(sess, params.tab_id); persist(); return r; });
+          return mutate(sess => persistMutation(tabController.closeTab(sess, params.tab_id)));
         }
         sessionService.touchSession(s);
         sessionService.assertSessionMutable(s, rec);
-        const r = method === "tab.close"
-          ? await tabController.closeTab(s, params.tab_id)
-          : await tabController.releaseTab(s, rec, null, { to: params.to ?? "human" });
-        persist();
-        return r;
+        return persistMutation(method === "tab.close"
+          ? tabController.closeTab(s, params.tab_id)
+          : tabController.releaseTab(s, rec, null, { to: params.to ?? "human" }));
       }
       case "tab.navigate": return mutate(s => navService.navigateTab(s, params), { captureTabDelta: true });
       case "page.snapshot": return mutate(s => navService.capturePageSnapshot(s, params));

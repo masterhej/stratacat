@@ -198,6 +198,11 @@ export class BrandAgentTabController {
     openerTabId = null,
     popup = false,
   } = {}) {
+    if (this.registry.tabsById.has(id)) {
+      throw agentError("invalid_params", "Tab ID is already registered", {
+        agentData: { reason: "tab_id_collision" },
+      });
+    }
     const record = {
       id,
       tab,
@@ -870,7 +875,12 @@ export class BrandAgentTabController {
     });
   }
 
-  async openTab(session, { url, viewport, block_media = false, wait_until = "load", timeout_ms = 30000 } = {}) {
+  async openTab(session, { tab_id, url, viewport, block_media = false, wait_until = "load", timeout_ms = 30000 } = {}) {
+    if (tab_id !== undefined && this.registry.tabsById.has(tab_id)) {
+      throw agentError("invalid_params", "Tab ID is already registered", {
+        agentData: { reason: "tab_id_collision" },
+      });
+    }
     const brand = this.catalog?.getCachedBrand?.(session.brandUuid);
     if (!brand?.agentAllowed || this.catalog?.isDeletionPendingCached?.(session.brandUuid)) {
       throw agentError("brand_not_found", "The session profile no longer exists");
@@ -898,24 +908,30 @@ export class BrandAgentTabController {
     } finally {
       this._openingManagedTab = false;
     }
-    markAgentTabAttributes(tab, { owned: true, ephemeral: true });
-    const browser = tab.linkedBrowser;
-    const record = this.createTabRecord(session, {
-      tab,
-      browser,
-      window,
-      viewport: size,
-      blockMedia: block_media,
-      url,
-    });
-    const tracker = new TabNavigationTracker({
-      requestedUrl: url,
-      action: "open",
-      waitUntil: url === "about:blank" ? "none" : wait_until,
-    });
-    record.activeNavigation = tracker;
-    let waitPromise = null;
+    let record;
+    let waitPromise;
+    let navResult;
     try {
+      if (this.registry.requireSession(session.id) !== session) {
+        throw agentError("lease_revoked", "The session changed while opening a tab");
+      }
+      markAgentTabAttributes(tab, { owned: true, ephemeral: true });
+      const browser = tab.linkedBrowser;
+      record = this.createTabRecord(session, {
+        id: tab_id,
+        tab,
+        browser,
+        window,
+        viewport: size,
+        blockMedia: block_media,
+        url,
+      });
+      const tracker = new TabNavigationTracker({
+        requestedUrl: url,
+        action: "open",
+        waitUntil: url === "about:blank" ? "none" : wait_until,
+      });
+      record.activeNavigation = tracker;
       this.leaseBrowser(session, browser, size);
       if (block_media) {
         this.policyEnforcer.publishContentPolicies();
@@ -924,16 +940,18 @@ export class BrandAgentTabController {
       if (url !== "about:blank") {
         browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
       }
+      this._notifyStatus();
+      navResult = await waitPromise;
     } catch (error) {
-      record.activeNavigation = null;
-      this.detachTabListeners(record);
-      this.removeSessionTab(session, record);
-      this.safeCloseAgentTab(tab);
       waitPromise?.catch?.(() => {});
+      if (!record) {
+        this.safeCloseAgentTab(tab);
+      } else if (!this.registry.isTerminalSession(session)) {
+        // Terminal sessions already own cleanup, including the keep_tabs decision.
+        this.discardOpenedTab(session, record);
+      }
       throw error;
     }
-    this._notifyStatus();
-    const navResult = await waitPromise;
     if (navResult.outcome === "blocked" && navResult.blocked) {
       navResult.blocked_reason = navResult.blocked.reason ?? "origin_not_allowed";
       navResult.blocked_stage = navResult.blocked.stage ?? "redirect";
@@ -945,6 +963,21 @@ export class BrandAgentTabController {
       ...this.registry.serializeTab(record),
       ...navResult,
     };
+  }
+
+  discardOpenedTab(session, record) {
+    if (session.tabs.get(record.id) !== record) {
+      return;
+    }
+    this.cancelDialogsForTab(session, record);
+    if (Array.isArray(session.blockedPrompts)) {
+      session.blockedPrompts = session.blockedPrompts.filter(p => p.tab_id !== record.id);
+    }
+    this.removeSessionTab(session, record);
+    this.clearAgentTabLease(record);
+    this.safeCloseAgentTab(record.tab);
+    this.registry.wakeTabClaimWaiters(record.id, true);
+    this._notifyStatus();
   }
 
   listTabs(sessionId, { include_pool = false } = {}) {

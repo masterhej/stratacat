@@ -24,7 +24,8 @@ stateDiagram-v2
 
 Notes:
 - Sliding idle TTL resets on every valid RPC call up to `hard_ttl_s` (max 8 hours).
-- On browser crash or restart, live sessions recorded in `agent-sessions.json` (storing SHA-256 token hashes only, preserving narrowed `allowed_origins`) can be rehydrated via `session.attach` (`recovered: true`, listing `lost_tabs`).
+- After a crash or restart, `session.attach` recovers live sessions from `agent-sessions.json` using SHA-256 token hashes and preserves narrowed `allowed_origins`. With `recovered: true`, it reopens permitted tabs with their original `tab_id`, URL, viewport, and `block_media` setting. Only tabs that could not be restored appear in `lost_tabs`, each with its ID, URL, and reason.
+- During recovery, registry writes and shutdown snapshots include tabs still waiting to reopen. Concurrent attaches and queued mutations wait for restoration to finish. Stop, expiry, and shutdown cancel any wait for a browser window.
 
 ## 2. Tab Lease Lifecycle
 

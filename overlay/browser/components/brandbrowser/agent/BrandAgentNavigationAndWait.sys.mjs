@@ -318,7 +318,7 @@ export class BrandAgentNavigationAndWait {
         ...this._summarizeTab(record),
         ...navResult,
       };
-      this._onTabMutated(session, record);
+      await this._onTabMutated(session, record);
       return await this.annotateChallenge(session, record, result, { forceScan: true });
     } finally {
       if (effectiveWaitUntil === "none" && beforeunload != null) {

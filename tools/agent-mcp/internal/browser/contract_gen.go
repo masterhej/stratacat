@@ -5,7 +5,7 @@ import "encoding/json"
 
 const (
 	ProtocolVersion = "1.2"
-	ServerVersion   = "1.2.2"
+	ServerVersion   = "1.2.3"
 )
 
 type ToolAnnotations struct {

@@ -102,6 +102,33 @@ func parseJSONObjectFlag(raw string) (map[string]any, error) {
 	return m, nil
 }
 
+func parseRequiredJSONObjectFlag(raw string) (map[string]any, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, errors.New("expected a valid JSON object")
+	}
+	return parseJSONObjectFlag(raw)
+}
+
+func mergePatchObject(dst, src map[string]any) {
+	for key, value := range src {
+		mergePatchField(dst, key, value)
+	}
+}
+
+func mergePatchField(dst map[string]any, key string, value any) {
+	srcObject, srcIsObject := value.(map[string]any)
+	if srcIsObject {
+		dstObject, dstIsObject := dst[key].(map[string]any)
+		if !dstIsObject {
+			dstObject = make(map[string]any, len(srcObject))
+			dst[key] = dstObject
+		}
+		mergePatchObject(dstObject, srcObject)
+		return
+	}
+	dst[key] = value
+}
+
 func runBrandCommand(ctx context.Context, sub string, args []string, o options, out io.Writer, seenTokens *[]string) error {
 	fs := flag.NewFlagSet("brand "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -205,6 +232,16 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 	case "update":
 		patchRaw := fs.String("patch", "", "JSON patch object")
 		fromFile := fs.String("from-file", "", "Path to JSON patch file")
+		name := fs.String("name", "", "Brand profile name")
+		slug := fs.String("slug", "", "Brand slug")
+		color := fs.String("color", "", "Brand accent color")
+		icon := fs.String("icon", "", "Brand icon or monogram")
+		archived := fs.Bool("archived", false, "Archive or unarchive the brand")
+		agentJSON := fs.String("agent", "", "JSON object for agent policy")
+		networkJSON := fs.String("network", "", "JSON object for network route")
+		localeJSON := fs.String("locale", "", "JSON object for locale defaults")
+		privacyJSON := fs.String("privacy", "", "JSON object for privacy settings")
+		ackRaw := fs.String("provenance-ack", "", "JSON provenance_ack object")
 		if err := parseFlagsWithOptions(fs, args, &o); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				printHelp()
@@ -218,23 +255,74 @@ func runBrandCommand(ctx context.Context, sub string, args []string, o options, 
 		if brandID == "" {
 			return invalidParamsError(errors.New("brand update requires <brand>"))
 		}
-		var patch map[string]any
-		if *fromFile != "" {
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) {
+			visited[f.Name] = true
+		})
+		patch := map[string]any{}
+		if visited["from-file"] {
+			if strings.TrimSpace(*fromFile) == "" {
+				return invalidParamsError(errors.New("--from-file: path is empty"))
+			}
 			data, err := os.ReadFile(*fromFile)
 			if err != nil {
 				return invalidParamsError(err)
 			}
-			if err := json.Unmarshal(data, &patch); err != nil {
-				return invalidParamsError(err)
+			var filePatch map[string]any
+			if err := json.Unmarshal(data, &filePatch); err != nil {
+				return invalidParamsError(fmt.Errorf("parse %s: %w", *fromFile, err))
 			}
-		} else if *patchRaw != "" {
-			var err error
-			patch, err = parseJSONObjectFlag(*patchRaw)
+			if filePatch == nil {
+				return invalidParamsError(fmt.Errorf("parse %s: expected a valid JSON object", *fromFile))
+			}
+			mergePatchObject(patch, filePatch)
+		}
+		if visited["patch"] {
+			inlinePatch, err := parseRequiredJSONObjectFlag(*patchRaw)
 			if err != nil {
-				return invalidParamsError(err)
+				return invalidParamsError(fmt.Errorf("--patch: %w", err))
 			}
-		} else {
-			return invalidParamsError(errors.New("brand update requires --patch or --from-file"))
+			mergePatchObject(patch, inlinePatch)
+		}
+		for _, item := range []struct {
+			flag  string
+			key   string
+			value string
+		}{
+			{"name", "name", *name},
+			{"slug", "slug", *slug},
+			{"color", "color", *color},
+			{"icon", "icon", *icon},
+		} {
+			if visited[item.flag] {
+				patch[item.key] = item.value
+			}
+		}
+		if visited["archived"] {
+			patch["archived"] = *archived
+		}
+		for _, item := range []struct {
+			flag string
+			key  string
+			raw  string
+		}{
+			{"agent", "agent", *agentJSON},
+			{"network", "network", *networkJSON},
+			{"locale", "locale", *localeJSON},
+			{"privacy", "privacy", *privacyJSON},
+			{"provenance-ack", "provenance_ack", *ackRaw},
+		} {
+			if !visited[item.flag] {
+				continue
+			}
+			obj, err := parseRequiredJSONObjectFlag(item.raw)
+			if err != nil {
+				return invalidParamsError(fmt.Errorf("--%s: %w", item.flag, err))
+			}
+			mergePatchField(patch, item.key, obj)
+		}
+		if len(patch) == 0 {
+			return invalidParamsError(errors.New("brand update requires at least one patch input: --patch, --from-file, --name, --slug, --color, --icon, --archived, --agent, --network, --locale, --privacy, or --provenance-ack"))
 		}
 		return callManagementRPC(ctx, o, "brand.update", map[string]any{"brand": brandID, "patch": patch}, out, seenTokens)
 
