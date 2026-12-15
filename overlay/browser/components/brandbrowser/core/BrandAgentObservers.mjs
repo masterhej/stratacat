@@ -603,6 +603,25 @@ export class TabNetworkRing {
     return entry ?? null;
   }
 
+  updateEntryMetrics(entryId, { bytes = null, mime = "" } = {}) {
+    const id = String(entryId ?? "");
+    for (let index = this._entries.length - 1; index >= 0; index--) {
+      const entry = this._entries[index];
+      if (entry.id !== id) {
+        continue;
+      }
+      if (Number.isInteger(bytes) && bytes > entry.bytes) {
+        entry.bytes = bytes;
+      }
+      const normalizedMime = concreteMime(mime);
+      if (!entry.mime && normalizedMime) {
+        entry.mime = normalizedMime;
+      }
+      return entry;
+    }
+    return null;
+  }
+
   recordBlocked({
     key = null,
     url = "",

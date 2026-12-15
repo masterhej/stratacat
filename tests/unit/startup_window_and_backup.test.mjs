@@ -253,8 +253,7 @@ test("normal GUI startup disables all browser backup defaults and respects overr
 test("backup patch follows 0031 and guards the Firefox Documents directory paths", () => {
   const name = "0032-backup-service-quiet-docsdir.patch";
   const series = readFileSync(new URL("../../patches/series", import.meta.url), "utf8");
-  assert.ok(series.includes("0031-sigterm-graceful-shutdown.patch\n" + name +
-    "\n\n# --- Upstream Mozilla Security Backports"));
+  assert.ok(series.includes("0031-sigterm-graceful-shutdown.patch\n" + name + "\n"));
   const patch = readFileSync(new URL("../../patches/" + name, import.meta.url), "utf8");
   const file = "browser/components/backup/BackupService.sys.mjs";
   assert.ok(patch.startsWith(`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n`));

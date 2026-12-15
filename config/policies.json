@@ -196,6 +196,14 @@
         "Value": false,
         "Status": "locked"
       },
+      "extensions.systemAddon.update.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "extensions.systemAddon.update.url": {
+        "Value": "",
+        "Status": "locked"
+      },
       "extensions.getAddons.showPane": {
         "Value": false,
         "Status": "locked"

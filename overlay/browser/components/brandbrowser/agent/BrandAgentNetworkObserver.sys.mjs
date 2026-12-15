@@ -22,6 +22,8 @@ import {
 const TYPE_DOCUMENT = 6;
 const TYPE_SUBDOCUMENT = 7;
 const MAX_CAPTURE_RULES_PER_TAB = 32;
+const MAX_RECENT_CHANNEL_ENTRIES = 256;
+const HEADER_ENCODER = new TextEncoder();
 export const OBSERVER_TOPICS = Object.freeze([
   "http-on-modify-request",
   "http-on-examine-response",
@@ -66,7 +68,25 @@ function responseHeader(httpChan, headers, name) {
     readChannelValue(() => httpChan.getResponseHeader?.(name));
 }
 
-function responseBytes(httpChan, channel, headers) {
+function serializedResponseHeaderBytes(headers) {
+  if (!Array.isArray(headers) || !headers.length) {
+    return 0;
+  }
+  let bytes = 16;
+  let count = 0;
+  for (const header of headers) {
+    if (!Array.isArray(header)) {
+      continue;
+    }
+    const [name, value] = header;
+    bytes += HEADER_ENCODER.encode(String(name ?? "")).byteLength +
+      HEADER_ENCODER.encode(String(value ?? "")).byteLength + 4;
+    count++;
+  }
+  return count ? bytes : 0;
+}
+
+function responseBytes(httpChan, channel, headers, status = 0) {
   for (const read of [
     () => httpChan.decodedBodySize,
     () => httpChan.encodedBodySize,
@@ -79,6 +99,10 @@ function responseBytes(httpChan, channel, headers) {
     if (Number.isInteger(bytes) && bytes > 0) {
       return bytes;
     }
+  }
+  const redirectStatus = Number(status);
+  if (redirectStatus >= 300 && redirectStatus < 400 && redirectStatus !== 304 && headers.length > 0) {
+    return serializedResponseHeaderBytes(headers);
   }
   return 0;
 }
@@ -177,6 +201,7 @@ export class BrandAgentNetworkObserver {
     this._notifyStatus = typeof notifyStatus === "function" ? notifyStatus : () => {};
     this._captureMetaByRecord = new WeakMap();
     this._teeEntryByChannel = new WeakMap();
+    this._recentChannelEntries = new Map();
     this._registeredWith = null;
     if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function") {
       this.QueryInterface = ChromeUtils.generateQI(["nsIObserver"]);
@@ -286,11 +311,12 @@ export class BrandAgentNetworkObserver {
     const allowed = typeof this.policyEnforcer?.mayLoadDocument === "function"
       ? this.policyEnforcer.mayLoadDocument(channel.URI, info)
       : true;
+    const key = channelCorrelationKey(channel);
     const found = hasTracked ? this.findTabForChannel(channel) : null;
     if (!allowed) {
+      this._recentChannelEntries.delete(key);
       if (found) {
         const url = channel.URI?.spec ?? "";
-        const key = channelCorrelationKey(channel);
         const httpChan = this._asInterface(channel, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null) ?? channel;
         const stage = isSubdoc ? "subframe" : "document";
         const attribution = formatBlockAttribution({ url, stage });
@@ -316,7 +342,6 @@ export class BrandAgentNetworkObserver {
       return;
     }
     const url = channel.URI?.spec ?? "";
-    const key = channelCorrelationKey(channel);
     const httpChan = this._asInterface(channel, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null) ?? channel;
     if (found.session?.overrides?.acceptLanguage && typeof httpChan?.setRequestHeader === "function") {
       try {
@@ -330,7 +355,7 @@ export class BrandAgentNetworkObserver {
     }
     // Activity listeners can synchronously prune a failed request at start.
     this.registry.trackChannel(key, found.record, { isDoc, policyType });
-    found.record.network?.recordRequestStart({
+    const startedEntry = found.record.network?.recordRequestStart({
       key,
       method: httpChan?.requestMethod ?? channel.requestMethod ?? "GET",
       url,
@@ -339,6 +364,7 @@ export class BrandAgentNetworkObserver {
       isPending: channelLiveness(channel),
       onPruned: this.registry.untrackChannel.bind(this.registry),
     });
+    this._rememberChannelEntry(key, found.record, startedEntry);
     if (isDoc) {
       found.record._lastDocChannelKey = key;
       found.record.activeNavigation?.noteDocChannelStart?.(key);
@@ -352,6 +378,16 @@ export class BrandAgentNetworkObserver {
       this._captureMetaByRecord.set(record, map);
     }
     return map;
+  }
+
+  _rememberChannelEntry(key, record, entry) {
+    if (key == null || !record || !entry?.id) {
+      return;
+    }
+    this._recentChannelEntries.set(key, { record, entryId: entry.id });
+    while (this._recentChannelEntries.size > MAX_RECENT_CHANNEL_ENTRIES) {
+      this._recentChannelEntries.delete(this._recentChannelEntries.keys().next().value);
+    }
   }
 
   _streamConverterService() {
@@ -581,7 +617,7 @@ export class BrandAgentNetworkObserver {
     try { status = httpChan.responseStatus; } catch {}
     const responseHeaders = collectChannelHeaders(httpChan, "response");
     const mime = responseMime(httpChan, subject, responseHeaders);
-    const bytes = responseBytes(httpChan, subject, responseHeaders);
+    const bytes = responseBytes(httpChan, subject, responseHeaders, status);
     const entry = record.network?.recordResponse({
       key,
       status,
@@ -589,6 +625,7 @@ export class BrandAgentNetworkObserver {
       responseHeaders,
       bytes,
     });
+    this._rememberChannelEntry(key, record, entry);
     if (isDoc && status > 0 && current) {
       record.activeNavigation?.noteResponseStatus(status);
     }
@@ -659,7 +696,7 @@ export class BrandAgentNetworkObserver {
   }
 
   onHttpStopRequest(subject) {
-    if (!this._hasTrackedTabs()) {
+    if (!this._hasTrackedTabs() && !this._recentChannelEntries.size) {
       return;
     }
     const channel = this._asInterface(subject, typeof Ci !== "undefined" ? Ci?.nsIChannel : null);
@@ -667,16 +704,27 @@ export class BrandAgentNetworkObserver {
       return;
     }
     const key = channelCorrelationKey(channel);
-    const found = this._responseOwner(channel, key);
-    if (!found) {
+    const recent = this._recentChannelEntries.get(key) ?? null;
+    this._recentChannelEntries.delete(key);
+    if (!this._hasTrackedTabs()) {
       return;
     }
-    const { record, isDoc, current } = found;
+    const found = this._responseOwner(channel, key);
+    if (!found && !recent) {
+      return;
+    }
     const httpChan = this._asInterface(channel, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null) ?? channel;
     const status = readChannelValue(() => httpChan.responseStatus);
     const headers = collectChannelHeaders(httpChan, "response");
-    const bytes = responseBytes(httpChan, channel, headers);
+    const bytes = responseBytes(httpChan, channel, headers, status);
     let mime = responseMime(httpChan, channel, headers);
+    if (!found) {
+      if (recent) {
+        recent.record.network?.updateEntryMetrics?.(recent.entryId, { bytes, mime });
+      }
+      return;
+    }
+    const { record, isDoc, current } = found;
     if (!mime && isDoc) {
       const url = readChannelValue(() => channel.URI?.spec);
       if (url && url === readChannelValue(() => record.browser?.currentURI?.spec)) {
@@ -695,7 +743,16 @@ export class BrandAgentNetworkObserver {
       found.navigation?.noteDocChannelStop?.(key);
       record.activeNavigation?.noteDocChannelStop?.(key);
     }
-    record.network?.recordFinished({ key, status, bytes, mime, netError: isTransition ? null : netError });
+    const finished = record.network?.recordFinished({
+      key,
+      status,
+      bytes,
+      mime,
+      netError: isTransition ? null : netError,
+    });
+    if (!finished && recent) {
+      recent.record.network?.updateEntryMetrics?.(recent.entryId, { bytes, mime });
+    }
     if (!tracker) {
       return;
     }

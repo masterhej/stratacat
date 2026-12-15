@@ -340,10 +340,27 @@ export const BrandRouter = {
     if (!win) {
       win = BrowserWindowTracker.openWindow({ private: false });
     }
+    if (!win || win.closed) {
+      return;
+    }
     if (!win.delayedStartupPromise) {
-      await new Promise(resolve => win.addEventListener("load", resolve, { once: true }));
+      await new Promise(resolve => {
+        const done = () => {
+          win.removeEventListener("load", done);
+          win.removeEventListener("unload", done);
+          resolve();
+        };
+        win.addEventListener("load", done, { once: true });
+        win.addEventListener("unload", done, { once: true });
+      });
+      if (win.closed) {
+        return;
+      }
     }
     await win.delayedStartupPromise;
+    if (win.closed) {
+      return;
+    }
     const target = await this.resolveExternalLink(uri.spec, {
       parentWindow: win,
     });

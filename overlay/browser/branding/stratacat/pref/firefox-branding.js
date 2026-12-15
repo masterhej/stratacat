@@ -361,6 +361,8 @@ pref("browser.safebrowsing.blockedURIs.enabled", false);
 pref("browser.safebrowsing.downloads.enabled", false);
 pref("browser.safebrowsing.downloads.remote.enabled", false);
 pref("extensions.update.enabled", false);
+pref("extensions.systemAddon.update.enabled", false);
+pref("extensions.systemAddon.update.url", "");
 pref("extensions.update.background.url", "");
 pref("extensions.update.url", "");
 pref("extensions.getAddons.get.url", "");

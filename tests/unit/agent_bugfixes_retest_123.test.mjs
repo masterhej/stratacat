@@ -824,3 +824,111 @@ test("pendingDocChannels releases old channel on redirect and ignores stale unco
   assert.equal(res.http_status, 200);
   assert.equal(res.url, ORIGIN + "/final");
 });
+
+test("redirect middle hops report positive bytes without leaking in-flight entries", () => {
+  const h = fixture();
+  const urls = [
+    ORIGIN + "/redirect/3",
+    ORIGIN + "/relative-redirect/2",
+    ORIGIN + "/relative-redirect/1",
+    ORIGIN + "/get",
+  ];
+  const first = h.channel(6, {
+    URI: { spec: urls[0] }, responseStatus: 302, contentLength: 247, transferSize: 439,
+  });
+  const second = h.channel(6, {
+    URI: { spec: urls[1] }, responseStatus: 302, contentLength: 0, transferSize: 0,
+  });
+  const third = h.channel(6, {
+    URI: { spec: urls[2] }, responseStatus: 302, contentLength: 0, transferSize: 0,
+    visitResponseHeaders(visitor) { visitor.visitHeader("location", "/get"); },
+  });
+  const final = h.channel(6, {
+    URI: { spec: urls[3] }, responseStatus: 200, contentLength: 598, transferSize: 790,
+  });
+
+  h.network.onHttpModifyRequest(first);
+  h.network.onHttpExamineResponse(first);
+  h.policyEnforcer.asyncOnChannelRedirect(first, second, 0, {});
+  h.network.onHttpStopRequest(first);
+
+  h.network.onHttpModifyRequest(second);
+  h.network.onHttpExamineResponse(second);
+  h.policyEnforcer.asyncOnChannelRedirect(second, third, 0, {});
+  assert.equal(h.record.network.inFlightCount, 0);
+  assert.equal(h.registry.inFlightChannels.size, 0);
+  second.transferSize = 215;
+  h.network.onHttpStopRequest(second);
+
+  h.network.onHttpModifyRequest(third);
+  h.network.onHttpExamineResponse(third);
+  h.policyEnforcer.asyncOnChannelRedirect(third, final, 0, {});
+  h.network.onHttpStopRequest(third);
+
+  h.network.onHttpModifyRequest(final);
+  h.network.onHttpExamineResponse(final);
+  h.network.onHttpStopRequest(final);
+
+  const entries = h.log();
+  assert.equal(entries.length, 4);
+  assert.equal(entries.map(entry => entry.status).join(","), "302,302,302,200");
+  assert.ok(entries.every(entry => entry.bytes > 0));
+  assert.equal(entries[1].bytes, 215);
+  assert.equal(entries[2].bytes, 32);
+  assert.equal(h.record.network.inFlightCount, 0);
+  assert.equal(h.record.network._keyById.size, 0);
+  assert.equal(h.registry.inFlightChannels.size, 0);
+});
+
+test("discarded redirect context backfills stop transfer size through recent correlation", () => {
+  const h = fixture();
+  const old = h.channel(6, {
+    responseStatus: 302, contentLength: -1, decodedBodySize: 0, encodedBodySize: 0, transferSize: 0,
+  });
+  const next = h.channel(6, { URI: { spec: ORIGIN + "/next" } });
+  h.network.onHttpModifyRequest(old);
+  h.network.onHttpExamineResponse(old);
+  h.policyEnforcer.asyncOnChannelRedirect(old, next, 0, {});
+  old.loadInfo.targetBrowsingContext = null;
+  old.transferSize = 215;
+  old.contentType = "Text/HTML; charset=utf-8";
+  h.network.onHttpStopRequest(old);
+  const [entry] = h.log();
+  assert.equal(entry.bytes, 215);
+  assert.equal(entry.mime, "text/html");
+  assert.equal(h.record.network.inFlightCount, 0);
+  assert.equal(h.registry.inFlightChannels.size, 0);
+});
+
+test("updateEntryMetrics only grows bytes and fills an empty MIME", () => {
+  const ring = new TabNetworkRing();
+  const entry = ring.recordRequestStart({ key: "metrics" });
+  ring.recordFinished({ key: "metrics", bytes: 500 });
+  assert.equal(ring.updateEntryMetrics(entry.id, { bytes: 300, mime: "Text/HTML; charset=utf-8" }), entry);
+  assert.equal(entry.bytes, 500);
+  assert.equal(entry.mime, "text/html");
+  ring.updateEntryMetrics(entry.id, { bytes: 700, mime: "text/plain" });
+  assert.equal(entry.bytes, 700);
+  assert.equal(entry.mime, "text/html");
+  ring.updateEntryMetrics(entry.id, { bytes: 700.5, mime: UNKNOWN });
+  assert.equal(entry.bytes, 700);
+  assert.equal(entry.mime, "text/html");
+  assert.equal(ring.updateEntryMetrics("missing", { bytes: 900, mime: "text/plain" }), null);
+});
+
+test("recent channel entries remain bounded when stops never arrive", () => {
+  const h = fixture();
+  let firstKey = null;
+  let lastKey = null;
+  for (let i = 0; i < 300; i++) {
+    const ch = h.channel(2);
+    firstKey ??= ch.channelId;
+    lastKey = ch.channelId;
+    h.network.onHttpModifyRequest(ch);
+  }
+  assert.equal(h.network._recentChannelEntries.size, 256);
+  assert.equal(h.network._recentChannelEntries.has(firstKey), false);
+  assert.equal(h.network._recentChannelEntries.has(lastKey), true);
+  h.record.network.clearInFlight();
+  assert.equal(h.registry.inFlightChannels.size, 0);
+});

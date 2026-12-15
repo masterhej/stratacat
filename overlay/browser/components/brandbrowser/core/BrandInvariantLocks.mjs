@@ -74,6 +74,8 @@ export const IMMUTABLE_LOCKS = Object.freeze({
   "browser.ping-centre.telemetry": false,
   "browser.discovery.enabled": false,
   "extensions.pocket.enabled": false,
+  "extensions.systemAddon.update.enabled": false,
+  "extensions.systemAddon.update.url": "",
   "extensions.getAddons.showPane": false,
   "extensions.htmlaboutaddons.recommendations.enabled": false,
   "extensions.htmlaboutaddons.local_model_management": false,

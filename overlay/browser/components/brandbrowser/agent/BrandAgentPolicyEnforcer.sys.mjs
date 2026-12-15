@@ -16,6 +16,7 @@ import {
   validateOriginPattern,
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 import {
+  concreteMime,
   formatBlockAttribution,
 } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 import {
@@ -482,10 +483,43 @@ export class BrandAgentPolicyEnforcer {
         result = statusOk();
         if (found?.record) {
           let redirectStatus = null;
+          let redirectBytes = null;
+          let redirectMime = "";
+          let httpOldChannel = oldChannel;
           try {
-            redirectStatus = oldChannel.QueryInterface?.(Ci.nsIHttpChannel)?.responseStatus ?? oldChannel.responseStatus ?? null;
+            httpOldChannel = oldChannel.QueryInterface?.(Ci.nsIHttpChannel) ?? oldChannel;
           } catch {}
-          found.record.network?.recordFinished({ key, status: redirectStatus });
+          try {
+            redirectStatus = httpOldChannel?.responseStatus ?? oldChannel.responseStatus ?? null;
+          } catch {}
+          for (const read of [
+            () => httpOldChannel?.contentLength,
+            () => oldChannel.contentLength,
+            () => httpOldChannel?.transferSize,
+            () => oldChannel.transferSize,
+          ]) {
+            try {
+              const value = Number(read());
+              if (Number.isInteger(value) && value > 0) {
+                redirectBytes = value;
+                break;
+              }
+            } catch {}
+          }
+          try {
+            redirectMime = concreteMime(httpOldChannel?.contentType);
+          } catch {}
+          if (!redirectMime) {
+            try {
+              redirectMime = concreteMime(oldChannel?.contentType);
+            } catch {}
+          }
+          found.record.network?.recordFinished({
+            key,
+            status: redirectStatus,
+            bytes: redirectBytes,
+            mime: redirectMime,
+          });
           if (isDocumentType(type)) {
             navigation?.noteDocChannelStop?.(key);
             navigation?.noteRedirect(newChannel?.URI?.spec ?? "");

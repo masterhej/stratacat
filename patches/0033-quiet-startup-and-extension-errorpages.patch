@@ -1,0 +1,206 @@
+diff --git a/toolkit/components/extensions/parent/ext-tabs-base.js b/toolkit/components/extensions/parent/ext-tabs-base.js
+--- a/toolkit/components/extensions/parent/ext-tabs-base.js
++++ b/toolkit/components/extensions/parent/ext-tabs-base.js
+@@ -847,18 +847,43 @@
+     results = results.flat();
+ 
+     if (!results.length) {
++      if (message === "Execute") {
++        const currentURI = this.browser?.currentURI;
++        const docURI = this.browsingContext?.currentWindowGlobal?.documentURI;
++        // A restored web tab may still be loading or showing an error page.
++        // Only report an empty execution if the extension can access its URL.
++        if (
++          (currentURI?.schemeIs("http") || currentURI?.schemeIs("https")) &&
++          !WebExtensionPolicy.isRestrictedURI(currentURI) &&
++          this.extension.allowedOrigins.matches(currentURI) &&
++          (!docURI ||
++            docURI.spec === "about:blank" ||
++            (docURI.schemeIs("about") &&
++              [
++                "neterror",
++                "certerror",
++                "httpsonlyerror",
++                "blocked",
++                "restartrequired",
++                "tabcrashed",
++              ].includes(docURI.filePath.toLowerCase())))
++        ) {
++          return [];
++        }
++      }
++
+       // TODO bug 2047009: This error is misleading when the reason for the
+       // lack of results is navigation/removal of all targets.
+       let errorMessage = "Missing host permission for the tab";
+       if (!frameIds || frameIds.length > 1 || frameIds[0] !== 0) {
+         errorMessage += " or frames";
+       }
+ 
+       throw new ExtensionError(errorMessage);
+     }
+ 
+     if (frameIds && frameIds.length === 1 && results.length > 1) {
+       throw new ExtensionError("Internal error: multiple windows matched");
+     }
+ 
+     return results;
+diff --git a/browser/extensions/newtab/lib/Wallpapers/WallpaperFeed.sys.mjs b/browser/extensions/newtab/lib/Wallpapers/WallpaperFeed.sys.mjs
+--- a/browser/extensions/newtab/lib/Wallpapers/WallpaperFeed.sys.mjs
++++ b/browser/extensions/newtab/lib/Wallpapers/WallpaperFeed.sys.mjs
+@@ -158,14 +158,18 @@
+ 
+     // retrieving all records in collection
+     const records = await this.wallpaperClient.get();
+-    if (!records?.length) {
++    if (
++      !records?.length ||
++      !this.wallpaperClient?.networkAllowed ||
++      !lazy.Utils.isNetworkEnabled()
++    ) {
+       return;
+     }
+ 
+     const customWallpaperEnabled = Services.prefs.getBoolPref(
+       PREF_WALLPAPERS_CUSTOM_WALLPAPER_ENABLED
+     );
+ 
+     let baseAttachmentURL = RS_FALLBACK_BASE_URL;
+     try {
+       baseAttachmentURL = await lazy.Utils.baseAttachmentsURL();
+diff --git a/browser/extensions/newtab/lib/FrecencyBoostProvider/FrecencyBoostProvider.mjs b/browser/extensions/newtab/lib/FrecencyBoostProvider/FrecencyBoostProvider.mjs
+--- a/browser/extensions/newtab/lib/FrecencyBoostProvider/FrecencyBoostProvider.mjs
++++ b/browser/extensions/newtab/lib/FrecencyBoostProvider/FrecencyBoostProvider.mjs
+@@ -113,6 +113,9 @@
+    * @returns {Promise<string|null>} Favicon data URI, or null on error
+    */
+   async _fetchSponsorFaviconAsDataURI(attachment) {
++    if (!lazy.Utils.isNetworkEnabled()) {
++      return null;
++    }
+     let baseAttachmentURL = RS_FALLBACK_BASE_URL;
+     try {
+       baseAttachmentURL = await lazy.Utils.baseAttachmentsURL();
+diff --git a/toolkit/components/ml/actors/MLEngineParent.sys.mjs b/toolkit/components/ml/actors/MLEngineParent.sys.mjs
+--- a/toolkit/components/ml/actors/MLEngineParent.sys.mjs
++++ b/toolkit/components/ml/actors/MLEngineParent.sys.mjs
+@@ -779,8 +779,11 @@
+    * @throws {Error} If the content hash of the downloaded file does not match the expected hash.
+    */
+   static async downloadRSAttachment({ wasmRecord, localRoot }) {
++    if (!lazy.Utils.isNetworkEnabled()) {
++      throw new Error("Remote Settings network is disabled");
++    }
+     const { attachment, version } = wasmRecord;
+     const { location, filename, hash, size } = attachment;
+     let baseURL = RS_FALLBACK_BASE_URL;
+     try {
+       baseURL = await lazy.Utils.baseAttachmentsURL();
+diff --git a/browser/components/search/SearchSERPTelemetry.sys.mjs b/browser/components/search/SearchSERPTelemetry.sys.mjs
+--- a/browser/components/search/SearchSERPTelemetry.sys.mjs
++++ b/browser/components/search/SearchSERPTelemetry.sys.mjs
+@@ -1206,7 +1206,10 @@
+    *   Returns a provider or undefined if no provider was found for the url.
+    */
+   _getProviderInfoForURL(url) {
++    if (!this._searchProviderInfo) {
++      return undefined;
++    }
+     return this._searchProviderInfo.find(info =>
+       info.searchPageRegexp.test(url)
+     );
+   }
+diff --git a/toolkit/components/nimbus/lib/SharedDataMap.sys.mjs b/toolkit/components/nimbus/lib/SharedDataMap.sys.mjs
+--- a/toolkit/components/nimbus/lib/SharedDataMap.sys.mjs
++++ b/toolkit/components/nimbus/lib/SharedDataMap.sys.mjs
+@@ -239,16 +239,17 @@
+   _checkIfShutdownStarted() {
+     if (
+       Services.startup.isInOrBeyondShutdownPhase(
+         Ci.nsIAppStartup.SHUTDOWN_PHASE_APPSHUTDOWNCONFIRMED
+       )
+     ) {
+       // This will unblock anybody waiting for our init and leave data == null
+       // if it was not yet initialized, making get() return null.
++      this._readyDeferred.promise.catch(() => {});
+       this._readyDeferred.reject(new Error("SharedDataMap: in shutdown"));
+       lazy.AsyncShutdown.appShutdownConfirmed.removeBlocker(
+         this._shutdownBlocker
+       );
+       return true;
+     }
+     return false;
+   }
+diff --git a/services/settings/RemoteSettingsClient.sys.mjs b/services/settings/RemoteSettingsClient.sys.mjs
+--- a/services/settings/RemoteSettingsClient.sys.mjs
++++ b/services/settings/RemoteSettingsClient.sys.mjs
+@@ -1038,17 +1038,32 @@
+    * Import the JSON files from services/settings/dump into the local DB.
+    */
+   async _importJSONDump() {
++    if (Services.startup.shuttingDown) {
++      return -1;
++    }
+     lazy.console.info(`${this.identifier} try to restore dump`);
+-    const result = await lazy.RemoteSettingsWorker.importJSONDump(
+-      this.bucketName,
+-      this.collectionName
+-    );
++    let result;
++    try {
++      result = await lazy.RemoteSettingsWorker.importJSONDump(
++        this.bucketName,
++        this.collectionName
++      );
++    } catch (e) {
++      if (
++        Services.startup.shuttingDown ||
++        (e?.name === "RemoteSettingsWorkerError" &&
++          /shut down/i.test(e?.message ?? ""))
++      ) {
++        return -1;
++      }
++      throw e;
++    }
+     if (result < 0) {
+       lazy.console.debug(`${this.identifier} no dump available`);
+     } else {
+       lazy.console.info(
+         `${this.identifier} imported ${result} records from dump`
+       );
+     }
+     return result;
+   }
+diff --git a/browser/modules/BrowserWindowTracker.sys.mjs b/browser/modules/BrowserWindowTracker.sys.mjs
+--- a/browser/modules/BrowserWindowTracker.sys.mjs
++++ b/browser/modules/BrowserWindowTracker.sys.mjs
+@@ -394,26 +394,29 @@
+     let win = Services.ww.openWindow(
+       openerWindow,
+       AppConstants.BROWSER_CHROME_URL,
+       "_blank",
+       windowFeatures,
+       args
+     );
++    if (!win) {
++      return null;
++    }
+     this.registerOpeningWindow(win, isPrivate);
+ 
+     win.addEventListener(
+       "MozAfterPaint",
+       () => {
+         if (
+           Services.prefs.getIntPref("browser.startup.page") == 1 &&
+           loadURIString == lazy.HomePage.get()
+         ) {
+           // A notification for when a user has triggered their homepage. This
+           // is used to display a doorhanger explaining that an extension has
+           // modified the homepage, if necessary.
+           Services.obs.notifyObservers(win, "browser-open-homepage-start");
+         }
+       },
+       { once: true }
+     );
+ 
+     return win;
