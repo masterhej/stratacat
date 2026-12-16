@@ -75,6 +75,13 @@ function openerFromOpenWindowInfo(openWindowInfo) {
     null;
 }
 
+export function tabLocationURL(record) {
+  const current = record.browser?.currentURI?.spec;
+  if (current && current === record.laggingURI) return record.url;
+  if (record.laggingURI && current) record.laggingURI = null;
+  return current ?? record.url ?? "";
+}
+
 export class BrandAgentTabController {
   constructor({
     registry = null,
@@ -247,6 +254,10 @@ export class BrandAgentTabController {
       domActivityWaiters: new Set(),
       suspendedAction: null,
       activeNavigation: null,
+      navStartSeq: 0,
+      navCommitSeq: 0,
+      navEndSeq: 0,
+      navInProgress: false,
       beforeUnloadOverride: null,
       beforeUnloadOverrideTimer: null,
       lastAutoHandledDialog: null,
@@ -275,9 +286,16 @@ export class BrandAgentTabController {
           if (!webProgress?.isTopLevel) {
             return;
           }
-          const spec = location?.spec ?? browser.currentURI?.spec ?? "";
+          const current = browser.currentURI?.spec;
+          const spec = location?.spec ?? current ?? "";
           record.url = spec || record.url;
+          // The progress callback can precede the browser's currentURI update.
+          record.laggingURI = current !== spec ? current : null;
           const sameDocFlag = typeof Ci !== "undefined" ? (Ci.nsIWebProgressListener?.LOCATION_CHANGE_SAME_DOCUMENT ?? 1) : 1;
+          if (!(flags & sameDocFlag)) {
+            record.navCommitSeq = (record.navCommitSeq ?? 0) + 1;
+            record.navInProgress = false;
+          }
           if (record.authPhase && !(flags & sameDocFlag)) {
             this._onAuthNavigation?.(record);
           }
@@ -326,6 +344,25 @@ export class BrandAgentTabController {
           const stateDocument = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_IS_DOCUMENT : 0x20000;
           const stateWindow = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_IS_WINDOW : 0x80000;
           const stateNetwork = typeof Ci !== "undefined" && Ci?.nsIWebProgressListener ? Ci.nsIWebProgressListener.STATE_IS_NETWORK : 0x40000;
+          // Input-driven loads have no awaitNavigation tracker. Retain their
+          // progress even when the start arrives before the action returns.
+          if ((stateFlags & stateDocument) && (stateFlags & stateStart)) {
+            record.navStartSeq = (record.navStartSeq ?? 0) + 1;
+            record.navInProgress = true;
+            this._notifyDomActivity(record, { kind: "navigation_start" });
+          }
+          const stopped = (stateFlags & stateStop) && (stateFlags & (stateDocument | stateWindow | stateNetwork));
+          const currentUrl = stopped ? tabLocationURL(record) : null;
+          if (stopped) record.laggingURI = null;
+          // Window and document stops can arrive in either order for one load.
+          if (stopped && record.navStartSeq > (record.navEndSeq ?? 0)) {
+            record.navEndSeq = record.navStartSeq;
+            record.navInProgress = false;
+            this._notifyDomActivity(record, {
+              kind: "navigation_stop",
+              failed: !isSuccessNsResult(status) && nsResultName(status) !== "NS_BINDING_REDIRECTED",
+            });
+          }
           if ((stateFlags & stateStart) && ((stateFlags & stateWindow) || (stateFlags & stateNetwork))) {
             record.activeNavigation?.noteStart();
             return;
@@ -343,7 +380,6 @@ export class BrandAgentTabController {
               if (staleStop) {
                 return;
               }
-              const currentUrl = browser.currentURI?.spec ?? "";
               const currentTitle = browser.contentTitle ?? record.tab?.label ?? "";
               if (!(tracker?.requestedUrl && tracker.requestedUrl !== "about:blank" && currentUrl === "about:blank")) {
                 record.url = currentUrl || record.url;
@@ -356,7 +392,6 @@ export class BrandAgentTabController {
           if (!(stateFlags & stateStop) || !((stateFlags & stateWindow) || (stateFlags & stateNetwork))) {
             return;
           }
-          const currentUrl = browser.currentURI?.spec ?? "";
           const currentTitle = browser.contentTitle ?? record.tab?.label ?? "";
           if (!isSuccessNsResult(status)) {
             const errorName = nsResultName(status);
@@ -410,7 +445,7 @@ export class BrandAgentTabController {
       return;
     }
     const { record } = found;
-    const currentUrl = url || record.browser?.currentURI?.spec || record.url || "";
+    const currentUrl = url || tabLocationURL(record);
     const currentTitle = title || record.browser?.contentTitle || record.tab?.label || "";
     if (record.activeNavigation?.pendingDocChannels?.size > 0) {
       return;
@@ -451,6 +486,8 @@ export class BrandAgentTabController {
     }
     if (record) {
       record._progressListener = null;
+      record.navInProgress = false;
+      record.laggingURI = null;
     }
     if (record?._onDomContentLoaded && typeof browser?.removeEventListener === "function") {
       try {
@@ -577,11 +614,11 @@ export class BrandAgentTabController {
     }
   }
 
-  _activateLeasedActor(record) {
+  _activateLeasedActor(record, session = null) {
     if (!record || (record.state ?? "active") !== "active" || (record.ownership ?? "agent") !== "agent") {
       return;
     }
-    const session = record.ownerSessionId ? this.registry.getSession?.(record.ownerSessionId) : null;
+    session ??= record.ownerSessionId ? this.registry.getSession?.(record.ownerSessionId) : null;
     if (!session || this.registry.isTerminalSession?.(session) || session.paused) {
       return;
     }
@@ -846,11 +883,13 @@ export class BrandAgentTabController {
         browser.audioMuted = true;
       }
     } catch {}
-    try {
-      browser.docShellIsActive = true;
-      browser.renderLayers = true;
-    } catch {}
+    this.activateBackgroundBrowser(browser);
     this.applyViewport(browser, viewport);
+  }
+
+  activateBackgroundBrowser(browser) {
+    try { browser.docShellIsActive = true; } catch {}
+    try { browser.renderLayers = true; } catch {}
   }
 
   clearAgentTabLease(record) {

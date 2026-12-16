@@ -25,10 +25,16 @@ function refCountersFor(topBC, fallback) {
   if (topBC && typeof topBC === "object") {
     let counters = refCountersByTopBC.get(topBC);
     if (!counters) {
-      counters = { nextElementIndex: 1, nextFrameIndex: 1 };
+      counters = { nextElementIndex: 1, nextFrameIndex: 1, frameIndices: new Map() };
       refCountersByTopBC.set(topBC, counters);
     }
+    if (!(counters.frameIndices instanceof Map)) {
+      counters.frameIndices = new Map();
+    }
     return counters;
+  }
+  if (fallback && typeof fallback === "object" && !(fallback.frameIndices instanceof Map)) {
+    fallback.frameIndices = new Map();
   }
   return fallback;
 }
@@ -213,11 +219,59 @@ export class BrandAgentParent extends JSWindowActorParent {
     this._lastSnapshotHash = "";
     this._lastSnapshotGen = 0;
     this._snapshotCache = new Map();
-    this._fallbackRefCounters = { nextElementIndex: 1, nextFrameIndex: 1 };
+    this._fallbackRefCounters = { nextElementIndex: 1, nextFrameIndex: 1, frameIndices: new Map() };
   }
 
   _refCounters() {
     return refCountersFor(this.topBrowsingContext, this._fallbackRefCounters);
+  }
+
+  _stableFrameIndex(childContext, childActor, refCounters, usedFrameIndices, seedFrames) {
+    const browsingContextId = numberOrZero(childContext?.id);
+    const innerWindowId = numberOrZero(childContext?.currentWindowGlobal?.innerWindowId);
+    const identityKey = browsingContextId > 0 && innerWindowId > 0
+      ? `${browsingContextId}:${innerWindowId}`
+      : null;
+    const used = usedFrameIndices instanceof Set ? usedFrameIndices : new Set();
+    let frameIndex = null;
+
+    if (identityKey && refCounters.frameIndices?.has(identityKey)) {
+      const mapped = Number(refCounters.frameIndices.get(identityKey));
+      if (Number.isSafeInteger(mapped) && mapped > 0 && !used.has(mapped)) {
+        frameIndex = mapped;
+      }
+    }
+
+    if (frameIndex == null) {
+      for (const [idx, info] of seedFrames?.entries?.() ?? []) {
+        const numericIndex = Number(idx);
+        if (!Number.isSafeInteger(numericIndex) || numericIndex <= 0 || used.has(numericIndex)) {
+          continue;
+        }
+        if (info?.browsingContext !== childContext || info?.actor !== childActor) {
+          continue;
+        }
+        const seededInnerWindowId = numberOrZero(info.innerWindowId);
+        if (seededInnerWindowId && seededInnerWindowId !== innerWindowId) {
+          continue;
+        }
+        frameIndex = numericIndex;
+        break;
+      }
+    }
+
+    if (frameIndex == null) {
+      let next = Math.max(1, numberOrZero(refCounters.nextFrameIndex));
+      while (used.has(next)) {
+        next++;
+      }
+      frameIndex = next;
+    }
+    refCounters.nextFrameIndex = Math.max(numberOrZero(refCounters.nextFrameIndex), frameIndex + 1);
+    if (identityKey) {
+      refCounters.frameIndices.set(identityKey, frameIndex);
+    }
+    return frameIndex;
   }
 
   get topBrowsingContext() {
@@ -338,11 +392,13 @@ export class BrandAgentParent extends JSWindowActorParent {
     }
     const seenContexts = new Set([rootBC]);
     const refCounters = this._refCounters();
+    const usedFrameIndices = new Set(frames.keys());
     let nextFrameIndex = Math.max(
-      refCounters.nextFrameIndex,
+      numberOrZero(refCounters.nextFrameIndex),
       1,
       ...Array.from(seed.keys()).map(k => Number(k) + 1),
     );
+    refCounters.nextFrameIndex = Math.max(numberOrZero(refCounters.nextFrameIndex), nextFrameIndex);
 
     const visit = async (bc, parentIdx, parentActor) => {
       for (const child of Array.from(bc?.children ?? [])) {
@@ -386,9 +442,14 @@ export class BrandAgentParent extends JSWindowActorParent {
           }
           continue;
         }
+        refCounters.nextFrameIndex = Math.max(numberOrZero(refCounters.nextFrameIndex), nextFrameIndex);
+        const stableFrameIndex = this._stableFrameIndex(child, childActor, refCounters, usedFrameIndices, seed);
+        nextFrameIndex = Math.max(nextFrameIndex, numberOrZero(refCounters.nextFrameIndex), stableFrameIndex + 1);
         let frameIndex = null;
-        let reusedFrameIndex = null;
         for (const [idx, info] of seed.entries()) {
+          if (Number(idx) !== stableFrameIndex) {
+            continue;
+          }
           if (info.browsingContext === child && info.actor === childActor && info.hostRef &&
               (!info.innerWindowId || info.innerWindowId === child.currentWindowGlobal?.innerWindowId)) {
             const seedBlocked = this._blockedSubframePolicy(child, info.hostSrc, info.hasSrcdoc);
@@ -401,10 +462,10 @@ export class BrandAgentParent extends JSWindowActorParent {
               frameIndex = -1;
               break;
             }
-            reusedFrameIndex = idx;
             if (!leaseEpoch || !info.leaseEpoch || info.leaseEpoch === leaseEpoch) {
-              frames.set(idx, info);
-              frameIndex = idx;
+              frames.set(stableFrameIndex, info);
+              usedFrameIndices.add(stableFrameIndex);
+              frameIndex = stableFrameIndex;
             }
             break;
           }
@@ -445,8 +506,9 @@ export class BrandAgentParent extends JSWindowActorParent {
             }
             continue;
           }
-          frameIndex = reusedFrameIndex ?? nextFrameIndex++;
-          refCounters.nextFrameIndex = Math.max(refCounters.nextFrameIndex, frameIndex + 1, nextFrameIndex);
+          frameIndex = stableFrameIndex;
+          usedFrameIndices.add(frameIndex);
+          refCounters.nextFrameIndex = Math.max(numberOrZero(refCounters.nextFrameIndex), frameIndex + 1, nextFrameIndex);
           const parentOffset = parentInfo?.rootOffset ?? { x: 0, y: 0 };
           frames.set(frameIndex, {
             frameIndex,
@@ -786,8 +848,22 @@ export class BrandAgentParent extends JSWindowActorParent {
     }
     const refCounters = this._refCounters();
     const frameIndex = scopeFrame?.frameIndex ?? 0;
-    const nextFrameStart = Math.max(frameIndex + 1, refCounters.nextFrameIndex);
-    const snapshotCounter = { nextFrameIndex: nextFrameStart, remaining: traversalBudget, previousGen: this._lastSnapshotGen };
+    const seedFrames = new Map(this._frames);
+    const nextFrameStart = Math.max(
+      frameIndex + 1,
+      numberOrZero(refCounters.nextFrameIndex),
+      1,
+      ...Array.from(seedFrames.keys()).map(k => Number(k) + 1),
+    );
+    refCounters.nextFrameIndex = Math.max(numberOrZero(refCounters.nextFrameIndex), nextFrameStart);
+    const snapshotCounter = {
+      nextFrameIndex: nextFrameStart,
+      remaining: traversalBudget,
+      previousGen: this._lastSnapshotGen,
+      refCounters,
+      seedFrames,
+      usedFrameIndices: new Set([...frames.keys(), frameIndex]),
+    };
     const collected = await (scopeFrame?.actor ?? this)._collectSnapshotFrame({
       frameIndex,
       scopeFrame,
@@ -881,6 +957,10 @@ export class BrandAgentParent extends JSWindowActorParent {
     const childContexts = Array.from(browsingContext?.children ?? []);
     const frameDescriptors = Array.isArray(local.frames) ? [...local.frames] : [];
     const usedDescriptors = new Set();
+    const refCounters = counter.refCounters ?? this._refCounters();
+    const seedFrames = counter.seedFrames ?? this._frames;
+    const usedFrameIndices = counter.usedFrameIndices ??= new Set([frameIndex]);
+    usedFrameIndices.add(frameIndex);
 
     for (const childContext of childContexts) {
       const descriptorIndex = frameDescriptors.findIndex((descriptor, index) =>
@@ -916,7 +996,10 @@ export class BrandAgentParent extends JSWindowActorParent {
       }
       if (counter.remaining <= 0) truncated = true;
       if (!descriptor || counter.remaining <= 0) continue;
-      const childFrameIndex = counter.nextFrameIndex++;
+      refCounters.nextFrameIndex = Math.max(numberOrZero(refCounters.nextFrameIndex), numberOrZero(counter.nextFrameIndex));
+      const childFrameIndex = this._stableFrameIndex(childContext, childActor, refCounters, usedFrameIndices, seedFrames);
+      usedFrameIndices.add(childFrameIndex);
+      counter.nextFrameIndex = Math.max(numberOrZero(counter.nextFrameIndex), numberOrZero(refCounters.nextFrameIndex), childFrameIndex + 1);
       try {
         const childCollected = await childActor._collectSnapshotFrame({
           frameIndex: childFrameIndex,

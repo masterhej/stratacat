@@ -5,10 +5,42 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
+	"brandbrowser-agent/internal/client"
 	"brandbrowser-agent/internal/secrets"
 )
+
+func explicitSecretTarget(target client.Target) bool {
+	return strings.TrimSpace(target.Socket) != "" ||
+		strings.TrimSpace(target.SocketDir) != "" ||
+		strings.TrimSpace(target.Profile) != "" ||
+		strings.TrimSpace(target.Instance) != "" ||
+		strings.TrimSpace(client.AgentSocketEnv()) != "" ||
+		strings.TrimSpace(client.AgentSocketDirEnv()) != "" ||
+		strings.TrimSpace(client.AgentInstanceEnv()) != ""
+}
+
+func secretCommandVaultPath(o options, vaultFlag string) (string, error) {
+	if strings.TrimSpace(vaultFlag) != "" {
+		return secrets.ResolveGeneratedVaultPath(vaultFlag, "", false)
+	}
+	if strings.TrimSpace(os.Getenv("STRATACAT_GENERATED_SECRETS_FILE")) != "" {
+		return secrets.ResolveGeneratedVaultPath("", "", false)
+	}
+	d, err := o.target.Resolve()
+	if err == nil {
+		return secrets.ResolveGeneratedVaultPath("", d.EffectiveProfileDir(), true)
+	}
+	if explicitSecretTarget(o.target) {
+		return "", err
+	}
+	if len(client.DiscoverInDirs(o.target.SocketDir)) != 0 {
+		return "", err
+	}
+	return secrets.ResolveGeneratedVaultPath("", "", false)
+}
 
 func runSecretCommand(sub string, args []string, o options, out io.Writer) error {
 	fs := flag.NewFlagSet("secret "+sub, flag.ContinueOnError)
@@ -31,8 +63,12 @@ func runSecretCommand(sub string, args []string, o options, out io.Writer) error
 		}
 		return usageOrInvalidParams(err)
 	}
-	if vaultFile == "" {
-		vaultFile = secrets.DefaultGeneratedVaultPath()
+	if sub != "list" && sub != "show" {
+		return invalidParamsError(fmt.Errorf("unknown secret subcommand %q (expected list or show)", sub))
+	}
+	vaultFile, err := secretCommandVaultPath(o, vaultFile)
+	if err != nil {
+		return err
 	}
 	switch sub {
 	case "list":

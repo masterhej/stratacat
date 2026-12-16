@@ -20,6 +20,9 @@ const (
 	minGeneratedPasswordLength     = 12
 	maxGeneratedPasswordLength     = 128
 	generatedVaultVersion          = 1
+	// ProfileGeneratedVaultFilename is the per-instance generated secret vault
+	// stored directly inside a connected Stratacat profile directory.
+	ProfileGeneratedVaultFilename = "agent-generated-secrets.json"
 )
 
 var (
@@ -65,11 +68,40 @@ func DefaultGeneratedVaultPath() string {
 	return ""
 }
 
-func (b *Broker) effectiveGeneratedVaultPath() string {
-	if b != nil && strings.TrimSpace(b.GeneratedVaultPath) != "" {
-		return strings.TrimSpace(b.GeneratedVaultPath)
+// ResolveGeneratedVaultPath applies the generated vault precedence shared by
+// MCP and CLI: explicit vault, STRATACAT_GENERATED_SECRETS_FILE, connected
+// instance profile directory, then the offline user state fallback.
+func ResolveGeneratedVaultPath(explicitVault, profileDir string, connected bool) (string, error) {
+	if explicit := strings.TrimSpace(explicitVault); explicit != "" {
+		return explicit, nil
 	}
-	return DefaultGeneratedVaultPath()
+	if explicit := strings.TrimSpace(os.Getenv("STRATACAT_GENERATED_SECRETS_FILE")); explicit != "" {
+		return explicit, nil
+	}
+	if connected {
+		profileDir = strings.TrimSpace(profileDir)
+		if profileDir == "" {
+			return "", &Error{
+				Code:    "secret_target_invalid",
+				Message: "connected Stratacat instance did not advertise a profile directory; set STRATACAT_GENERATED_SECRETS_FILE or provide an explicit generated secrets vault path",
+			}
+		}
+		if !filepath.IsAbs(profileDir) {
+			return "", &Error{
+				Code:    "secret_target_invalid",
+				Message: fmt.Sprintf("connected Stratacat instance advertised relative profile directory %q; set STRATACAT_GENERATED_SECRETS_FILE or provide an explicit generated secrets vault path", profileDir),
+			}
+		}
+		return filepath.Join(filepath.Clean(profileDir), ProfileGeneratedVaultFilename), nil
+	}
+	return DefaultGeneratedVaultPath(), nil
+}
+
+func (b *Broker) effectiveGeneratedVaultPath() (string, error) {
+	if b == nil {
+		return ResolveGeneratedVaultPath("", "", false)
+	}
+	return ResolveGeneratedVaultPath(b.GeneratedVaultPath, b.ProfileDir, b.ConnectedInstance)
 }
 
 func (b *Broker) primaryBrand() string {
@@ -288,7 +320,10 @@ func (b *Broker) ResolveGenerated(secret InlineSecret, field, targetOrigin strin
 		}
 	}
 
-	vaultPath := b.effectiveGeneratedVaultPath()
+	vaultPath, err := b.effectiveGeneratedVaultPath()
+	if err != nil {
+		return "", GeneratedResult{}, err
+	}
 	brand := b.primaryBrand()
 	key := generatedVaultKey(brand, origin, name)
 

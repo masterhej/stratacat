@@ -83,6 +83,13 @@ func Runtime(t *testing.T) string {
 func Start(t *testing.T, runtimeDir, hash, profile string, handler Handler) string {
 	t.Helper()
 	stem := filepath.Join(runtimeDir, "bb", hash+"-"+strconv.Itoa(os.Getpid()))
+	profileDir := filepath.Join(runtimeDir, "profiles", hash)
+	if err := os.MkdirAll(profileDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(profileDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	var ln net.Listener
 	var endpoint string
 	var record map[string]any
@@ -95,7 +102,7 @@ func Start(t *testing.T, runtimeDir, hash, profile string, handler Handler) stri
 		endpoint = tcpLn.Addr().String()
 		record = map[string]any{
 			"version": 1, "pid": os.Getpid(), "profile_hash": hash, "profile_name": profile,
-			"transport": "tcp", "endpoint": endpoint, "socket_path": "",
+			"profile_path": profileDir, "transport": "tcp", "endpoint": endpoint, "socket_path": "",
 			"auth_token": "bootstrap-token", "started_at": "2025-11-25T00:00:00Z",
 		}
 	} else {
@@ -115,7 +122,8 @@ func Start(t *testing.T, runtimeDir, hash, profile string, handler Handler) stri
 		endpoint = socket
 		record = map[string]any{
 			"version": 1, "pid": os.Getpid(), "profile_hash": hash, "profile_name": profile,
-			"socket_path": socket, "auth_token": "bootstrap-token", "started_at": "2025-11-25T00:00:00Z",
+			"profile_path": profileDir, "socket_path": socket,
+			"auth_token": "bootstrap-token", "started_at": "2025-11-25T00:00:00Z",
 		}
 	}
 

@@ -7,7 +7,7 @@ import {
 } from "resource:///modules/brandbrowser/agent/BrandAgentCommon.sys.mjs";
 import { BrandAgentRegistry } from "resource:///modules/brandbrowser/agent/BrandAgentRegistry.sys.mjs";
 import { BrandAgentPolicyEnforcer } from "resource:///modules/brandbrowser/agent/BrandAgentPolicyEnforcer.sys.mjs";
-import { BrandAgentTabController } from "resource:///modules/brandbrowser/agent/BrandAgentTabController.sys.mjs";
+import { BrandAgentTabController, tabLocationURL } from "resource:///modules/brandbrowser/agent/BrandAgentTabController.sys.mjs";
 import { BrandAgentDialogsAndAuth } from "resource:///modules/brandbrowser/agent/BrandAgentDialogsAndAuth.sys.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import {
@@ -32,6 +32,9 @@ const WAIT_POLL_MS = 50;
 const WAIT_DOM_SAFETY_MS = 250;
 const EFFECT_POLL_MS = 40;
 const EFFECT_PROBE_TIMEOUT_MS = 250;
+const REDIRECT_HANDOFF_MS = 250;
+// A successful stop of the redirecting document can precede the GET by over 300 ms.
+const NAVIGATION_REDIRECT_HANDOFF_MS = 350;
 const CHALLENGE_SCAN_TIMEOUT_MS = 250;
 const SECRET_NONCE_TTL_MS = 5000;
 const MAX_SECRET_NONCES = 64;
@@ -138,10 +141,16 @@ function documentSignals(record) {
 
 function pageIdentity(record) {
   return {
-    url: record.browser?.currentURI?.spec ?? record.url ?? "",
+    url: tabLocationURL(record),
+    navCommitSeq: record.navCommitSeq ?? 0,
     title: record.browser?.contentTitle ?? record.tab?.label ?? "",
     innerWindowId: record.browser?.browsingContext?.currentWindowGlobal?.innerWindowId ?? 0,
   };
+}
+
+function pageChanged(before, after) {
+  return before.url !== after.url || before.innerWindowId !== after.innerWindowId ||
+    before.navCommitSeq !== after.navCommitSeq;
 }
 
 function attachDelta(result, before, after) {
@@ -319,9 +328,14 @@ export class BrandAgentNavigationAndWait {
     }
     let detected = null;
     if (forceScan && scanTimeoutMs > 0) {
+      const page = pageIdentity(record);
+      const context = this.actorContext(session, record);
       const res = await this._boundedProbe(() => this._actorForTab(record)?.detectChallenge?.({
-        ...this.actorContext(session, record), snapshotGen: record.snapshotGen,
+        ...context, snapshotGen: record.snapshotGen,
       }), scanTimeoutMs);
+      // Never cache a late reply against a new document or restored lease.
+      if (pageChanged(page, pageIdentity(record)) ||
+          context.leaseEpoch !== (record.leaseEpoch ?? session.leaseEpoch)) return null;
       if (res?.challenge && !res.challenge.passive && res.challenge.type !== "recaptcha_passive") {
         detected = res.challenge;
       }
@@ -883,145 +897,181 @@ export class BrandAgentNavigationAndWait {
     const context = { ...this.actorContext(session, record), snapshotGen: record.snapshotGen ?? 0 };
     const baseline = {
       ...pageIdentity(record),
+      navStartSeq: record.navStartSeq ?? 0,
       netGen: record.network?.gen ?? 0,
       netCompletionSeq: record.network?.completionSeq ?? 0,
       eventSeq: session.events?.seq ?? 0,
       downloadsGen: session.downloadsGen ?? 0,
     };
     const leased = () => record.state !== "handoff" &&
+      (record.leaseEpoch ?? session.leaseEpoch) === context.leaseEpoch &&
       this.registry.isLeaseCurrent?.(context.jobOwnerId, context.leaseEpoch, record.id) !== false;
     const dialogs = () => this.dialogsAndAuth.pendingDialogsForTab?.(session, record.id) ?? [];
     const inFlight = () => record.network?.countInFlight?.({
-      excludeBackground: true, startedAfterGen: baseline.netGen,
+      excludeBackground: true, startedAfterGen: baseline.netGen, now: this._now(),
     }) ?? 0;
+    let latestDocumentGen = baseline.netGen;
+    let redirectUntil = 0;
+    let redirectSourceStart = null;
+    const awaitingCommit = () => record.navInProgress ||
+      (record.navStartSeq > baseline.navStartSeq && record.navStartSeq > (record.navEndSeq ?? 0)) ||
+      this._now() < redirectUntil;
     let end = deadlineMs;
+    let activitySeq = 0;
+    let wakeResolve = null;
+    let idleSince;
+    let networkActivity = false;
+    let unsubNet;
+    const wake = event => {
+      if (event?.kind === "navigation_stop" && redirectUntil) {
+        // The source's successful stop is part of the handoff. A failure or
+        // a subsequent stop terminates it, even without another HTTP channel.
+        if (event.failed || record.navStartSeq !== redirectSourceStart) redirectUntil = 0;
+        redirectSourceStart = null;
+      }
+      activitySeq++;
+      wakeResolve?.();
+    };
     try {
+      unsubNet = record.network?.onActivityChange?.(({ kind, gen, type, background } = {}) => {
+        if (background || gen <= baseline.netGen) return;
+        if (kind === "prune") return wake();
+        // A request may both start and finish while an actor query is pending.
+        networkActivity = true;
+        idleSince = this._now();
+        if (type === "document" && gen >= latestDocumentGen) {
+          latestDocumentGen = gen;
+          redirectUntil = 0;
+          if (kind === "redirect") {
+            redirectSourceStart = record.navInProgress ? record.navStartSeq : null;
+            redirectUntil = idleSince + (record.navInProgress ? NAVIGATION_REDIRECT_HANDOFF_MS : REDIRECT_HANDOFF_MS);
+          }
+        }
+        wake();
+      });
       const armed = await this._boundedProbe(() => actor?.armEffects?.({ ref }, context),
         Math.min(EFFECT_PROBE_TIMEOUT_MS, budgetMs, deadlineMs - this._now()));
       if (armed?.outcome === "lease_revoked" || !leased()) return { outcome: "lease_revoked" };
+      record.domActivityWaiters?.add?.(wake);
+      record.dialogWaiters?.add?.(wake);
+      record.activeObservers?.add?.(wake);
       const result = await actionFn();
       if (!result || (result.outcome !== "done" && !result._allowEffectsOnPartial)) return result;
 
       const start = this._now();
       end = Math.min(start + budgetMs, deadlineMs);
-      let idleSince = start;
+      idleSince = start;
       let dom = {};
       let navigated = false;
       const pushDriven = armed?.push === true;
-      let wakeResolve = null;
-      let dirty = true;
-      const triggerWake = () => {
-        dirty = true;
-        if (wakeResolve) {
-          const fn = wakeResolve;
-          wakeResolve = null;
-          fn();
-        }
-      };
-      const onDomActivity = () => triggerWake();
-      const onDialogWake = () => triggerWake();
-      const onCancelWake = () => triggerWake();
-      record.domActivityWaiters?.add?.(onDomActivity);
-      record.dialogWaiters?.add?.(onDialogWake);
-      record.activeObservers?.add?.(onCancelWake);
-      const unsubNet = record.network?.onActivityChange?.(triggerWake) ?? (() => {});
-      const scan = () => this.detectPageChallenge(session, record, {
-        forceScan: true,
-        scanTimeoutMs: dialogs().length ? 0 : Math.min(CHALLENGE_SCAN_TIMEOUT_MS, end - this._now()),
-      });
+      let sampledSeq = -1;
+      let scanPage;
       let challengeScan;
-      try {
-        while (this._now() < end) {
-          if (!leased()) return { outcome: "lease_revoked" };
-          if (dialogs().length) break;
-          const current = pageIdentity(record);
-          const justNavigated = !navigated && (current.innerWindowId !== baseline.innerWindowId || current.url !== baseline.url);
-          if (justNavigated) {
+      const scan = () => {
+        // A commit can replace the page after the last poll launched its scan.
+        const page = pageIdentity(record);
+        if (challengeScan && !pageChanged(scanPage, page)) return challengeScan;
+        scanPage = page;
+        challengeScan = this.detectPageChallenge(session, record, {
+          forceScan: true,
+          scanTimeoutMs: dialogs().length ? 0 : Math.min(CHALLENGE_SCAN_TIMEOUT_MS, end - this._now()),
+        });
+        return challengeScan;
+      };
+      while (this._now() < end) {
+        if (!leased()) return { outcome: "lease_revoked" };
+        if (dialogs().length) break;
+        const seqBeforeProbe = activitySeq;
+        const current = pageIdentity(record);
+        navigated ||= pageChanged(baseline, current);
+        if (!pushDriven || navigated || sampledSeq !== seqBeforeProbe) {
+          sampledSeq = seqBeforeProbe;
+          const signals = await this._boundedProbe(() => navigated
+            ? this._actorForTab(record)?.pageState?.({}, context)
+            : actor?.collectEffects?.({ ref }, context),
+            Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now()));
+          if (!leased() || signals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
+          if (activitySeq !== seqBeforeProbe || pageChanged(current, pageIdentity(record))) continue;
+          if (navigated) {
+            if (["interactive", "complete"].includes(signals?.ready_state)) break;
+          } else if (signals?.outcome === "navigated") {
             navigated = true;
-            dom = {};
-            dirty = true;
+            continue;
+          } else if (signals) {
+            dom = signals;
           }
-          if (!pushDriven || dirty) {
-            dirty = false;
-            const signals = await this._boundedProbe(() => navigated
-              ? this._actorForTab(record)?.pageState?.({}, context)
-              : actor?.collectEffects?.({ ref }, context), end - this._now());
-            if (!leased() || signals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
-            if (navigated) {
-              if (["interactive", "complete"].includes(signals?.ready_state)) break;
-            } else if (signals?.outcome === "navigated") {
-              navigated = true;
-              dom = {};
-            } else if (signals) {
-              dom = signals;
-            }
-          }
-          if (dialogs().length) break;
-          const now = this._now();
-          const pending = inFlight();
-          if (pending) idleSince = null;
-          else idleSince ??= now;
-          if (!navigated && !pending) {
-            if (!dom.dom_changed && now - start >= 100 &&
-                (record.network?.completionSeq ?? 0) === baseline.netCompletionSeq) break;
-            if (now - (dom.lastMutationAt || start) >= 100 && now - idleSince >= 150) break;
-          }
-          if (now >= end) break;
-          let sleepMs;
-          if (pushDriven) {
-            if (navigated || pending) {
-              sleepMs = end - now;
-            } else if (!dom.dom_changed && (record.network?.completionSeq ?? 0) === baseline.netCompletionSeq) {
-              sleepMs = Math.min(end - now, Math.max(1, (start + 100) - now));
-            } else {
-              const targetAt = Math.max((dom.lastMutationAt || start) + 100, (idleSince ?? now) + 150);
-              sleepMs = Math.min(end - now, Math.max(1, targetAt - now));
-            }
-          } else {
-            sleepMs = Math.min(EFFECT_POLL_MS, end - now);
-          }
-          if (end - now <= EFFECT_POLL_MS) challengeScan = scan();
-          await new Promise(resolve => {
-            const timer = this._trackTimer(() => {
-              wakeResolve = null;
-              resolve();
-            }, sleepMs);
-            wakeResolve = () => {
-              this._untrackTimer(timer);
-              wakeResolve = null;
-              resolve();
-            };
-          });
         }
-      } finally {
-        record.domActivityWaiters?.delete?.(onDomActivity);
-        record.dialogWaiters?.delete?.(onDialogWake);
-        record.activeObservers?.delete?.(onCancelWake);
-        unsubNet();
+        if (dialogs().length) break;
+        const now = this._now();
+        const pending = inFlight();
+        if (activitySeq !== seqBeforeProbe) continue;
+        if (pending) idleSince = null;
+        else idleSince ??= now;
+
+        // A redirect can have no live channels between the POST and the GET.
+        const waiting = navigated || pending || awaitingCommit();
+        const quietAt = !dom.dom_changed && !networkActivity
+          ? start + 100
+          : Math.max((dom.lastMutationAt || start) + 100, (idleSince ?? now) + 150);
+        if (!waiting && now >= quietAt) {
+          await scan();
+          if (activitySeq === seqBeforeProbe && !pageChanged(current, pageIdentity(record))) break;
+          challengeScan = null;
+          continue;
+        }
+        if (now >= end) break;
+        const remaining = end - now;
+        // Leave room for a final challenge query even on a push-only timeout.
+        if (remaining <= EFFECT_POLL_MS) scan();
+        const sleepMs = Math.min(
+          remaining > EFFECT_POLL_MS ? remaining - EFFECT_POLL_MS : remaining,
+          redirectUntil > now ? redirectUntil - now : Infinity,
+          pushDriven ? (waiting ? WAIT_DOM_SAFETY_MS : quietAt - now) : EFFECT_POLL_MS,
+        );
+        if (activitySeq !== seqBeforeProbe) continue;
+        await new Promise(resolve => {
+          const timer = this._trackTimer(() => {
+            wakeResolve = null;
+            resolve();
+          }, sleepMs);
+          wakeResolve = () => {
+            this._untrackTimer(timer);
+            wakeResolve = null;
+            resolve();
+          };
+        });
       }
 
       if (!leased()) return { outcome: "lease_revoked" };
-      let after = pageIdentity(record);
-      const didNavigate = navigated || after.url !== baseline.url || after.innerWindowId !== baseline.innerWindowId;
-      if (didNavigate && !dialogs().length) {
-        const navSignals = await this._boundedProbe(
-          () => this._actorForTab(record)?.collectNavigationEffects?.({}, context),
-          Math.max(250, Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now())),
-        );
-        if (!leased() || navSignals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
-        if (navSignals && (!navSignals.outcome || navSignals.outcome === "done")) {
-          dom = navSignals;
-        }
-        after = pageIdentity(record);
-        if (navSignals?.title && !after.title) {
-          after.title = navSignals.title;
-        }
-        if (navSignals?.url && (!after.url || after.url === "about:blank")) {
-          after.url = navSignals.url;
+      let challenge = await scan();
+      if (!leased()) return { outcome: "lease_revoked" };
+      const effectsPage = pageIdentity(record);
+      navigated ||= pageChanged(baseline, effectsPage);
+      if (navigated) {
+        dom = {};
+        if (!dialogs().length && this._now() < end) {
+          const navSignals = await this._boundedProbe(
+            () => this._actorForTab(record)?.collectNavigationEffects?.({}, context),
+            Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now()),
+          );
+          if (!leased() || navSignals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
+          if (navSignals && (!navSignals.outcome || navSignals.outcome === "done")) dom = navSignals;
         }
       }
-      const challenge = await (challengeScan ?? scan());
-      if (!leased()) return { outcome: "lease_revoked" };
+
+      // From here through classification, sample the document and network in
+      // one turn. Neither the challenge nor DOM data can cross a navigation.
+      const after = pageIdentity(record);
+      const didNavigate = navigated || pageChanged(baseline, after);
+      if (pageChanged(effectsPage, after)) dom = {};
+      if (pageChanged(scanPage, after)) {
+        if (record.lastChallenge === challenge) record.lastChallenge = null;
+        challenge = null;
+      }
+      if (didNavigate) {
+        if (dom.title && (!after.title || after.title === baseline.title)) after.title = dom.title;
+        if (dom.url && (!after.url || after.url === "about:blank")) after.url = dom.url;
+      }
       const pendingDialogs = dialogs();
       attachDelta(result, baseline, after);
       const net = (record.network?.completedSince?.(baseline.netCompletionSeq, {
@@ -1047,6 +1097,7 @@ export class BrandAgentNavigationAndWait {
       const classified = classifyActionEffects({
         ...dom, errors, challenge, pendingDialogs, newTabs, downloads, pendingRequests,
         navigated: didNavigate,
+        pending: !didNavigate && awaitingCommit(),
         url_changed: urlChanged,
         server_validation_error: serverValidationError,
       });
@@ -1069,6 +1120,10 @@ export class BrandAgentNavigationAndWait {
       result.effects = effects;
       return result;
     } finally {
+      record.domActivityWaiters?.delete?.(wake);
+      record.dialogWaiters?.delete?.(wake);
+      record.activeObservers?.delete?.(wake);
+      unsubNet?.();
       await this._boundedProbe(() => actor?.disarmEffects?.({ ref }, context),
         dialogs().length ? 0 : Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now()));
     }

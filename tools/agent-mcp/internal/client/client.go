@@ -30,7 +30,8 @@ type notification struct {
 }
 
 type Client struct {
-	conn net.Conn
+	conn       net.Conn
+	profileDir string
 	// One writer owns the socket's write deadline for the duration of a frame.
 	writer chan struct{}
 	done   chan struct{}
@@ -74,7 +75,12 @@ func connectDiscovery(ctx context.Context, d Discovery, token string) (*Client, 
 	if err != nil {
 		return nil, fmt.Errorf("connect to Stratacat agent: %w", err)
 	}
-	return authenticate(ctx, conn, token)
+	c, err := authenticate(ctx, conn, token)
+	if err != nil {
+		return nil, err
+	}
+	c.profileDir = d.EffectiveProfileDir()
+	return c, nil
 }
 
 func (d Discovery) dial(ctx context.Context) (net.Conn, error) {
@@ -180,6 +186,15 @@ func (c *Client) invokeNotification(note notification) {
 }
 
 func (c *Client) SocketPath() string { return c.conn.RemoteAddr().String() }
+
+// ProfileDir returns the connected instance profile directory advertised in
+// discovery, or an empty string when the peer did not publish one.
+func (c *Client) ProfileDir() string {
+	if c == nil {
+		return ""
+	}
+	return c.profileDir
+}
 
 func (c *Client) Close() {
 	c.finish(net.ErrClosed)

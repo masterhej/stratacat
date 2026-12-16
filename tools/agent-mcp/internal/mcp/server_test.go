@@ -322,6 +322,59 @@ func validateProperty(t *testing.T, path string, property browser.Property) {
 	}
 }
 
+func TestMCPFullSchemaMetadata(t *testing.T) {
+	input := strings.NewReader(`{"jsonrpc":"2.0","id":"list","method":"tools/list"}` + "\n")
+	var output bytes.Buffer
+	if err := mcp.Serve(context.Background(), input, &output, mcp.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var reply mcpReply
+	if err := json.NewDecoder(&output).Decode(&reply); err != nil || reply.Error != nil {
+		t.Fatalf("invalid tools/list reply: %+v, %v", reply, err)
+	}
+	var result struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			InputSchema struct {
+				Properties map[string]map[string]any `json:"properties"`
+			} `json:"inputSchema"`
+			Annotations  map[string]any `json:"annotations"`
+			OutputSchema map[string]any `json:"outputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(reply.Result, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Tools) != 61 || len(browser.Tools) != 61 {
+		t.Fatalf("tools/list exposes %d tools and browser defines %d, want 61", len(result.Tools), len(browser.Tools))
+	}
+	for _, tool := range result.Tools {
+		t.Run(tool.Name, func(t *testing.T) {
+			if strings.Count(tool.Description, "(") != strings.Count(tool.Description, ")") {
+				t.Fatalf("description has unbalanced parentheses: %q", tool.Description)
+			}
+			if tool.OutputSchema == nil || tool.OutputSchema["type"] != "object" {
+				t.Fatalf("outputSchema = %#v, want a non-empty object schema", tool.OutputSchema)
+			}
+			if len(tool.Annotations) != 3 {
+				t.Fatalf("annotations = %#v, want exactly three explicit hint keys", tool.Annotations)
+			}
+			for _, key := range []string{"readOnlyHint", "destructiveHint", "idempotentHint"} {
+				if _, ok := tool.Annotations[key].(bool); !ok {
+					t.Fatalf("annotations missing boolean %s: %#v", key, tool.Annotations)
+				}
+			}
+			for propName, prop := range tool.InputSchema.Properties {
+				description, ok := prop["description"].(string)
+				if !ok || strings.TrimSpace(description) == "" {
+					t.Fatalf("top-level property %s missing a non-empty description: %#v", propName, prop)
+				}
+			}
+		})
+	}
+}
+
 func TestOptimalToolContracts(t *testing.T) {
 	extract := expectTool(t, "extract", "page.extract", true, []string{"tab_id"}, map[string]string{
 		"tab_id": "string", "mode": "string", "format": "string", "frames": "string", "scope_ref": "string", "max_chars": "integer",
@@ -655,8 +708,26 @@ func requireStringArray(t *testing.T, property browser.Property, name string) {
 }
 
 func TestMCPProtocol(t *testing.T) {
-	for _, version := range []string{"2024-11-05", "2025-11-25"} {
+	for _, version := range []string{"2024-11-05", "2025-06-18", "2025-11-25"} {
 		t.Run(version, func(t *testing.T) { testMCPProtocol(t, version) })
+	}
+}
+
+func TestMCPInitializeUnknownProtocolFallsBack(t *testing.T) {
+	input := strings.NewReader(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2099-01-01"}}` + "\n")
+	var output bytes.Buffer
+	if err := mcp.Serve(context.Background(), input, &output, mcp.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var reply mcpReply
+	if err := json.NewDecoder(&output).Decode(&reply); err != nil || reply.Error != nil {
+		t.Fatalf("invalid initialize reply: %+v, %v", reply, err)
+	}
+	var result struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := json.Unmarshal(reply.Result, &result); err != nil || result.ProtocolVersion != "2025-11-25" {
+		t.Fatalf("unknown protocolVersion result = %s, want fallback to 2025-11-25", reply.Result)
 	}
 }
 
@@ -792,6 +863,25 @@ func TestMCPStructuredErrorsAndTokenScrubbing(t *testing.T) {
 
 func tool(name string, arguments map[string]any) map[string]any {
 	return map[string]any{"name": name, "arguments": arguments}
+}
+
+type compactToolPayload struct {
+	Content []struct {
+		Text string `json:"text"`
+	} `json:"content"`
+	StructuredContent map[string]any `json:"structuredContent"`
+}
+
+func decodeCompactToolPayload(t *testing.T, name string, raw json.RawMessage) compactToolPayload {
+	t.Helper()
+	var p compactToolPayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatalf("%s decode failed: %v (%s)", name, err, raw)
+	}
+	if p.StructuredContent == nil || len(p.Content) != 1 {
+		t.Fatalf("%s missing content or structuredContent: %s", name, raw)
+	}
+	return p
 }
 
 type mcpReply struct {
@@ -1168,7 +1258,7 @@ func TestMCPEventsPollBrandIsolationValidationAndNumericTOTPNoCrash(t *testing.T
 		case "input.inspect_secret_target":
 			return map[string]any{"origin": "https://acme.example", "input_type": "password", "is_sensitive": true, "target_nonce": "nonce-1"}, nil
 		case "input.fill_secret":
-			// Return an error whose Data contains numeric 123456 and boolean true — must NOT corrupt JSON or crash Serve()!
+			// Return an error whose Data contains numeric 123456 and boolean true; must NOT corrupt JSON or crash Serve()!
 			errData, _ := json.Marshal(map[string]any{
 				"agent_code": "action_failed",
 				"elapsed_ms": 123456,
@@ -1186,7 +1276,7 @@ func TestMCPEventsPollBrandIsolationValidationAndNumericTOTPNoCrash(t *testing.T
 	t.Setenv("STRATACAT_AGENT_SOCK", socket)
 	h.run(t)
 
-	// Explicitly pass JSON null for client_name — STRATACAT_CLIENT_NAME env MUST still be injected (#9).
+	// Explicitly pass JSON null for client_name; STRATACAT_CLIENT_NAME env MUST still be injected (#9).
 	h.exchange(t, "s1", "tools/call", tool("session_start", map[string]any{"brand": "BrandA", "client_name": nil}))
 	h.exchange(t, "s2", "tools/call", tool("session_start", map[string]any{"brand": "BrandB"}))
 	mu.Lock()
@@ -1378,7 +1468,40 @@ func TestMCPStructuredContentForSuccessTools(t *testing.T) {
 }
 
 func TestMCPCompactSchemaSizeAndToolset(t *testing.T) {
-	// Default toolset ("all"): 61 tools under 45,000 chars.
+	requireExactToolsMetadata := func(raw json.RawMessage, toolset string, wantCount int) {
+		t.Helper()
+		var listed struct {
+			Tools []json.RawMessage `json:"tools"`
+		}
+		if err := json.Unmarshal(raw, &listed); err != nil {
+			t.Fatalf("tools/list is invalid JSON: %v", err)
+		}
+		if len(listed.Tools) != wantCount {
+			t.Fatalf("%s tools count = %d, want %d", toolset, len(listed.Tools), wantCount)
+		}
+		expected := browser.ToolsForToolset(toolset)
+		if len(expected) != wantCount {
+			t.Fatalf("browser %s toolset count = %d, want %d", toolset, len(expected), wantCount)
+		}
+		for i, wantTool := range expected {
+			wantRaw, err := json.Marshal(wantTool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want, got any
+			if err := json.Unmarshal(wantRaw, &want); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(listed.Tools[i], &got); err != nil {
+				t.Fatalf("%s tool %d is invalid JSON: %v", toolset, i, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s tools/list tool %d = %s, want exact generated metadata %s", toolset, i, listed.Tools[i], wantRaw)
+			}
+		}
+	}
+
+	// Default toolset ("all"): 61 tools with complete schema metadata.
 	hAll := startMCP(t)
 	hAll.runWith(t, mcp.Options{})
 	hAll.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
@@ -1387,17 +1510,12 @@ func TestMCPCompactSchemaSizeAndToolset(t *testing.T) {
 	if err := <-hAll.done; err != nil {
 		t.Fatal(err)
 	}
-	if len(allRaw) > 45000 {
-		t.Fatalf("all tools/list size = %d chars, want <= 45000", len(allRaw))
+	if len(allRaw) > 64000 {
+		t.Fatalf("all tools/list size = %d chars, want <= 64000", len(allRaw))
 	}
-	var allRes struct {
-		Tools []json.RawMessage `json:"tools"`
-	}
-	if err := json.Unmarshal(allRaw, &allRes); err != nil || len(allRes.Tools) != 61 {
-		t.Fatalf("all tools count = %d (err=%v), want 61", len(allRes.Tools), err)
-	}
+	requireExactToolsMetadata(allRaw, "all", 61)
 
-	// Core toolset: 20 tools under 24,000 chars.
+	// Core toolset: 20 tools with complete schema metadata.
 	hCore := startMCP(t)
 	hCore.runWith(t, mcp.Options{Toolset: "core"})
 	hCore.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
@@ -1406,31 +1524,20 @@ func TestMCPCompactSchemaSizeAndToolset(t *testing.T) {
 	if err := <-hCore.done; err != nil {
 		t.Fatal(err)
 	}
-	if len(coreRaw) > 24000 {
-		t.Fatalf("core tools/list size = %d chars, want <= 24000", len(coreRaw))
+	if len(coreRaw) > 30000 {
+		t.Fatalf("core tools/list size = %d chars, want <= 30000", len(coreRaw))
 	}
-	var coreRes struct {
-		Tools []json.RawMessage `json:"tools"`
-	}
-	if err := json.Unmarshal(coreRaw, &coreRes); err != nil || len(coreRes.Tools) != 20 {
-		t.Fatalf("core tools count = %d (err=%v), want 20", len(coreRes.Tools), err)
-	}
+	requireExactToolsMetadata(coreRaw, "core", 20)
 
-	// Browse toolset: 12 tools strictly under 12 KiB (12,288 bytes) AND tools/call enforces the filter.
+	// Browse toolset: 12 tools with complete schema metadata, and tools/call enforces the filter.
 	hBrowse := startMCP(t)
 	hBrowse.runWith(t, mcp.Options{Toolset: "browse"})
 	hBrowse.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
 	browseRaw := hBrowse.exchange(t, "list", "tools/list", nil)
-	var browseRes struct {
-		Tools []json.RawMessage `json:"tools"`
+	if len(browseRaw) > 19000 {
+		t.Fatalf("browse tools/list size = %d bytes, want <= 19000", len(browseRaw))
 	}
-	if err := json.Unmarshal(browseRaw, &browseRes); err != nil || len(browseRes.Tools) != 12 {
-		t.Fatalf("browse tools count = %d (err=%v), want 12", len(browseRes.Tools), err)
-	}
-	if len(browseRaw) > 12288 {
-		t.Fatalf("browse tools/list size = %d bytes, want <= 12288 (12 KiB)", len(browseRaw))
-	}
-	// Calling a tool outside browse toolset (e.g. screenshot) must fail at tools/call.
+	requireExactToolsMetadata(browseRaw, "browse", 12)
 	hBrowse.send(t, "blocked-tool", "tools/call", tool("screenshot", map[string]any{"tab_id": "t-1"}))
 	blockedReply := <-hBrowse.replies
 	if blockedReply.Error == nil || blockedReply.Error.Code != -32602 {
@@ -1457,7 +1564,7 @@ func TestMCPNoDuplicatePayloadAndLegacyCompat(t *testing.T) {
 				return map[string]any{"url": "https://example.com", "mode": "forms", "format": "compact", "forms_compact": "FORM #1\n  @e1 text Name"}, nil
 			}
 			if r.String("mode") == "markdown" {
-				return map[string]any{"url": "https://example.com", "mode": "markdown", "markdown": "# Example Domain\nHello world"}, nil
+				return map[string]any{"url": "https://example.com", "title": "Example Domain", "mode": "markdown", "markdown": "Hello world"}, nil
 			}
 			return map[string]any{"url": "https://example.com", "mode": "forms", "forms": []map[string]any{{"fields": []map[string]any{{"ref": "@e1", "label": "Name"}}}}}, nil
 		case "session.stop":
@@ -1496,15 +1603,67 @@ func TestMCPNoDuplicatePayloadAndLegacyCompat(t *testing.T) {
 		if err := json.Unmarshal([]byte(p.Content[0].Text), &parsed); err == nil && reflect.DeepEqual(parsed, p.StructuredContent) {
 			t.Fatalf("%s duplicated structuredContent in content text: %s", tc.name, p.Content[0].Text)
 		}
-		if tc.args["mode"] == "markdown" && !strings.Contains(p.Content[0].Text, "Example Domain") {
-			t.Fatalf("markdown extract content text missing markdown: %q", p.Content[0].Text)
+		if tc.name == "observe" {
+			if !strings.Contains(p.Content[0].Text, "@e1") {
+				t.Fatalf("observe content text missing actionable ref: %q", p.Content[0].Text)
+			}
+			if strings.HasPrefix(p.Content[0].Text, "observe ") {
+				t.Fatalf("observe content text uses a tool-name stub prefix: %q", p.Content[0].Text)
+			}
+		}
+		if tc.args["mode"] == "forms" && !strings.Contains(p.Content[0].Text, "@e1") {
+			t.Fatalf("forms extract content text missing actionable ref: %q", p.Content[0].Text)
+		}
+		if tc.args["mode"] == "markdown" {
+			if !strings.Contains(p.Content[0].Text, "Example Domain") {
+				t.Fatalf("markdown extract content text missing title: %q", p.Content[0].Text)
+			}
+			if _, duplicated := p.StructuredContent["markdown"]; duplicated {
+				t.Fatalf("markdown extract duplicated markdown in structuredContent: %#v", p.StructuredContent)
+			}
 		}
 		if tc.args["format"] == "compact" && strings.Contains(p.Content[0].Text, "FORM #1") {
 			t.Fatalf("compact forms extract duplicated forms_compact in content text: %q", p.Content[0].Text)
 		}
+		if tc.name == "extract" && strings.HasPrefix(p.Content[0].Text, "extract ") {
+			t.Fatalf("extract content text uses a tool-name stub prefix: %q", p.Content[0].Text)
+		}
 	}
 	hNew.input.Close()
 	if err := <-hNew.done; err != nil {
+		t.Fatal(err)
+	}
+
+	// The latest protocol revision uses the same compact actionable representation.
+	hLatest := startMCP(t)
+	hLatest.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	hLatest.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	hLatest.exchange(t, "s", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"observe", map[string]any{"tab_id": "t-1"}},
+		{"extract", map[string]any{"tab_id": "t-1", "mode": "forms"}},
+	} {
+		raw := hLatest.exchange(t, tc.name, "tools/call", tool(tc.name, tc.args))
+		var p struct {
+			Content           []struct{ Text string } `json:"content"`
+			StructuredContent map[string]any          `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(p.Content[0].Text, "@e1") {
+			t.Fatalf("2025-11-25 %s content text missing @e1: %q", tc.name, p.Content[0].Text)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(p.Content[0].Text), &parsed); err == nil && reflect.DeepEqual(parsed, p.StructuredContent) {
+			t.Fatalf("2025-11-25 %s duplicated structuredContent in text: %q", tc.name, p.Content[0].Text)
+		}
+	}
+	hLatest.input.Close()
+	if err := <-hLatest.done; err != nil {
 		t.Fatal(err)
 	}
 
@@ -1530,6 +1689,332 @@ func TestMCPNoDuplicatePayloadAndLegacyCompat(t *testing.T) {
 	}
 	hOld.input.Close()
 	if err := <-hOld.done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPExtractSnapshotAndLegacyAliasText(t *testing.T) {
+	rt := testserver.Runtime(t)
+	socket := testserver.Start(t, rt, "fafafafa", "compact-review", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "session.start":
+			return map[string]any{"session_id": "sess-review", "session_token": "tok-review"}, nil
+		case "page.extract":
+			switch r.String("mode") {
+			case "text":
+				return map[string]any{"title": "Text Page", "url": "https://example.com/text", "mode": "text", "text": "Readable prose"}, nil
+			case "links":
+				return map[string]any{
+					"title": "Links Page", "url": "https://example.com/links", "mode": "links",
+					"links": []map[string]any{{"ref": "@e1", "text": "More", "href": "https://example.com/more"}},
+				}, nil
+			case "tables":
+				return map[string]any{
+					"title": "Tables Page", "url": "https://example.com/tables", "mode": "tables",
+					"tables": []map[string]any{{
+						"name":    "Results",
+						"headers": []any{"Name", "State"},
+						"rows":    []any{[]any{"Alpha", "Ready"}},
+					}},
+				}, nil
+			case "structured":
+				return map[string]any{
+					"title": "Structured Page", "url": "https://example.com/structured", "mode": "structured",
+					"structured": map[string]any{"count": 2, "items": []any{"alpha", "beta"}},
+				}, nil
+			case "all":
+				return map[string]any{
+					"title": "All Page", "url": "https://example.com/all", "mode": "all",
+					"markdown": "Markdown prose",
+					"text":     "Markdown prose",
+				}, nil
+			case "markdown":
+				return map[string]any{
+					"title": "Big Page", "url": "https://example.com/big", "mode": "markdown",
+					"markdown": "Markdown body",
+					"big":      int64(9223372036854775807),
+				}, nil
+			}
+		case "page.snapshot":
+			if r.String("format") == "compact" {
+				return map[string]any{
+					"title": "Compact Snapshot", "url": "https://example.com/snapshot", "snapshot_gen": 3,
+					"compact_tree": "@e0 document \"Root\"\n  @e1 button \"Save\"",
+				}, nil
+			}
+			if string(r.Params["viewport_only"]) == "true" {
+				return map[string]any{
+					"title": "Nodes Snapshot", "url": "https://example.com/nodes", "snapshot_gen": 5,
+					"nodes": []map[string]any{{"ref": "@e9", "role": "button", "name": "Nodes"}},
+				}, nil
+			}
+			return map[string]any{
+				"title": "Metadata Snapshot", "url": "https://example.com/metadata", "snapshot_gen": 4,
+				"refs_count": 0, "href": "https://example.com/not-a-node",
+			}, nil
+		case "page.fetch":
+			return map[string]any{"outcome": "ok", "status": 200, "body": "body text"}, nil
+		case "input.batch":
+			return map[string]any{
+				"outcome": "completed", "completed_steps": 1, "total_steps": 1,
+				"results": []map[string]any{{"action": "click", "outcome": "done", "ref": "@e1"}},
+				"after":   map[string]any{"added": []map[string]any{{"ref": "@e2", "role": "button", "name": "New"}}},
+			}, nil
+		case "handoff.request":
+			return map[string]any{
+				"handoff_id": "h-1", "status": "requested",
+				"observation": map[string]any{"added": []map[string]any{{"ref": "@e6", "role": "button", "name": "Return"}}},
+			}, nil
+		case "credential.fill":
+			return map[string]any{
+				"outcome": "filled",
+				"after": map[string]any{
+					"added":   []map[string]any{{"ref": "@e3", "role": "button", "name": "Sign in"}},
+					"updated": []map[string]any{{"ref": "@e4", "role": "text", "name": "Total"}},
+					"removed": []map[string]any{{"ref": "@e5", "role": "link", "name": "Old"}},
+				},
+			}, nil
+		case "credential.generate_password":
+			return map[string]any{"outcome": "generated", "after": map[string]any{"unchanged": true}}, nil
+		case "session.stop":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	h := startMCP(t)
+	h.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	h.exchange(t, "session", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+
+	extractModes := []string{"text", "links", "tables", "structured", "all"}
+	for _, mode := range extractModes {
+		raw := h.exchange(t, "extract-"+mode, "tools/call", tool("extract", map[string]any{"tab_id": "tab-1", "mode": mode}))
+		p := decodeCompactToolPayload(t, "extract-"+mode, raw)
+		text := p.Content[0].Text
+		switch mode {
+		case "text":
+			for _, fragment := range []string{"# Text Page", "https://example.com/text", "Readable prose"} {
+				if !strings.Contains(text, fragment) {
+					t.Fatalf("text extract missing %q: %q", fragment, text)
+				}
+			}
+		case "links":
+			if !strings.Contains(text, `@e1 "More" https://example.com/more`) {
+				t.Fatalf("links extract missing actionable link row: %q", text)
+			}
+		case "tables":
+			header := strings.Index(text, "Name | State")
+			row := strings.Index(text, "Alpha | Ready")
+			if header < 0 || row < 0 || header > row || !strings.Contains(text, `Table 1 "Results"`) {
+				t.Fatalf("tables extract missing ordered header and row: %q", text)
+			}
+		case "structured":
+			if !strings.Contains(text, "count: 2") || !strings.Contains(text, "items: [alpha, beta]") {
+				t.Fatalf("structured extract missing scalar rows: %q", text)
+			}
+		case "all":
+			if strings.Count(text, "# All Page") != 1 || strings.Count(text, "https://example.com/all") != 1 {
+				t.Fatalf("all extract repeated the page header: %q", text)
+			}
+			if strings.Count(text, "Markdown prose") != 1 {
+				t.Fatalf("all extract repeated markdown prose through text: %q", text)
+			}
+		}
+	}
+
+	markdownRaw := h.exchange(t, "extract-markdown", "tools/call", tool("extract", map[string]any{"tab_id": "tab-1", "mode": "markdown"}))
+	if !strings.Contains(string(markdownRaw), "9223372036854775807") {
+		t.Fatalf("stripDuplicateFields lost large integer precision: %s", markdownRaw)
+	}
+	markdown := decodeCompactToolPayload(t, "extract-markdown", markdownRaw)
+	if _, duplicated := markdown.StructuredContent["markdown"]; duplicated {
+		t.Fatalf("markdown extract duplicated markdown in structuredContent: %#v", markdown.StructuredContent)
+	}
+
+	compact := decodeCompactToolPayload(t, "snapshot-compact", h.exchange(t, "snapshot-compact", "tools/call", tool("snapshot", map[string]any{"tab_id": "tab-1", "format": "compact"})))
+	if !strings.Contains(compact.Content[0].Text, `@e1 button "Save"`) || strings.Contains(compact.Content[0].Text, "- node") {
+		t.Fatalf("compact_tree snapshot was not rendered verbatim: %q", compact.Content[0].Text)
+	}
+
+	nodes := decodeCompactToolPayload(t, "snapshot-nodes", h.exchange(t, "snapshot-nodes", "tools/call", tool("snapshot", map[string]any{"tab_id": "tab-1", "viewport_only": true})))
+	if !strings.Contains(nodes.Content[0].Text, `@e9 button "Nodes"`) {
+		t.Fatalf("top-level nodes snapshot missing node rows: %q", nodes.Content[0].Text)
+	}
+
+	metadata := decodeCompactToolPayload(t, "snapshot-metadata", h.exchange(t, "snapshot-metadata", "tools/call", tool("snapshot", map[string]any{"tab_id": "tab-1"})))
+	if !strings.Contains(metadata.Content[0].Text, "gen=4") || strings.Contains(metadata.Content[0].Text, "- node") || strings.Contains(metadata.Content[0].Text, "href=") {
+		t.Fatalf("metadata-only snapshot rendered the envelope as a node: %q", metadata.Content[0].Text)
+	}
+
+	fetch := decodeCompactToolPayload(t, "fetch-alias", h.exchange(t, "fetch-alias", "tools/call", tool("fetch", map[string]any{"tab_id": "tab-1", "url": "https://example.com/data"})))
+	fetchLines := strings.Split(fetch.Content[0].Text, "\n")
+	if len(fetchLines) != 2 || fetchLines[0] != "fetch outcome=ok status=200" || fetchLines[1] != "body text" {
+		t.Fatalf("fetch alias did not use brand_fetch rendering: %q", fetch.Content[0].Text)
+	}
+
+	batch := decodeCompactToolPayload(t, "input-batch-alias", h.exchange(t, "input-batch-alias", "tools/call", tool("input_batch", map[string]any{
+		"tab_id": "tab-1",
+		"steps":  []map[string]any{{"action": "click", "ref": "@e1"}},
+	})))
+	for _, fragment := range []string{"batch_actions outcome=completed", "step 1 action=click outcome=done ref=@e1", "after:", `added @e2 button "New"`} {
+		if !strings.Contains(batch.Content[0].Text, fragment) {
+			t.Fatalf("input_batch alias missing %q: %q", fragment, batch.Content[0].Text)
+		}
+	}
+
+	handoff := decodeCompactToolPayload(t, "request-handoff-alias", h.exchange(t, "request-handoff-alias", "tools/call", tool("request_handoff", map[string]any{"tab_id": "tab-1", "reason": "review"})))
+	for _, fragment := range []string{"request_human_handoff handoff_id=h-1", "observation:", `added @e6 button "Return"`} {
+		if !strings.Contains(handoff.Content[0].Text, fragment) {
+			t.Fatalf("request_handoff alias missing %q: %q", fragment, handoff.Content[0].Text)
+		}
+	}
+
+	credential := decodeCompactToolPayload(t, "credential-fill", h.exchange(t, "credential-fill", "tools/call", tool("credential_fill", map[string]any{"tab_id": "tab-1", "password_ref": "@e0"})))
+	for _, fragment := range []string{"credential_fill outcome=filled", "after:", `added @e3 button "Sign in"`, `updated @e4 text "Total"`, `removed @e5 link "Old"`} {
+		if !strings.Contains(credential.Content[0].Text, fragment) {
+			t.Fatalf("credential_fill missing nested after delta %q: %q", fragment, credential.Content[0].Text)
+		}
+	}
+
+	generated := decodeCompactToolPayload(t, "credential-generate", h.exchange(t, "credential-generate", "tools/call", tool("credential_generate_password", map[string]any{"tab_id": "tab-1", "password_ref": "@e0", "request_id": "req-1"})))
+	if !strings.Contains(generated.Content[0].Text, "after:\nunchanged=true") {
+		t.Fatalf("credential_generate_password missing unchanged nested delta: %q", generated.Content[0].Text)
+	}
+
+	h.input.Close()
+	if err := <-h.done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPDuplicateTextJSONCompatibilityOverride(t *testing.T) {
+	rt := testserver.Runtime(t)
+	socket := testserver.Start(t, rt, "ababab01", "duplicate-json", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "session.start":
+			return map[string]any{"session_id": "sess-dup-compat", "session_token": "tok-dup-compat"}, nil
+		case "page.observe":
+			return map[string]any{"url": "https://example.com", "kind": "page", "actions": []map[string]any{{"ref": "@e1", "role": "link", "name": "More"}}}, nil
+		case "session.stop":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+	t.Setenv("STRATACAT_MCP_DUPLICATE_TEXT_JSON", "1")
+
+	h := startMCP(t)
+	h.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	h.exchange(t, "session", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+	raw := h.exchange(t, "observe", "tools/call", tool("observe", map[string]any{"tab_id": "tab-1"}))
+	p := decodeCompactToolPayload(t, "observe", raw)
+	var textJSON map[string]any
+	if err := json.Unmarshal([]byte(p.Content[0].Text), &textJSON); err != nil {
+		t.Fatalf("compatibility override content text is not the JSON payload: %q", p.Content[0].Text)
+	}
+	if !reflect.DeepEqual(textJSON, p.StructuredContent) {
+		t.Fatalf("compatibility override text and structuredContent differ: text=%#v structured=%#v", textJSON, p.StructuredContent)
+	}
+	h.input.Close()
+	if err := <-h.done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPCompactSnapshotAndHandoffText(t *testing.T) {
+	rt := testserver.Runtime(t)
+	socket := testserver.Start(t, rt, "efefefef", "compact-actions", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "session.start":
+			return map[string]any{"session_id": "sess-compact", "session_token": "tok-compact"}, nil
+		case "page.snapshot":
+			switch string(r.Params["diff_from_gen"]) {
+			case "7":
+				return map[string]any{
+					"title": "Snapshot Page", "url": "https://example.com", "snapshot_gen": 9, "diff_from_gen": 7,
+					"changes": []map[string]any{{"op": "update", "ref": "@e2", "line": "@e2 button \"Save\""}},
+				}, nil
+			case "8":
+				return map[string]any{"snapshot_gen": 8, "unchanged": true}, nil
+			default:
+				return map[string]any{
+					"title": "Snapshot Page", "url": "https://example.com", "snapshot_gen": 8, "refs_count": 2,
+					"tree": map[string]any{"ref": "@e0", "role": "document", "name": "Root", "children": []map[string]any{{"ref": "@e1", "role": "button", "name": "Save"}}},
+				}, nil
+			}
+		case "handoff.wait":
+			return map[string]any{
+				"handoff_id": "h-1", "status": "returned", "lease_epoch": 3,
+				"observation": map[string]any{
+					"title": "Handoff Page", "url": "https://example.com", "kind": "page", "rev": "r2", "snapshot_gen": 4,
+					"actions": []map[string]any{{"ref": "@e7", "role": "button", "name": "Continue"}},
+				},
+			}, nil
+		case "session.stop":
+			return map[string]bool{"ok": true}, nil
+		default:
+			return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+		}
+	})
+
+	h := startMCP(t)
+	h.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	h.exchange(t, "s", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+
+	type payload struct {
+		Content           []struct{ Text string } `json:"content"`
+		StructuredContent map[string]any          `json:"structuredContent"`
+	}
+	decode := func(name string, raw json.RawMessage) payload {
+		t.Helper()
+		var p payload
+		if err := json.Unmarshal(raw, &p); err != nil {
+			t.Fatalf("%s decode failed: %v (%s)", name, err, raw)
+		}
+		if p.StructuredContent == nil || len(p.Content) != 1 {
+			t.Fatalf("%s missing content or structuredContent: %s", name, raw)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(p.Content[0].Text), &parsed); err == nil && reflect.DeepEqual(parsed, p.StructuredContent) {
+			t.Fatalf("%s duplicated structuredContent in content text: %q", name, p.Content[0].Text)
+		}
+		return p
+	}
+
+	full := decode("snapshot-full", h.exchange(t, "snap-full", "tools/call", tool("snapshot", map[string]any{"tab_id": "t-1"})))
+	if strings.HasPrefix(full.Content[0].Text, "snapshot ") || !strings.Contains(full.Content[0].Text, "gen=8") ||
+		!strings.Contains(full.Content[0].Text, "refs=2") || !strings.Contains(full.Content[0].Text, "@e1") ||
+		!strings.Contains(full.Content[0].Text, "\"Save\"") {
+		t.Fatalf("full snapshot text is not compact and actionable: %q", full.Content[0].Text)
+	}
+
+	diff := decode("snapshot-diff", h.exchange(t, "snap-diff", "tools/call", tool("snapshot", map[string]any{"tab_id": "t-1", "diff_from_gen": 7})))
+	if !strings.Contains(diff.Content[0].Text, "Diff gen=9 from=7") || !strings.Contains(diff.Content[0].Text, "update @e2") {
+		t.Fatalf("diff snapshot text missing diff action rows: %q", diff.Content[0].Text)
+	}
+
+	unchanged := decode("snapshot-unchanged", h.exchange(t, "snap-unchanged", "tools/call", tool("snapshot", map[string]any{"tab_id": "t-1", "diff_from_gen": 8})))
+	if unchanged.Content[0].Text != "Unchanged gen=8" {
+		t.Fatalf("unchanged snapshot text = %q, want Unchanged gen=8", unchanged.Content[0].Text)
+	}
+
+	wait := decode("handoff-wait", h.exchange(t, "handoff-wait", "tools/call", tool("handoff_wait", map[string]any{"handoff_id": "h-1"})))
+	for _, fragment := range []string{"handoff_id=h-1", "status=returned", "lease_epoch=3", "# Handoff Page", "@e7", "Continue"} {
+		if !strings.Contains(wait.Content[0].Text, fragment) {
+			t.Fatalf("handoff_wait text missing %q: %q", fragment, wait.Content[0].Text)
+		}
+	}
+
+	h.input.Close()
+	if err := <-h.done; err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1637,5 +2122,80 @@ func TestMCPHandoffCompleteWithManagementTokenFile(t *testing.T) {
 	hOK.input.Close()
 	if err := <-hOK.done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMCPCompactFormsSmallerThanDefault(t *testing.T) {
+	rt := testserver.Runtime(t)
+	socket := testserver.Start(t, rt, "14141414", "compact-bug04", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "session.start":
+			return map[string]any{"session_id": "sess-bug04", "session_token": "tok-bug04"}, nil
+		case "page.extract":
+			if r.String("format") == "compact" {
+				return map[string]any{
+					"outcome": "done",
+					"url":     "http://127.0.0.1:8765/signup",
+					"title":   "Create account",
+					"mode":    "forms",
+					"format":  "compact",
+					"forms_compact": strings.Join([]string{
+						`form @e5 "signup" fields=4 submit=@e10`,
+						`  @e6 [textbox] "Business name *" required offscreen`,
+						`  @e7 [textbox] type=email "Email address *" required offscreen`,
+						`  @e8 [textbox] type=password "Password *" required offscreen`,
+						`  @e9 [checkbox] "Agree to terms *" checked=false offscreen`,
+					}, "\n"),
+				}, nil
+			}
+			return map[string]any{
+				"outcome": "done",
+				"url":     "http://127.0.0.1:8765/signup",
+				"title":   "Create account",
+				"mode":    "forms",
+				"forms": []map[string]any{
+					{
+						"ref":        "@e5",
+						"name":       "signup",
+						"submit_ref": "@e10",
+						"fields": []map[string]any{
+							{"ref": "@e6", "type": "text", "label": "Business name *", "required": true},
+							{"ref": "@e7", "type": "email", "label": "Email address *", "required": true},
+							{"ref": "@e8", "type": "password", "label": "Password *", "required": true},
+							{"ref": "@e9", "type": "checkbox", "label": "Agree to terms *", "checked": false},
+						},
+					},
+				},
+			}, nil
+		case "session.stop":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	h := startMCP(t)
+	h.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-06-18"})
+	h.exchange(t, "s", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+	jsonPayload := decodeCompactToolPayload(t, "forms-json", h.exchange(t, "j", "tools/call", tool("extract", map[string]any{"tab_id": "t-1", "mode": "forms"})))
+	compactPayload := decodeCompactToolPayload(t, "forms-compact", h.exchange(t, "c", "tools/call", tool("extract", map[string]any{"tab_id": "t-1", "mode": "forms", "format": "compact"})))
+	h.input.Close()
+	if err := <-h.done; err != nil {
+		t.Fatal(err)
+	}
+	jText := jsonPayload.Content[0].Text
+	cText := compactPayload.Content[0].Text
+	if len(cText) > len(jText) {
+		t.Fatalf("compact forms content (%d chars) must be <= default forms content (%d chars)\ncompact:\n%s\ndefault:\n%s", len(cText), len(jText), cText, jText)
+	}
+	for _, want := range []string{"@e6", "@e7 email", "@e8 password", "@e9 checkbox", "submit=@e10"} {
+		if !strings.Contains(cText, want) {
+			t.Fatalf("compact forms content missing %q:\n%s", want, cText)
+		}
+	}
+	if strings.Contains(cText, "offscreen") || strings.Contains(cText, "type=email") {
+		t.Fatalf("compact forms content kept verbose diagnostic tokens:\n%s", cText)
 	}
 }

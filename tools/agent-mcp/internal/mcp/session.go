@@ -51,8 +51,8 @@ type session struct {
 	// sessionConn is authenticated with pinnedSessionToken when MCP starts pre-scoped.
 	sessionConn *client.Client
 	// mgmtConn is authenticated with STRATACAT_MANAGEMENT_TOKEN[_FILE] when configured.
-	mgmtConn  *client.Client
-	mgmtToken string
+	mgmtConn        *client.Client
+	mgmtToken       string
 	stopping        bool
 	closed          bool
 	protocolVersion string
@@ -648,7 +648,7 @@ func (s *session) resolveTargetSession(tool browser.Tool, args map[string]json.R
 	return browser.SessionHandle{}, errors.New("start a session or supply session_id")
 }
 
-func (s *session) secretBrokerFor(handle browser.SessionHandle) *secrets.Broker {
+func (s *session) secretBrokerFor(handle browser.SessionHandle, conn *client.Client) *secrets.Broker {
 	brands := make([]string, 0, 4)
 	seen := make(map[string]bool)
 	add := func(value string) {
@@ -671,7 +671,7 @@ func (s *session) secretBrokerFor(handle browser.SessionHandle) *secrets.Broker 
 		}
 	}
 	s.mu.Unlock()
-	return secrets.BrandScopedBroker(brands...)
+	return secrets.BrandScopedBroker(brands...).WithProfileDir(conn.ProfileDir(), true)
 }
 
 func (s *session) ensureDefaultBrandSession(ctx context.Context) (browser.SessionHandle, error) {
@@ -839,11 +839,11 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 	}
 	switch tool.Method {
 	case "input.fill_secret":
-		result, err = secrets.ExecuteFillSecret(ctx, s.secretBrokerFor(targetHandle), rpcCall, recordSecret, args)
+		result, err = secrets.ExecuteFillSecret(ctx, s.secretBrokerFor(targetHandle, conn), rpcCall, recordSecret, args)
 	case "input.fill_http_auth":
-		result, err = secrets.ExecuteFillHTTPAuth(ctx, s.secretBrokerFor(targetHandle), rpcCall, recordSecret, args)
+		result, err = secrets.ExecuteFillHTTPAuth(ctx, s.secretBrokerFor(targetHandle, conn), rpcCall, recordSecret, args)
 	case "input.batch":
-		result, err = secrets.ExecuteBatchActions(ctx, s.secretBrokerFor(targetHandle), rpcCall, recordSecret, args)
+		result, err = secrets.ExecuteBatchActions(ctx, s.secretBrokerFor(targetHandle, conn), rpcCall, recordSecret, args)
 	default:
 		err = conn.Call(ctx, tool.Method, args, &result)
 	}

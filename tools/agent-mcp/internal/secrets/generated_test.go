@@ -207,6 +207,112 @@ func TestBrokerResolveGeneratedValidationAndSecurity(t *testing.T) {
 	}
 }
 
+func TestResolveGeneratedVaultPathPrecedenceAndConnectedValidation(t *testing.T) {
+	dir := t.TempDir()
+	profileDir := filepath.Join(dir, "profile")
+	explicitPath := filepath.Join(dir, "explicit.json")
+	envPath := filepath.Join(dir, "env.json")
+	stateHome := filepath.Join(dir, "state")
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	t.Setenv("STRATACAT_GENERATED_SECRETS_FILE", envPath)
+	got, err := ResolveGeneratedVaultPath(explicitPath, profileDir, true)
+	if err != nil || got != explicitPath {
+		t.Fatalf("explicit vault resolution = %q, %v; want %q", got, err, explicitPath)
+	}
+	got, err = ResolveGeneratedVaultPath("", profileDir, true)
+	if err != nil || got != envPath {
+		t.Fatalf("env vault resolution = %q, %v; want %q", got, err, envPath)
+	}
+
+	t.Setenv("STRATACAT_GENERATED_SECRETS_FILE", "")
+	wantProfileVault := filepath.Join(profileDir, ProfileGeneratedVaultFilename)
+	got, err = ResolveGeneratedVaultPath("", profileDir, true)
+	if err != nil || got != wantProfileVault {
+		t.Fatalf("profile vault resolution = %q, %v; want %q", got, err, wantProfileVault)
+	}
+	if _, err := ResolveGeneratedVaultPath("", "", true); err == nil {
+		t.Fatal("connected instance without a profile directory must fail closed")
+	}
+	if _, err := ResolveGeneratedVaultPath("", filepath.Join("relative", "profile"), true); err == nil {
+		t.Fatal("connected instance with a relative profile directory must fail closed")
+	}
+
+	wantOffline := filepath.Join(stateHome, "stratacat", "agent", "generated-secrets.json")
+	got, err = ResolveGeneratedVaultPath("", "", false)
+	if err != nil || got != wantOffline {
+		t.Fatalf("offline vault resolution = %q, %v; want %q", got, err, wantOffline)
+	}
+}
+
+func TestDefaultBrokerConnectedGenerateUsesProfileVaultNotGlobalState(t *testing.T) {
+	dir := t.TempDir()
+	stateHome := filepath.Join(dir, "state")
+	profileDir := filepath.Join(dir, "instance-profile")
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("STRATACAT_GENERATED_SECRETS_FILE", "")
+
+	broker := DefaultBroker().WithProfileDir(profileDir, true)
+	if broker.GeneratedVaultPath != "" {
+		t.Fatalf("DefaultBroker masked profile vault precedence with %q", broker.GeneratedVaultPath)
+	}
+	pw, meta, err := broker.ResolveGenerated(InlineSecret{
+		Source: "generate",
+		Name:   "connected-signup",
+	}, "password", "https://connected.example")
+	if err != nil {
+		t.Fatalf("connected ResolveGenerated failed: %v", err)
+	}
+	if pw == "" || !meta.Created {
+		t.Fatalf("expected a newly generated non-empty password, meta=%+v", meta)
+	}
+	wantVault := filepath.Join(profileDir, ProfileGeneratedVaultFilename)
+	if meta.VaultPath != wantVault {
+		t.Fatalf("VaultPath = %q, want %q", meta.VaultPath, wantVault)
+	}
+	info, err := os.Stat(wantVault)
+	if err != nil {
+		t.Fatalf("profile vault was not written: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("profile vault mode = %04o, want 0600", info.Mode().Perm())
+	}
+	globalVault := filepath.Join(stateHome, "stratacat", "agent", "generated-secrets.json")
+	if _, err := os.Lstat(globalVault); !os.IsNotExist(err) {
+		t.Fatalf("connected generate touched global vault %s (err=%v)", globalVault, err)
+	}
+}
+
+func TestConnectedGenerateMissingProfileFailsClosedWhileEnvSourceWorks(t *testing.T) {
+	dir := t.TempDir()
+	stateHome := filepath.Join(dir, "state")
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("STRATACAT_GENERATED_SECRETS_FILE", "")
+	t.Setenv("TEST_N4_ENV_SECRET", "env-secret-value")
+	t.Setenv("STRATACAT_SECRET_ENV_ALLOW", "TEST_N4_ENV_SECRET")
+
+	broker := DefaultBroker().WithProfileDir("", true)
+	if _, _, err := broker.ResolveGenerated(InlineSecret{
+		Source: "generate",
+		Name:   "missing-profile",
+	}, "password", "https://connected.example"); err == nil {
+		t.Fatal("generate source must fail closed when a connected instance has no profile directory")
+	}
+	globalVault := filepath.Join(stateHome, "stratacat", "agent", "generated-secrets.json")
+	if _, err := os.Lstat(globalVault); !os.IsNotExist(err) {
+		t.Fatalf("missing-profile generate touched global vault %s (err=%v)", globalVault, err)
+	}
+
+	value, err := broker.ResolveInline(context.Background(), InlineSecret{
+		Source:  "env",
+		Name:    "TEST_N4_ENV_SECRET",
+		Origins: []string{"https://connected.example"},
+	}, "password", "https://connected.example")
+	if err != nil || value != "env-secret-value" {
+		t.Fatalf("env source resolution = %q, %v; want env-secret-value", value, err)
+	}
+}
+
 func TestExecuteFillSecretGenerateMultiRefsAndCrossOriginReject(t *testing.T) {
 	dir := t.TempDir()
 	vaultPath := filepath.Join(dir, "generated-secrets.json")

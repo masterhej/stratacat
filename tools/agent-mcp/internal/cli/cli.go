@@ -806,7 +806,7 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 				}
 			}
 		}
-		return secrets.BrandScopedBroker(brands...)
+		return secrets.BrandScopedBroker(brands...).WithProfileDir(conn.ProfileDir(), true)
 	}
 	switch tool.Method {
 	case "input.fill_secret":

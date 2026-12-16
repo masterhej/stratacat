@@ -103,12 +103,14 @@ type InlineSecret struct {
 type Broker struct {
 	ConfigPath         string
 	GeneratedVaultPath string
+	ProfileDir         string
+	ConnectedInstance  bool
 	SecretDirs         []string
-	KeePassXCBin     string
-	KeePassXCDB      string
-	EnvAllowlist     []string
-	CommandAllowlist []string
-	Now              func() time.Time
+	KeePassXCBin       string
+	KeePassXCDB        string
+	EnvAllowlist       []string
+	CommandAllowlist   []string
+	Now                func() time.Time
 
 	brandScopeRequired bool
 	brandContext       []string
@@ -130,13 +132,13 @@ func DefaultBroker() *Broker {
 	}
 	return &Broker{
 		ConfigPath:         DefaultConfigPath(),
-		GeneratedVaultPath: DefaultGeneratedVaultPath(),
+		GeneratedVaultPath: strings.TrimSpace(os.Getenv("STRATACAT_GENERATED_SECRETS_FILE")),
 		SecretDirs:         dirs,
-		KeePassXCBin:     bin,
-		KeePassXCDB:      strings.TrimSpace(os.Getenv("STRATACAT_KEEPASSXC_DB")),
-		EnvAllowlist:     commaList(os.Getenv("STRATACAT_SECRET_ENV_ALLOW")),
-		CommandAllowlist: commaList(os.Getenv("STRATACAT_SECRET_COMMAND_ALLOW")),
-		Now:              time.Now,
+		KeePassXCBin:       bin,
+		KeePassXCDB:        strings.TrimSpace(os.Getenv("STRATACAT_KEEPASSXC_DB")),
+		EnvAllowlist:       commaList(os.Getenv("STRATACAT_SECRET_ENV_ALLOW")),
+		CommandAllowlist:   commaList(os.Getenv("STRATACAT_SECRET_COMMAND_ALLOW")),
+		Now:                time.Now,
 	}
 }
 
@@ -169,6 +171,18 @@ func (b *Broker) WithBrandContext(brands ...string) *Broker {
 			clone.brandContext = append(clone.brandContext, brand)
 		}
 	}
+	return &clone
+}
+
+// WithProfileDir returns a copy of the broker bound to a connected instance's
+// profile directory for generated-secret vault resolution.
+func (b *Broker) WithProfileDir(profileDir string, connected bool) *Broker {
+	if b == nil {
+		b = DefaultBroker()
+	}
+	clone := *b
+	clone.ProfileDir = strings.TrimSpace(profileDir)
+	clone.ConnectedInstance = connected
 	return &clone
 }
 

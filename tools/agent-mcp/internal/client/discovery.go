@@ -39,6 +39,18 @@ func (d Discovery) Address() string {
 	return d.SocketPath
 }
 
+// EffectiveProfileDir returns the instance profile directory advertised by
+// discovery, preferring the canonical profile_path over the legacy profile_dir.
+func (d Discovery) EffectiveProfileDir() string {
+	if strings.TrimSpace(d.ProfilePath) != "" {
+		return filepath.Clean(strings.TrimSpace(d.ProfilePath))
+	}
+	if strings.TrimSpace(d.ProfileDir) != "" {
+		return filepath.Clean(strings.TrimSpace(d.ProfileDir))
+	}
+	return ""
+}
+
 func (d Discovery) DisplayInstance() string {
 	if d.InstanceName != "" {
 		return d.InstanceName

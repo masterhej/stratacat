@@ -797,12 +797,15 @@ export class BrandAgentHandoffService {
     return res;
   }
 
-  noteHumanInput(browsingContext, { type = "input" } = {}) {
+  noteHumanInput(browsingContext, { type = "input", leaseEpoch } = {}) {
     const found = this.registry.findTabByBrowsingContext(browsingContext);
     if (!found?.session || !found.record) {
       return { yielded: false };
     }
     const { session, record } = found;
+    if (leaseEpoch !== undefined && leaseEpoch !== (record.leaseEpoch ?? session.leaseEpoch)) {
+      return { yielded: false };
+    }
     if (this.registry.isTerminalSession(session) || (session.softYield ?? "hold") === "off") {
       return { yielded: false };
     }

@@ -208,45 +208,230 @@ function goAnyLiteral(value) {
   return "nil";
 }
 
-const SELF_EXPLANATORY_MCP_PROPS = new Set([
-  "session_id", "brand", "tab_id", "ref", "from_ref", "to_ref", "scope_ref",
-  "url", "url_pattern", "x", "y", "from_x", "from_y", "to_x", "to_y",
-  "delta_x", "delta_y", "width", "height", "timeout_ms", "timeout_s",
-  "wait_timeout_s", "max_bytes", "max_chars", "max_nodes", "max_actions",
-  "max_events", "cursor", "offset", "limit", "since", "since_seq",
-  "selector", "text", "value", "values", "label", "index", "key", "button",
-  "click_count", "modifiers", "clear", "checked", "date", "path", "paths",
-  "format", "mode", "frames", "settle", "settle_ms", "title", "name",
-  "reason", "message", "handoff_id", "dialog_id", "download_id", "asset_id",
-  "asset_ids", "id", "pattern", "list", "action", "steps", "method", "headers",
-  "body", "cache", "state", "in", "load", "dialog", "new_tab", "download",
-  "any_of", "role", "roles", "fields", "viewport", "device", "user_agent",
-  "timezone", "accept_language", "geo", "delay_ms", "drop", "if_ok", "submit",
-  "cancel", "force", "include_images", "include_boxes", "interactive_only",
-  "viewport_only", "diff_from_gen", "full_page", "annotate", "quality",
-  "max_width", "padding", "save_to", "block_media", "wait_until", "expression",
-  "world", "allow_sensitive_reads", "response_type", "request_id",
-  "network_idle_ms", "continue_on_error", "snapshot_after", "press_sequentially",
-  "mode_budgets", "match", "exclude_background", "status_min", "status_max",
-  "resource_type", "url_substring", "level", "client_name", "client_id",
-  "purpose", "if_busy", "idle_ttl_s", "hard_ttl_s", "ttl_s", "ttl_ms",
-  "orphan_grace_s", "allowed_origins", "extra_origins", "extra_ttl_s",
-  "dialog_policy", "claim_shared_tabs", "on_error_screenshot", "trace",
-  "notify", "include_observation", "outcome", "release_to", "target",
-  "landscape", "print_background", "scale", "paper_width", "paper_height",
-  "margins", "session_token", "field", "length", "rotate", "username",
-  "database", "keyfile", "keyfile_env", "password_env", "seed_env", "argv",
-  "origins", "entry", "filter", "include_bodies", "max_body_bytes",
-  "direction", "capture_id", "max_entries", "include_headers", "all_tabs",
-  "window_id", "brand_uuid", "prompt_text", "accept",
-  "after", "after_max_bytes", "since_rev", "until", "verbose",
-  "durable", "input_profile", "soft_yield", "cred", "username_ref",
-  "password_ref", "confirm_ref", "query", "refs", "secret_ref", "secret",
-  "beforeunload", "keep_tabs", "include_pool", "extra_ttl", "wait",
-  "to", "path_in_download_root", "url_glob", "args", "enabled",
-  "max_result_bytes", "since_gen", "filename", "frame_ref",
-  "print_backgrounds", "target_session_id", "levels",
-]);
+const MCP_PROP_DESCRIPTIONS = new Map(Object.entries({
+  session_id: "Session ID",
+  brand: "Brand name",
+  tab_id: "Tab ID",
+  ref: "Element ref",
+  from_ref: "Source element ref",
+  to_ref: "Target element ref",
+  scope_ref: "Subtree ref",
+  frame_ref: "Target frame ref",
+  url: "Target URL",
+  url_pattern: "URL pattern to match",
+  x: "X CSS px",
+  y: "Y CSS px",
+  from_x: "Start X CSS px",
+  from_y: "Start Y CSS px",
+  to_x: "End X CSS px",
+  to_y: "End Y CSS px",
+  delta_x: "Horizontal delta",
+  delta_y: "Vertical delta",
+  width: "Width in px",
+  height: "Height in px",
+  timeout_ms: "Timeout in ms",
+  timeout_s: "Timeout in s",
+  wait_timeout_s: "Wait timeout in s",
+  max_bytes: "Byte cap",
+  max_chars: "Character cap",
+  max_nodes: "Node cap",
+  max_actions: "Action cap",
+  max_events: "Event cap",
+  max_entries: "Entry cap",
+  max_body_bytes: "Body byte cap",
+  max_result_bytes: "Result byte cap",
+  max_width: "Maximum width in pixels",
+  cursor: "Cursor",
+  offset: "Offset",
+  limit: "Result limit",
+  since: "Return changes after this token",
+  since_seq: "Sequence cursor",
+  since_gen: "Generation cursor",
+  since_rev: "Revision cursor",
+  selector: "CSS selector",
+  text: "Text",
+  value: "Value",
+  values: "Values",
+  label: "Label",
+  index: "Zero-based index",
+  key: "Key",
+  button: "Mouse button",
+  click_count: "Number of clicks",
+  modifiers: "Key modifiers",
+  clear: "Clear first",
+  checked: "Checked state to set",
+  date: "Date value",
+  path: "Path",
+  paths: "Paths",
+  format: "Format",
+  mode: "Mode",
+  frames: "Frame scope",
+  settle: "Settle mode",
+  settle_ms: "Settle ms",
+  title: "Title",
+  name: "Name",
+  reason: "Reason",
+  message: "Message",
+  handoff_id: "Handoff ID",
+  dialog_id: "Dialog ID",
+  download_id: "Download ID",
+  asset_id: "Asset ID",
+  asset_ids: "Asset IDs",
+  id: "Entry ID",
+  pattern: "Match pattern",
+  list: "List selector",
+  action: "Action",
+  steps: "Action steps",
+  method: "HTTP method",
+  headers: "HTTP headers",
+  body: "Body",
+  cache: "Cache policy",
+  state: "State",
+  load: "Load state",
+  dialog: "Dialog state",
+  new_tab: "Expect new tab",
+  download: "Expect download",
+  any_of: "Match alternatives",
+  role: "ARIA role",
+  roles: "ARIA roles",
+  fields: "Fields",
+  viewport: "Viewport size",
+  device: "Device emulation name",
+  user_agent: "User-Agent override",
+  timezone: "Timezone override",
+  accept_language: "Accept-Language override",
+  geo: "Geolocation override",
+  delay_ms: "Delay in ms",
+  drop: "Drop staged files on the target",
+  if_ok: "Continue only when prior steps succeed",
+  submit: "Submit form",
+  cancel: "Cancel the operation",
+  force: "Force operation",
+  include_images: "Include images",
+  include_boxes: "Include boxes",
+  include_headers: "Include header metadata",
+  include_bodies: "Include response bodies",
+  include_observation: "Attach a page observation",
+  include_pool: "Include pooled tabs",
+  interactive_only: "Interactive only",
+  viewport_only: "Viewport only",
+  diff_from_gen: "Diff generation",
+  full_page: "Full page",
+  annotate: "Annotate refs",
+  quality: "Image quality",
+  padding: "Crop padding",
+  save_to: "Output destination",
+  block_media: "Block media",
+  wait_until: "Wait condition",
+  expression: "JavaScript expression",
+  world: "Execution world",
+  allow_sensitive_reads: "Allow reading sensitive values",
+  response_type: "Response type",
+  request_id: "Idempotency key",
+  network_idle_ms: "Network idle ms",
+  continue_on_error: "Continue on error",
+  snapshot_after: "Snapshot after",
+  press_sequentially: "Press sequentially",
+  mode_budgets: "Mode budgets",
+  match: "Match type",
+  exclude_background: "Exclude background tabs",
+  status_min: "Minimum status",
+  status_max: "Maximum status",
+  resource_type: "Resource type",
+  url_substring: "URL substring",
+  level: "Log level",
+  levels: "Log levels to include",
+  client_name: "Client name",
+  client_id: "Client ID",
+  purpose: "Purpose",
+  if_busy: "Busy behavior",
+  idle_ttl_s: "Idle TTL in s",
+  hard_ttl_s: "Hard TTL in s",
+  ttl_s: "TTL in s",
+  ttl_ms: "TTL in ms",
+  orphan_grace_s: "Orphan grace in s",
+  allowed_origins: "Allowed origins",
+  extra_origins: "Extra origins",
+  extra_ttl_s: "Extra TTL in s",
+  extra_ttl: "Additional TTL",
+  dialog_policy: "Dialog policy",
+  claim_shared_tabs: "Claim shared tabs",
+  on_error_screenshot: "Error screenshot",
+  trace: "Trace mode",
+  notify: "Notify behavior",
+  outcome: "Outcome",
+  release_to: "Release target",
+  target: "Target",
+  landscape: "Landscape",
+  print_background: "Print background",
+  print_backgrounds: "Print backgrounds",
+  scale: "Print scale",
+  paper_width: "Paper width",
+  paper_height: "Paper height",
+  margins: "Margins",
+  session_token: "Session token",
+  field: "Field",
+  length: "Length",
+  rotate: "Rotation angle",
+  username: "Username",
+  database: "Database path",
+  keyfile: "Key file path",
+  keyfile_env: "Environment variable with key file path",
+  password_env: "Environment variable with password",
+  seed_env: "Environment variable with seed",
+  argv: "Command arguments",
+  origins: "Origins",
+  entry: "Entry",
+  filter: "Filter",
+  direction: "Direction",
+  capture_id: "Capture ID",
+  all_tabs: "All tabs",
+  window_id: "Window ID",
+  brand_uuid: "Brand UUID",
+  prompt_text: "Prompt text",
+  accept: "Accept dialog",
+  after: "Post-action data",
+  after_max_bytes: "Attached byte cap",
+  until: "Postcondition",
+  verbose: "Verbose details",
+  durable: "Durable session",
+  input_profile: "Input profile",
+  soft_yield: "Soft yield",
+  cred: "Credential handle",
+  username_ref: "Username ref",
+  password_ref: "Password ref",
+  confirm_ref: "Confirm password ref",
+  query: "Query",
+  refs: "Element refs",
+  secret_ref: "Secret ref",
+  secret: "Secret descriptor",
+  beforeunload: "Beforeunload dialog behavior",
+  keep_tabs: "Keep tabs",
+  wait: "Wait condition",
+  to: "Destination",
+  path_in_download_root: "Download root path",
+  url_glob: "URL glob",
+  args: "Arguments",
+  enabled: "Enabled",
+  filename: "Filename",
+}))
+
+function cleanTruncatedSentence(text) {
+  let out = String(text ?? "").replace(/[,;:\s]+$/u, "");
+  for (;;) {
+    const before = out;
+    const open = out.lastIndexOf("(");
+    const close = out.lastIndexOf(")");
+    if (open > close) {
+      out = out.slice(0, open).replace(/[,;:\s]+$/u, "");
+    }
+    out = out.replace(/\s+(?:a|an|the|and|or|on|in|for|with|to|from|by|of|at|via|using|without|before|after|when|while|until|unless|into|inside|so)$/iu, "");
+    out = out.replace(/[,;:\s]+$/u, "");
+    if (out === before) {
+      return out;
+    }
+  }
+}
 
 function compactSentence(text, maxLen = 96) {
   const s = String(text ?? "").replace(/\s+/gu, " ").trim();
@@ -257,12 +442,18 @@ function compactSentence(text, maxLen = 96) {
   }
   const cut = s.slice(0, maxLen - 1);
   const lastSpace = cut.lastIndexOf(" ");
-  const trimmed = (lastSpace > 20 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\s]+$/u, "");
-  return trimmed.endsWith(".") ? trimmed : `${trimmed}.`;
+  if (lastSpace > 0) {
+    const trimmed = cleanTruncatedSentence(cut.slice(0, lastSpace));
+    if (trimmed) {
+      return trimmed.endsWith(".") ? trimmed : `${trimmed}.`;
+    }
+  }
+  const firstWord = cleanTruncatedSentence(s.split(/\s+/u, 1)[0]);
+  return firstWord.endsWith(".") ? firstWord : `${firstWord}.`;
 }
 
 function compactOutputSchemaForMCP(schema) {
-  if (!schema || typeof schema !== "object") return null;
+  if (!schema || typeof schema !== "object") return { type: "object" };
   if (schema.type !== "object" || !schema.properties || typeof schema.properties !== "object") {
     return { type: schema.type ?? "object" };
   }
@@ -286,9 +477,12 @@ function compactOutputSchemaForMCP(schema) {
 function renderGoPropertyInline(p, indent = "\t\t\t", propName = "", depth = 0) {
   const parts = [];
   if (p.type) parts.push(`Type: ${goStr(p.type)}`);
-  const omitDesc = depth >= 1 || SELF_EXPLANATORY_MCP_PROPS.has(propName);
-  if (p.description && !omitDesc) {
-    parts.push(`Description: ${goStr(compactSentence(p.description, 72))}`);
+  if (depth === 0) {
+    const rawDescription = MCP_PROP_DESCRIPTIONS.get(propName) ?? p.description ?? String(propName ?? "parameter").replace(/_/gu, " ");
+    const description = compactSentence(rawDescription, 56);
+    if (description) {
+      parts.push(`Description: ${goStr(description)}`);
+    }
   }
   if (Array.isArray(p.enum) && p.enum.length) {
     parts.push(`Enum: []string{${p.enum.map(goStr).join(", ")}}`);
@@ -354,11 +548,17 @@ function generateGo({ errorsDoc, securityDoc, methods }) {
     const sens = (m.sensitive_fields ?? []).length
       ? `[]string{${m.sensitive_fields.map(goStr).join(", ")}}`
       : "nil";
+    const toolDescription = compactSentence(m.description, 108);
+    const openParens = (toolDescription.match(/\(/gu) ?? []).length;
+    const closeParens = (toolDescription.match(/\)/gu) ?? []).length;
+    if (openParens !== closeParens) {
+      throw new Error(`Unbalanced parentheses in compacted description for ${m.method}: ${toolDescription}`);
+    }
 
     return `\t{
 \t\tName:            ${goStr(m.mcp_tool)},
 \t\tMethod:          ${goStr(m.method)},
-\t\tDescription:     ${goStr(compactSentence(m.description, 108))},
+\t\tDescription:     ${goStr(toolDescription)},
 \t\tSession:         ${Boolean(m.session)},
 \t\tLane:            ${goStr(m.lane)},
 \t\tAuthTier:        ${goStr(m.auth_tier)},
@@ -407,9 +607,9 @@ const (
 )
 
 type ToolAnnotations struct {
-\tReadOnlyHint    bool \`json:"readOnlyHint,omitempty"\`
-\tDestructiveHint bool \`json:"destructiveHint,omitempty"\`
-\tIdempotentHint  bool \`json:"idempotentHint,omitempty"\`
+\tReadOnlyHint    bool \`json:"readOnlyHint"\`
+\tDestructiveHint bool \`json:"destructiveHint"\`
+\tIdempotentHint  bool \`json:"idempotentHint"\`
 }
 
 type MethodMeta struct {

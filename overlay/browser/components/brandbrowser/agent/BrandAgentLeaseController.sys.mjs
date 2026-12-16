@@ -414,16 +414,20 @@ export class BrandAgentLeaseController {
     record.observationCache = null;
     record.tab?.removeAttribute?.(AGENT_HANDOFF_ATTR);
 
-    const nextEpoch = this.registry?.bumpLeaseEpoch?.(session, record) ?? (numberOrZero(record.leaseEpoch) + 1);
+    const nextEpoch = this.registry?.bumpLeaseEpoch?.(session, record) ??
+      (numberOrZero(record.leaseEpoch ?? session.leaseEpoch) + 1);
+    record.leaseEpoch = nextEpoch;
     record.captureEpoch = numberOrZero(record.captureEpoch) + 1;
     record.snapshotGen = (record.snapshotGen ?? 0) + 1;
     record.lastChallenge = null;
 
+    const ephemeral = !record.sharedByUser && record.provenance !== "human_shared";
     try {
       if (record.browser?.browsingContext && record.browser.isConnected !== false) {
         record.browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
         record.browser._brandAgentJobOwnerId = session.jobOwnerId;
-        if (!record.sharedByUser && record.provenance !== "human_shared") {
+        if (ephemeral) {
+          record.browser._brandAgentKeepAlive = true;
           this.tabController?.applyTabOverrides?.(session, record.browser);
           if (record.viewport) {
             this.tabController?.applyViewport?.(record.browser, record.viewport);
@@ -443,7 +447,20 @@ export class BrandAgentLeaseController {
       }
     } catch {}
 
+    // Switching away from the returned tab can synchronously deactivate it.
+    try {
+      if (ephemeral && record.browser?.isConnected !== false &&
+          record.browser?.browsingContext?.agentJobOwnerId === session.jobOwnerId) {
+        this.tabController?.activateBackgroundBrowser?.(record.browser);
+      }
+    } catch {}
     try { this.policyEnforcer?.publishContentPolicies?.(); } catch {}
+    // A handoff can return on the same document, without a location callback.
+    try {
+      if (record.browser?.isConnected !== false && record.browser?.browsingContext?.agentJobOwnerId === session.jobOwnerId) {
+        this.tabController?._activateLeasedActor?.(record, session);
+      }
+    } catch {}
     if (notifyBrand) {
       try { this._notifyStatus(); } catch {}
     }

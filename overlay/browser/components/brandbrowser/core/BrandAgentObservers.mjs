@@ -445,7 +445,8 @@ export class TabNetworkRing {
     return this._inFlight.size;
   }
 
-  countInFlight({ excludeBackground = true, startedAfterGen = 0 } = {}) {
+  countInFlight({ excludeBackground = true, startedAfterGen = 0, now = Date.now() } = {}) {
+    this.pruneStaleInFlight(now);
     const afterGen = Math.max(0, Number(startedAfterGen) || 0);
     let count = 0;
     for (const entry of this._inFlight.values()) {
@@ -472,10 +473,13 @@ export class TabNetworkRing {
     return () => this._idleListeners.delete(listener);
   }
 
-  _notifyActivity() {
+  _notifyActivity(kind, entry) {
+    const activity = {
+      kind, gen: entry?.gen, type: entry?.type, background: isBackgroundNetworkEntry(entry),
+    };
     for (const listener of Array.from(this._idleListeners)) {
       try {
-        listener();
+        listener(activity);
       } catch {}
     }
   }
@@ -547,30 +551,38 @@ export class TabNetworkRing {
     }
   }
 
-  _markCompleted(entry) {
+  _markCompleted(entry, now) {
     if (!entry || entry.completion_seq) {
       return;
     }
     entry.completion_seq = ++this._completionSeq;
+    this._lastActivityAt = now;
+    const redirect = entry.type === "document" && !entry.blocked && !entry.net_error &&
+      entry.status >= 300 && entry.status < 400 && entry.status !== 304;
+    this._notifyActivity(redirect ? "redirect" : "finish", entry);
+  }
+
+  _notifyPruned(entries, now) {
+    if (!entries.length) return;
+    // Listeners can synchronously recount channels. Finish the batch first.
+    this._lastActivityAt = now;
+    for (const entry of entries) this._notifyActivity("prune", entry);
   }
 
   pruneStaleInFlight(now = Date.now()) {
-    let pruned = 0;
+    const pruned = [];
     for (const entry of this._inFlight.values()) {
       try {
         if (entry.isPending?.(now - entry.started_at) === false) {
           this._finishEntry(entry, now, true);
-          pruned++;
+          pruned.push(entry);
         }
       } catch {
         // A temporarily inaccessible channel is not evidence of completion.
       }
     }
-    if (pruned) {
-      this._lastActivityAt = now;
-      this._notifyActivity();
-    }
-    return pruned;
+    this._notifyPruned(pruned, now);
+    return pruned.length;
   }
 
   recordRequestStart({
@@ -618,7 +630,7 @@ export class TabNetworkRing {
       this._keyById.set(entry.id, key);
     }
     this._lastActivityAt = now;
-    this._notifyActivity();
+    this._notifyActivity("start", entry);
     return entry;
   }
 
@@ -660,9 +672,7 @@ export class TabNetworkRing {
         entry.net_error = String(netError);
       }
       this._finishEntry(entry, now);
-      this._markCompleted(entry);
-      this._lastActivityAt = now;
-      this._notifyActivity();
+      this._markCompleted(entry, now);
     }
     return entry ?? null;
   }
@@ -700,9 +710,7 @@ export class TabNetworkRing {
       const existing = this._inFlight.get(key);
       existing.blocked = blocked;
       this._finishEntry(existing, now);
-      this._markCompleted(existing);
-      this._lastActivityAt = now;
-      this._notifyActivity();
+      this._markCompleted(existing, now);
       return existing;
     }
     const gen = ++this._gen;
@@ -724,10 +732,8 @@ export class TabNetworkRing {
       request_headers: {},
       response_headers: null,
     };
-    entry.completion_seq = ++this._completionSeq;
     this._appendEntry(entry);
-    this._lastActivityAt = now;
-    this._notifyActivity();
+    this._markCompleted(entry, now);
     return entry;
   }
 
@@ -922,13 +928,9 @@ export class TabNetworkRing {
   }
 
   clearInFlight(now = Date.now()) {
-    if (this._inFlight.size) {
-      for (const entry of this._inFlight.values()) {
-        this._finishEntry(entry, now, true);
-      }
-      this._lastActivityAt = now;
-      this._notifyActivity();
-    }
+    const pruned = Array.from(this._inFlight.values());
+    for (const entry of pruned) this._finishEntry(entry, now, true);
+    this._notifyPruned(pruned, now);
   }
 }
 
