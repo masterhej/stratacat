@@ -325,7 +325,7 @@ pref("stratacat.guard_containers", true);
 pref("stratacat.lastAccent", "#7c5cff");
 pref("stratacat.tabsOnBottom", true);
 pref("stratacat.singleProfileMode", false);
-pref("stratacat.version", "1.3.0");
+pref("stratacat.version", "1.5.0");
 
 // First window and background services start with the Airgap profile.
 pref("stratacat.privacy.preset", "airgap");

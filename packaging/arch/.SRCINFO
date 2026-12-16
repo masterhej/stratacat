@@ -1,6 +1,6 @@
 pkgbase = stratacat
 	pkgdesc = Multi-profile privacy browser with per-profile fail-closed VPN and background AI agent
-	pkgver = 1.3.0
+	pkgver = 1.5.0
 	pkgrel = 1
 	url = https://cyberfracture.com
 	arch = x86_64
@@ -20,7 +20,7 @@ pkgbase = stratacat
 	conflicts = stratacat-bin
 	options = !strip
 	options = !debug
-	source = https://github.com/masterhej/stratacat/releases/download/v1.3.0/stratacat-1.3.0-linux-x86_64.tar.xz
+	source = https://github.com/masterhej/stratacat/releases/download/v1.5.0/stratacat-1.5.0-linux-x86_64.tar.xz
 	sha256sums = acc13b200a21111f67e6cf2089af62cca2020795ade69470e9e601c76705f6c3
 
 pkgname = stratacat

@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-15
+
 ### Added
 - **Brand-partitioned Firefox Password Manager & agent credential service (v1.5, Protocol `1.4`):** Partitioned Firefox 153's native Password Manager (`logins.json` / NSS SDR `key4.db`) by immutable `stratacatBrandUuid` (`0034-login-brand-partition.patch` + `BrandLoginScope.sys.mjs`), disabled and locked `signon.rustMirror.enabled` and `services.sync.engine.passwords`, dropped legacy pre-v1.5 unstamped login entries without migration UI, purged brand logins on `brand.delete`, and suppressed native autofill/doorhangers on agent-leased tabs. Added `BrandCredentialService.sys.mjs` (`credential.status`, `credential.list`, `credential.fill`, `credential.generate_password`, and inline `batch_actions` `fill_credential` / `generate_password` steps) gated by per-brand `allow_profile_passwords` (default `false`), compatible with Firefox's optional Primary Password (`nsIPKCS11Token`, non-interactive locked-vault responses with zero modal hangs and `vault_unlocked` event push), save-before-fill idempotent password generation, opaque per-session handles (`c1`..`cN`), and a protected `auth` phase that hard-blocks screenshots, `page.evaluate`, and network bodies until navigation or explicit phase exit.
 - **Brand-scoped profile activity APIs (`bookmarks.list`, `bookmarks.add`, `bookmarks.remove`, `history.search`, `downloads.history`):** Added `BrandAgentActivityService.sys.mjs` and matching MCP/CLI commands strictly confined to each session's brand folder and history/download scope.
