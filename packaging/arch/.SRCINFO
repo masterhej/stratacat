@@ -21,6 +21,6 @@ pkgbase = stratacat
 	options = !strip
 	options = !debug
 	source = https://github.com/masterhej/stratacat/releases/download/v1.5.0/stratacat-1.5.0-linux-x86_64.tar.xz
-	sha256sums = acc13b200a21111f67e6cf2089af62cca2020795ade69470e9e601c76705f6c3
+	sha256sums = dd6ce480e401c73b1754351388d11a86e00b1e29823f74ccd6b97e3ee39a94fd
 
 pkgname = stratacat
