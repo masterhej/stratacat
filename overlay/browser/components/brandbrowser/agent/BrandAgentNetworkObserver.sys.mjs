@@ -300,6 +300,28 @@ export class BrandAgentNetworkObserver {
       this.registry.inFlightChannels.size > 0;
   }
 
+  _isTabCapturable(session, record) {
+    if (!session || !record) return false;
+    if (this.registry?.isTerminalSession?.(session)) return false;
+    if (session.paused || session.status === "paused") return false;
+    const state = record.state ?? "active";
+    const phase = record.phase ?? state;
+    if ((record.ownership ?? "agent") !== "agent") return false;
+    if (state !== "active" || phase === "handoff" || phase === "suspended" || phase === "revoking" || phase === "yielded") {
+      return false;
+    }
+    if (record.authPhase) return false;
+    return true;
+  }
+
+  suspendTabCapture(record) {
+    if (!record) return;
+    this._captureMeta(record).clear();
+    try { record.network?.clearCaptureRules?.(); } catch {}
+    try { record.network?.clearCapturedBodies?.(); } catch {}
+    try { record.console?.clear?.(); } catch {}
+  }
+
   onHttpModifyRequest(subject) {
     const channel = this._asInterface(subject, typeof Ci !== "undefined" ? Ci?.nsIChannel : null);
     if (!channel) {
@@ -346,20 +368,25 @@ export class BrandAgentNetworkObserver {
     if (!found) {
       return;
     }
+    // Never capture requests or mutate headers while the human controls the tab or during authPhase.
+    if (!this._isTabCapturable(found.session, found.record)) {
+      return;
+    }
     const url = channel.URI?.spec ?? "";
     const httpChan = this._asInterface(channel, typeof Ci !== "undefined" ? Ci?.nsIHttpChannel : null) ?? channel;
-    if (found.session?.overrides?.acceptLanguage && typeof httpChan?.setRequestHeader === "function") {
+    if (!found.record.sharedByUser && found.session?.overrides?.acceptLanguage && typeof httpChan?.setRequestHeader === "function") {
       try {
         httpChan.setRequestHeader("Accept-Language", found.session.overrides.acceptLanguage, false);
       } catch {}
     }
-    if (found.session?.overrides?.userAgent && typeof httpChan?.setRequestHeader === "function") {
+    if (!found.record.sharedByUser && found.session?.overrides?.userAgent && typeof httpChan?.setRequestHeader === "function") {
       try {
         httpChan.setRequestHeader("User-Agent", found.session.overrides.userAgent, false);
       } catch {}
     }
     // Activity listeners can synchronously prune a failed request at start.
-    this.registry.trackChannel(key, found.record, { isDoc, policyType });
+    const captureEpoch = numberOrZero(found.record.captureEpoch);
+    this.registry.trackChannel(key, found.record, { isDoc, policyType, captureEpoch });
     const startedEntry = found.record.network?.recordRequestStart({
       key,
       method: httpChan?.requestMethod ?? channel.requestMethod ?? "GET",
@@ -368,6 +395,7 @@ export class BrandAgentNetworkObserver {
       requestHeaders: collectChannelHeaders(httpChan, "request"),
       isPending: channelLiveness(channel),
       onPruned: this.registry.untrackChannel.bind(this.registry),
+      captureEpoch,
     });
     this._rememberChannelEntry(key, found.record, startedEntry);
     if (isDoc) {
@@ -502,6 +530,7 @@ export class BrandAgentNetworkObserver {
       return false;
     }
     try {
+      const startCaptureEpoch = numberOrZero(record.captureEpoch);
       const chunks = [];
       let total = 0;
       let rawBytesReceived = 0;
@@ -575,6 +604,9 @@ export class BrandAgentNetworkObserver {
                 encoding: encodingConverterName(contentEncoding) || String(contentEncoding ?? ""),
                 mime,
               });
+              return;
+            }
+            if (numberOrZero(record.captureEpoch) !== startCaptureEpoch || record.authPhase || (record.state ?? "active") !== "active") {
               return;
             }
             if (contentEncoding && !truncated && !decoded.truncated) {
@@ -792,17 +824,25 @@ export class BrandAgentNetworkObserver {
     if (!found?.session || !found.record || !this.registry.isLeaseCurrent(found.session.jobOwnerId)) {
       return null;
     }
-    return found.record.console?.push?.(entry) ?? null;
+    if (!this._isTabCapturable(found.session, found.record)) {
+      return null;
+    }
+    return found.record.console?.push?.({
+      ...entry,
+      captureEpoch: numberOrZero(found.record.captureEpoch),
+    }) ?? null;
   }
 
   networkLog({ session_id, tab_id, since_gen = 0, filter = null, include_bodies = false, max_entries = 50 } = {}) {
     const session = this.registry.requireSession(session_id);
     const record = this.registry.getTabRecord(session, tab_id);
+    const captureEpoch = record.captureEpoch ? numberOrZero(record.captureEpoch) : null;
     return record.network.query({
       sinceGen: since_gen,
       filter,
       includeBodies: Boolean(include_bodies),
       maxEntries: max_entries,
+      captureEpoch,
     });
   }
 
@@ -838,7 +878,8 @@ export class BrandAgentNetworkObserver {
     const record = this.registry.getTabRecord(session, tab_id);
     const bodyId = String(id ?? "");
     const meta = this._captureMeta(record).get(bodyId) ?? null;
-    const recordBody = record.network.getBody(bodyId, { maxBytes: MAX_TAB_CAPTURE_BYTES });
+    const captureEpoch = record.captureEpoch ? numberOrZero(record.captureEpoch) : null;
+    const recordBody = record.network.getBody(bodyId, { maxBytes: MAX_TAB_CAPTURE_BYTES, captureEpoch });
     if (!recordBody) {
       if (meta?.capture_status) {
         return {
@@ -873,10 +914,12 @@ export class BrandAgentNetworkObserver {
   consoleLog({ session_id, tab_id, since_gen = 0, levels = null, max_entries = 50 } = {}) {
     const session = this.registry.requireSession(session_id);
     const record = this.registry.getTabRecord(session, tab_id);
+    const captureEpoch = record.captureEpoch ? numberOrZero(record.captureEpoch) : null;
     return record.console.query({
       sinceGen: since_gen,
       levels,
       maxEntries: max_entries,
+      captureEpoch,
     });
   }
 }

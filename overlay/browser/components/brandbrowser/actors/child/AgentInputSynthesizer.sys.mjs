@@ -238,6 +238,78 @@ export class AgentInputSynthesizer {
     this.actor = actor;
     this.refStore = refStore ?? actor.refStore ?? new AgentRefStore(actor);
     this._popupByTrigger = new WeakMap();
+    this._rngState = 0x9e3779b9;
+  }
+
+  _nextRand() {
+    let x = (this._rngState |= 0);
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    this._rngState = x >>> 0;
+    return (this._rngState & 0xfffffff) / 0x10000000;
+  }
+
+  _isAborted(leaseEpoch = 0) {
+    if (this.actor?._aborted) {
+      return true;
+    }
+    const targetEpoch = numberOrZero(leaseEpoch);
+    if (targetEpoch && this._leaseEpoch && targetEpoch !== this._leaseEpoch) {
+      return true;
+    }
+    const bc = this.browsingContext;
+    if (bc && "agentJobOwnerId" in (bc.top ?? bc)) {
+      if (!numberOrZero((bc.top ?? bc).agentJobOwnerId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async _cadenceSleep(ms, leaseEpoch = 0) {
+    const waitMs = Math.max(1, Math.min(250, Math.round(Number(ms) || 0)));
+    if (this._isAborted(leaseEpoch)) return false;
+    await new Promise(resolve => this._setTimer(resolve, waitMs));
+    return !this._isAborted(leaseEpoch);
+  }
+
+  _naturalKeyDelayMs(prevChar, nextChar) {
+    // Log-normal around ~85ms median (clamped 32..210ms) with subtle pause after spaces/punctuation.
+    const u1 = Math.max(1e-6, this._nextRand());
+    const u2 = this._nextRand();
+    const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    let ms = Math.exp(Math.log(85) + 0.32 * z);
+    if (prevChar === " " || prevChar === "." || prevChar === ",") {
+      ms += 18 + this._nextRand() * 24;
+    } else if (prevChar === nextChar) {
+      ms *= 0.8;
+    }
+    return clamp(Math.round(ms), 32, 210);
+  }
+
+  async _movePointerNatural(targetX, targetY, { modifiers = 0, buttons = 0, leaseEpoch = 0 } = {}) {
+    const startX = this._lastMouseX ?? targetX;
+    const startY = this._lastMouseY ?? targetY;
+    const dist = Math.hypot(targetX - startX, targetY - startY);
+    const steps = dist < 4 ? 1 : clamp(Math.round(3 + Math.log2(dist + 1)), 3, 12);
+    const midX = (startX + targetX) / 2 + (this._nextRand() - 0.5) * Math.min(36, dist * 0.12);
+    const midY = (startY + targetY) / 2 + (this._nextRand() - 0.5) * Math.min(36, dist * 0.12);
+    for (let step = 1; step <= steps; step++) {
+      if (this._isAborted(leaseEpoch)) return false;
+      const tRaw = step / steps;
+      const t = 1 - (1 - tRaw) * (1 - tRaw); // ease-out
+      const oneMinus = 1 - t;
+      const px = oneMinus * oneMinus * startX + 2 * oneMinus * t * midX + t * t * targetX;
+      const py = oneMinus * oneMinus * startY + 2 * oneMinus * t * midY + t * t * targetY;
+      this._synthesizeMouse("mousemove", px, py, this._mouseData({ modifiers, buttons }));
+      this._lastMouseX = px;
+      this._lastMouseY = py;
+      if (step < steps) {
+        if (!await this._cadenceSleep(8 + this._nextRand() * 10, leaseEpoch)) return false;
+      }
+    }
+    return !this._isAborted(leaseEpoch);
   }
 
   _setTimer(fn, ms) {
@@ -351,14 +423,28 @@ export class AgentInputSynthesizer {
       }
       element = target.element;
       if (!verified) {
-        this.scrollElementIntoView(element);
-        await this._nextFrame(win);
-        const first = elementBox(element);
-        await this._nextFrame(win);
-        rect = elementBox(element);
-        if (["left", "top", "width", "height"].some(key => first[key] !== rect[key])) {
+        const preRect = elementBox(element);
+        const margin = 12;
+        const alreadyInView =
+          preRect.width > 0 &&
+          preRect.height > 0 &&
+          preRect.left >= margin &&
+          preRect.top >= margin &&
+          preRect.right <= Math.max(margin, win.innerWidth - margin) &&
+          preRect.bottom <= Math.max(margin, win.innerHeight - margin) &&
+          isElementVisible(element);
+        if (alreadyInView) {
+          rect = preRect;
+        } else {
+          this.scrollElementIntoView(element);
+          await this._nextFrame(win);
+          const first = elementBox(element);
           await this._nextFrame(win);
           rect = elementBox(element);
+          if (["left", "top", "width", "height"].some(key => first[key] !== rect[key])) {
+            await this._nextFrame(win);
+            rect = elementBox(element);
+          }
         }
         if (!element.isConnected || (target.leaseEpoch && this._leaseEpoch && target.leaseEpoch !== this._leaseEpoch)) {
           return { outcome: "stale_ref" };
@@ -549,11 +635,11 @@ export class AgentInputSynthesizer {
       toWindow: true,
     };
     if (typeof win?.synthesizeMouseEvent == "function") {
-      return win.synthesizeMouseEvent(type, x, y, data, options);
+      return this._withSynthesizing(() => win.synthesizeMouseEvent(type, x, y, data, options));
     }
     const utils = win?.windowUtils;
     if (utils?.sendMouseEvent) {
-      return utils.sendMouseEvent(
+      return this._withSynthesizing(() => utils.sendMouseEvent(
         type,
         x,
         y,
@@ -564,7 +650,7 @@ export class AgentInputSynthesizer {
         0,
         data.inputSource ?? 1,
         true,
-      );
+      ));
     }
     throw new Error("Trusted mouse synthesis is unavailable");
   }
@@ -599,17 +685,37 @@ export class AgentInputSynthesizer {
     Services.obs.removeObserver(active.observer, "file-input-picker-opening");
   }
 
-  async click({ ref = null, x = null, y = null, button = "left", click_count = 1, clickCount = click_count, modifiers = 0, verifiedStart, expectedSnapshotGen = 0, leaseEpoch = 0 } = {}) {
+  async click({ ref = null, x = null, y = null, button = "left", click_count = 1, clickCount = click_count, modifiers = 0, verifiedStart, expectedSnapshotGen = 0, leaseEpoch = 0, inputProfile = "instant" } = {}) {
     let target = await this.prepareTarget({ ref, x, y, expectedSnapshotGen, leaseEpoch, verified: verifiedStart });
     if (target.outcome != "ready") {
       return target;
     }
+    const natural = inputProfile === "natural";
+    let clickX = target.x;
+    let clickY = target.y;
+    if (natural && target.rect && target.rect.width >= 10 && target.rect.height >= 10 && ref) {
+      const offX = (this._nextRand() - 0.5) * target.rect.width * 0.35;
+      const offY = (this._nextRand() - 0.5) * target.rect.height * 0.35;
+      const candX = clamp(target.x + offX, 0, Math.max(0, (this.win?.innerWidth ?? 1) - 1));
+      const candY = clamp(target.y + offY, 0, Math.max(0, (this.win?.innerHeight ?? 1) - 1));
+      const resolved = this.resolveRef(ref, { expectedSnapshotGen, leaseEpoch });
+      if (resolved?.element && !this._occlusionInfo(resolved.element, candX, candY, null)) {
+        clickX = candX;
+        clickY = candY;
+      }
+    }
     const count = Math.max(1, Math.min(3, Number(clickCount) || 1));
     const buttons = BUTTON_BITS[String(button).toLowerCase()] ?? 1;
     try {
-      this._synthesizeMouse("mousemove", target.x, target.y, this._mouseData({ modifiers, buttons: 0 }));
-      this._lastMouseX = target.x;
-      this._lastMouseY = target.y;
+      if (natural) {
+        if (!await this._movePointerNatural(clickX, clickY, { modifiers, buttons: 0, leaseEpoch })) {
+          return { outcome: "lease_revoked" };
+        }
+      } else {
+        this._synthesizeMouse("mousemove", clickX, clickY, this._mouseData({ modifiers, buttons: 0 }));
+        this._lastMouseX = clickX;
+        this._lastMouseY = clickY;
+      }
       if (ref) {
         // Moving the pointer can collapse a previously hovered CSS :hover menu
         // and shift the target element; re-resolve before clicking.
@@ -619,22 +725,33 @@ export class AgentInputSynthesizer {
         }
         if (Math.abs(settled.x - target.x) > 1 || Math.abs(settled.y - target.y) > 1) {
           target = settled;
-          this._synthesizeMouse("mousemove", target.x, target.y, this._mouseData({ modifiers, buttons: 0 }));
-          this._lastMouseX = target.x;
-          this._lastMouseY = target.y;
+          clickX = settled.x;
+          clickY = settled.y;
+          this._synthesizeMouse("mousemove", clickX, clickY, this._mouseData({ modifiers, buttons: 0 }));
+          this._lastMouseX = clickX;
+          this._lastMouseY = clickY;
         }
       }
       for (let iteration = 1; iteration <= count; iteration++) {
+        if (natural && this._isAborted(leaseEpoch)) {
+          return { outcome: "lease_revoked" };
+        }
         this._heldMouseButtons |= buttons;
         try {
-          this._synthesizeMouse("mousedown", target.x, target.y, this._mouseData({ button, clickCount: iteration, modifiers, buttons }));
-          this._synthesizeMouse("mouseup", target.x, target.y, this._mouseData({ button, clickCount: iteration, modifiers, buttons: 0 }));
+          this._synthesizeMouse("mousedown", clickX, clickY, this._mouseData({ button, clickCount: iteration, modifiers, buttons }));
+          if (natural) {
+            if (!await this._cadenceSleep(18 + this._nextRand() * 26, leaseEpoch)) {
+              this._heldMouseButtons &= ~buttons;
+              return { outcome: "lease_revoked" };
+            }
+          }
+          this._synthesizeMouse("mouseup", clickX, clickY, this._mouseData({ button, clickCount: iteration, modifiers, buttons: 0 }));
         } finally {
           this._heldMouseButtons &= ~buttons;
         }
       }
       await this._nextFrame(this.win);
-      return { outcome: "done", detail: "", x: target.x, y: target.y };
+      return { outcome: "done", detail: "", x: clickX, y: clickY };
     } catch (ex) {
       return { outcome: "input_failed", detail: ex?.message ?? String(ex) };
     }
@@ -732,7 +849,7 @@ export class AgentInputSynthesizer {
     return { container, read };
   }
 
-  async scroll({ ref = null, x = null, y = null, delta_x = 0, delta_y = 0, deltaX = delta_x, deltaY = delta_y, modifiers = 0, verifiedStart, expectedSnapshotGen, leaseEpoch, useViewportCenter = false } = {}) {
+  async scroll({ ref = null, x = null, y = null, delta_x = 0, delta_y = 0, deltaX = delta_x, deltaY = delta_y, modifiers = 0, verifiedStart, expectedSnapshotGen, leaseEpoch, useViewportCenter = false, inputProfile = "instant" } = {}) {
     const win = this.win;
     const target = await this.prepareTarget({ ref, x, y, expectedSnapshotGen, leaseEpoch, verified: verifiedStart, useViewportCenter });
     if (target.outcome != "ready") {
@@ -741,18 +858,49 @@ export class AgentInputSynthesizer {
     const measurement = this._scrollMeasurements(ref, target.x, target.y, expectedSnapshotGen, deltaX, deltaY, leaseEpoch);
     const before = measurement.read();
     try {
-      win.windowUtils.sendWheelEvent(
-        target.x,
-        target.y,
-        Number(deltaX) || 0,
-        Number(deltaY) || 0,
-        0,
-        0,
-        modifierBits(modifiers, win),
-        Math.sign(Number(deltaX) || 0),
-        Math.sign(Number(deltaY) || 0),
-        0,
-      );
+      const dx = Number(deltaX) || 0;
+      const dy = Number(deltaY) || 0;
+      const sendWheel = (sx, sy) => {
+        this._withSynthesizing(() => {
+          win.windowUtils.sendWheelEvent(
+            target.x,
+            target.y,
+            sx,
+            sy,
+            0,
+            0,
+            modifierBits(modifiers, win),
+            Math.sign(sx),
+            Math.sign(sy),
+            0,
+          );
+        });
+      };
+      if (inputProfile === "natural" && (Math.abs(dx) >= 60 || Math.abs(dy) >= 60)) {
+        const ticks = clamp(Math.round(3 + Math.min(2, Math.hypot(dx, dy) / 300)), 3, 5);
+        const weights = Array.from({ length: ticks }, (_, i) => {
+          const mid = (ticks - 1) / 2;
+          return 1 + 0.4 * (1 - Math.abs(i - mid) / Math.max(1, mid));
+        });
+        const totalW = weights.reduce((a, b) => a + b, 0);
+        let remX = dx;
+        let remY = dy;
+        for (let i = 0; i < ticks; i++) {
+          if (this._isAborted(leaseEpoch)) return { outcome: "lease_revoked" };
+          const stepX = i === ticks - 1 ? remX : Math.round((dx * weights[i]) / totalW);
+          const stepY = i === ticks - 1 ? remY : Math.round((dy * weights[i]) / totalW);
+          remX -= stepX;
+          remY -= stepY;
+          sendWheel(stepX, stepY);
+          if (i < ticks - 1) {
+            if (!await this._cadenceSleep(16 + this._nextRand() * 14, leaseEpoch)) {
+              return { outcome: "lease_revoked" };
+            }
+          }
+        }
+      } else {
+        sendWheel(dx, dy);
+      }
       await this._nextFrame(win);
       const after = measurement.read();
       return {
@@ -808,9 +956,25 @@ export class AgentInputSynthesizer {
     };
   }
 
+  _withSynthesizing(fn) {
+    if (typeof this.actor?.withSynthesizing === "function") {
+      return this.actor.withSynthesizing(fn);
+    }
+    this.actor._synthesizing = true;
+    try {
+      return fn();
+    } finally {
+      this.actor._synthesizing = false;
+    }
+  }
+
   _dispatchKey(tip, key, modifiers, direction) {
     const event = this._keyboardEvent(key, modifiers);
-    return direction == "down" ? tip.keydown(event) : tip.keyup(event);
+    return this._withSynthesizing(() => (direction == "down" ? tip.keydown(event) : tip.keyup(event)));
+  }
+
+  _commitComposition(tip, text) {
+    return this._withSynthesizing(() => tip.commitCompositionWith(text));
   }
 
   _focusEditable(element) {
@@ -875,7 +1039,7 @@ export class AgentInputSynthesizer {
           this._dispatchKey(tip, "Enter", {}, "up");
         }
         if (line) {
-          tip.commitCompositionWith(line);
+          this._commitComposition(tip, line);
         }
       }
       await this._nextFrame(this.win);
@@ -895,6 +1059,7 @@ export class AgentInputSynthesizer {
     press_sequentially = false,
     expectedSnapshotGen = 0,
     leaseEpoch = 0,
+    inputProfile = "instant",
   } = {}) {
     const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch });
     if (target.failure) {
@@ -906,7 +1071,8 @@ export class AgentInputSynthesizer {
     if (disabled(element) || (host !== element && disabled(host))) {
       return unavailable(element, ref);
     }
-    const sequential = mode === "type" || mode === "press_sequentially" || press_sequentially;
+    const naturalTyping = inputProfile === "natural" && !sensitive && mode === "auto";
+    const sequential = mode === "type" || mode === "press_sequentially" || press_sequentially || naturalTyping;
     text = String(text ?? "");
     // Keep the legacy explicit plain-text setter only for non-Gecko hosts
     // without a text input service. Structured editors always require TIP.
@@ -916,7 +1082,7 @@ export class AgentInputSynthesizer {
       (typeof Cc === "undefined" || !Cc["@mozilla.org/text-input-processor;1"]);
     if (element.isContentEditable || element.matches?.(EDITORS)) {
       if (sequential) {
-        return this.pressSequentially({ ref, text, clear, delay_ms, expectedSnapshotGen, leaseEpoch });
+        return this.pressSequentially({ ref, text, clear, delay_ms, expectedSnapshotGen, leaseEpoch, inputProfile });
       }
       if (!plainSetter) {
         return this._fillEditor(host, text, clear, sensitive);
@@ -976,6 +1142,7 @@ export class AgentInputSynthesizer {
         delay_ms,
         expectedSnapshotGen,
         leaseEpoch,
+        inputProfile,
       });
     }
 
@@ -990,7 +1157,7 @@ export class AgentInputSynthesizer {
         this.clearEditableWithKeyboard(tip);
       }
       if (text.length) {
-        tip.commitCompositionWith(text);
+        this._commitComposition(tip, text);
       }
       await this._nextFrame(this.win);
       const valueAfter = inputValue(element);
@@ -1010,6 +1177,7 @@ export class AgentInputSynthesizer {
     delay_ms = 0,
     expectedSnapshotGen = 0,
     leaseEpoch = 0,
+    inputProfile = "instant",
   } = {}) {
     const target = this._actionTarget(ref, { expectedSnapshotGen, leaseEpoch }, true);
     if (target.failure) {
@@ -1027,6 +1195,7 @@ export class AgentInputSynthesizer {
     const content = String(text ?? "");
     const chars = Array.from(element.isContentEditable ? content.replace(/\r\n?/gu, "\n") : content);
     const delayMs = clamp(Math.floor(Number(delay_ms) || 0), 0, 500);
+    const natural = inputProfile === "natural" && !sensitive;
     const targetEpoch = numberOrZero(leaseEpoch || this._leaseEpoch);
     let keyEvents = 0;
     try {
@@ -1035,6 +1204,9 @@ export class AgentInputSynthesizer {
         keyEvents += this.clearEditableWithKeyboard(tip);
       }
       for (let i = 0; i < chars.length; i++) {
+        if (this._isAborted(targetEpoch)) {
+          return { outcome: "lease_revoked", chars_typed: i, key_events: keyEvents, value_after: "" };
+        }
         if (!element.isConnected || (targetEpoch && this._leaseEpoch && this._leaseEpoch !== targetEpoch)) {
           return { outcome: "stale_ref", chars_typed: i, key_events: keyEvents, value_after: "" };
         }
@@ -1048,6 +1220,12 @@ export class AgentInputSynthesizer {
         const beforeKey = inputValue(element);
         this._dispatchKey(tip, keyName, modState, "down");
         keyEvents++;
+        if (natural) {
+          if (!await this._cadenceSleep(16 + this._nextRand() * 24, targetEpoch)) {
+            this._dispatchKey(tip, keyName, modState, "up");
+            return { outcome: "lease_revoked", chars_typed: i, key_events: keyEvents, value_after: "" };
+          }
+        }
         this._dispatchKey(tip, keyName, modState, "up");
         keyEvents++;
         // Trusted input is synchronous in Gecko, but yield one microtask so
@@ -1062,8 +1240,13 @@ export class AgentInputSynthesizer {
             value_after: outboundValue(element, sensitive),
           };
         }
-        if (delayMs > 0 && i + 1 < chars.length) {
-          await new Promise(resolve => this._setTimer(resolve, delayMs));
+        if (i + 1 < chars.length) {
+          const gap = delayMs > 0 ? delayMs : (natural ? this._naturalKeyDelayMs(rawCh, chars[i + 1]) : 0);
+          if (gap > 0) {
+            if (!await this._cadenceSleep(gap, targetEpoch)) {
+              return { outcome: "lease_revoked", chars_typed: i + 1, key_events: keyEvents, value_after: "" };
+            }
+          }
         }
       }
       await this._nextFrame(this.win);
@@ -1097,7 +1280,7 @@ export class AgentInputSynthesizer {
       const expected = expectedInsertion(element, text);
       const tip = this._textInputProcessor();
       if (text.length) {
-        tip.commitCompositionWith(text);
+        this._commitComposition(tip, text);
       }
       await this._nextFrame(this.win);
       const actual = inputValue(element);
@@ -1988,20 +2171,26 @@ export class AgentInputSynthesizer {
     }
   }
 
-  async releaseInput() {
-    // Input release must not disable console capture; console observation is
-    // scoped to actor lifetime and is torn down only by didDestroy() (#46).
+  async releaseInput({ onlyAgentHeld = false, noSyntheticClick = false } = {}) {
+    // Input release must not disable console capture on routine release;
+    // BrandAgent:Abort tears down console capture explicitly.
     this.clearPickerObserver();
     const win = this.win;
     const result = { outcome: "done" };
     try {
       if (this._heldMouseButtons && win) {
-        const x = this._lastMouseX ?? Math.max(0, win.innerWidth / 2);
-        const y = this._lastMouseY ?? Math.max(0, win.innerHeight / 2);
-        for (const [button, bit] of Object.entries(BUTTON_BITS)) {
-          if (this._heldMouseButtons & bit) {
-            this._heldMouseButtons &= ~bit;
-            this._synthesizeMouse("mouseup", x, y, this._mouseData({ button, buttons: this._heldMouseButtons }));
+        if (noSyntheticClick) {
+          // On live human takeover/abort, never synthesize a stray mouseup click
+          // that could activate whatever lies under the human's cursor.
+          this._heldMouseButtons = 0;
+        } else {
+          const x = this._lastMouseX ?? Math.max(0, win.innerWidth / 2);
+          const y = this._lastMouseY ?? Math.max(0, win.innerHeight / 2);
+          for (const [button, bit] of Object.entries(BUTTON_BITS)) {
+            if (this._heldMouseButtons & bit) {
+              this._heldMouseButtons &= ~bit;
+              this._synthesizeMouse("mouseup", x, y, this._mouseData({ button, buttons: this._heldMouseButtons }));
+            }
           }
         }
       }
@@ -2009,6 +2198,7 @@ export class AgentInputSynthesizer {
       if (this._heldModifierKeys.size) {
         this._releaseModifiers(this._textInputProcessor());
       }
+      void onlyAgentHeld;
     } catch (ex) {
       result.outcome = "input_failed";
       result.detail = ex?.message ?? String(ex);

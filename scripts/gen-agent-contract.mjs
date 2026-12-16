@@ -10,7 +10,7 @@ const METHODS_DIR = path.join(SCHEMA_DIR, "methods");
 const COMMON_SH = path.join(REPO, "scripts", "common.sh");
 
 const CHECK_MODE = process.argv.includes("--check");
-const PROTOCOL_VERSION = "1.3";
+const PROTOCOL_VERSION = "1.4";
 
 function readServerVersion() {
   const src = fs.readFileSync(COMMON_SH, "utf8");
@@ -92,7 +92,17 @@ function generateJS({ errorsDoc, securityDoc, methods }) {
 
   const methodMeta = {};
   const methodSchemas = {};
+  const sensitiveParamsSet = new Set();
   for (const m of methods) {
+    const sensFields = new Set(Array.isArray(m.sensitive_fields) ? m.sensitive_fields : []);
+    for (const [pname, pspec] of Object.entries(m.properties ?? {})) {
+      if (pspec?.sensitive) {
+        sensFields.add(pname);
+      }
+    }
+    for (const f of sensFields) {
+      sensitiveParamsSet.add(f);
+    }
     methodMeta[m.method] = {
       domain: m.domain,
       mcp_tool: m.mcp_tool ?? null,
@@ -100,7 +110,7 @@ function generateJS({ errorsDoc, securityDoc, methods }) {
       auth_tier: m.auth_tier,
       session: Boolean(m.session),
       read_only: Boolean(m.annotations?.readOnlyHint),
-      sensitive_fields: Array.isArray(m.sensitive_fields) ? m.sensitive_fields : [],
+      sensitive_fields: [...sensFields],
       required: Array.isArray(m.required) ? m.required : [],
     };
     const props = {};
@@ -158,6 +168,8 @@ export const CONTRACT_MULTI_LABEL_PUBLIC_SUFFIXES = Object.freeze(${JSON.stringi
 export const CONTRACT_KNOWN_EMBED_PATTERNS = Object.freeze(${JSON.stringify(securityDoc.known_embed_patterns, null, 2)});
 
 export const CONTRACT_SENSITIVE_KEY_SUBSTRINGS = Object.freeze(${JSON.stringify(securityDoc.sensitive_key_substrings, null, 2)});
+
+export const CONTRACT_SENSITIVE_PARAMS = Object.freeze(${JSON.stringify([...sensitiveParamsSet].sort(), null, 2)});
 
 export const CONTRACT_SENSITIVE_HEADER_NAMES = Object.freeze(${JSON.stringify(securityDoc.sensitive_header_names, null, 2)});
 
@@ -227,6 +239,13 @@ const SELF_EXPLANATORY_MCP_PROPS = new Set([
   "origins", "entry", "filter", "include_bodies", "max_body_bytes",
   "direction", "capture_id", "max_entries", "include_headers", "all_tabs",
   "window_id", "brand_uuid", "prompt_text", "accept",
+  "after", "after_max_bytes", "since_rev", "until", "verbose",
+  "durable", "input_profile", "soft_yield", "cred", "username_ref",
+  "password_ref", "confirm_ref", "query", "refs", "secret_ref", "secret",
+  "beforeunload", "keep_tabs", "include_pool", "extra_ttl", "wait",
+  "to", "path_in_download_root", "url_glob", "args", "enabled",
+  "max_result_bytes", "since_gen", "filename", "frame_ref",
+  "print_backgrounds", "target_session_id", "levels",
 ]);
 
 function compactSentence(text, maxLen = 96) {
@@ -280,7 +299,7 @@ function renderGoPropertyInline(p, indent = "\t\t\t", propName = "", depth = 0) 
   if (p.items && typeof p.items === "object") {
     parts.push(`Items: &Property{${renderGoPropertyInline(p.items, indent, "", depth + 1)}}`);
   }
-  if (p.properties && typeof p.properties === "object" && depth < 2) {
+  if (p.properties && typeof p.properties === "object" && depth < 3) {
     const subEntries = Object.entries(p.properties)
       .filter(([, v]) => !v.internal)
       .map(([k, v]) => `${indent}\t${goStr(k)}: {${renderGoPropertyInline(v, indent + "\t", k, depth + 1)}},`)
@@ -339,7 +358,7 @@ function generateGo({ errorsDoc, securityDoc, methods }) {
     return `\t{
 \t\tName:            ${goStr(m.mcp_tool)},
 \t\tMethod:          ${goStr(m.method)},
-\t\tDescription:     ${goStr(m.description)},
+\t\tDescription:     ${goStr(compactSentence(m.description, 108))},
 \t\tSession:         ${Boolean(m.session)},
 \t\tLane:            ${goStr(m.lane)},
 \t\tAuthTier:        ${goStr(m.auth_tier)},

@@ -26,6 +26,8 @@ pref("permissions.isolateBy.userContext", true);
 pref("places.history.enabled", false);
 pref("layout.css.visited_links_enabled", false);
 pref("signon.autofillForms", false);
+pref("signon.rustMirror.enabled", false);
+pref("services.sync.engine.passwords", false);
 
 // Shared-password storage remains available; only automatic form filling is off.
 pref("signon.management.page.breach-alerts.enabled", false);

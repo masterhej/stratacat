@@ -65,18 +65,59 @@ var coreToolSet = map[string]bool{
 	"screenshot":            true,
 }
 
-// ToolsForToolset returns the exposed tool list for "all" (default) or "core".
+var browseToolSet = map[string]bool{
+	"session_start":         true,
+	"session_stop":          true,
+	"open_tab":              true,
+	"list_tabs":             true,
+	"close_tab":             true,
+	"navigate":              true,
+	"observe":               true,
+	"find":                  true,
+	"extract":               true,
+	"batch_actions":         true,
+	"request_human_handoff": true,
+	"handoff_wait":          true,
+}
+
+// ToolsForToolset returns the exposed tool list for "all" (default), "core", or "browse".
 func ToolsForToolset(toolset string) []Tool {
-	if toolset != "core" {
+	var allowed map[string]bool
+	switch toolset {
+	case "core":
+		allowed = coreToolSet
+	case "browse":
+		allowed = browseToolSet
+	default:
 		return Tools
 	}
-	out := make([]Tool, 0, len(coreToolSet))
+	out := make([]Tool, 0, len(allowed))
 	for _, t := range Tools {
-		if coreToolSet[t.Name] {
+		if allowed[t.Name] {
 			out = append(out, t)
 		}
 	}
 	return out
+}
+
+// IsToolAllowedInToolset reports whether toolName (or its legacy alias) is enabled
+// in the active MCP toolset.
+func IsToolAllowedInToolset(toolset, toolName string) bool {
+	if toolset == "" || toolset == "all" {
+		return true
+	}
+	canonical := toolName
+	if mapped, ok := legacyToolAliases[toolName]; ok {
+		canonical = mapped
+	}
+	switch toolset {
+	case "core":
+		return coreToolSet[canonical]
+	case "browse":
+		return browseToolSet[canonical]
+	default:
+		return true
+	}
 }
 
 // Short aliases keep callers using either canonical or abbreviated names working
@@ -177,6 +218,7 @@ type SessionHandle struct {
 	Token     string `json:"session_token"`
 	BrandName string `json:"brand_name,omitempty"`
 	BrandUUID string `json:"brand_uuid,omitempty"`
+	Durable   bool   `json:"durable,omitempty"`
 }
 
 type Screenshot struct {

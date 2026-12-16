@@ -399,6 +399,10 @@ function normalizeExtraAgentPolicy(raw = {}) {
   const allowSessionOrigins = src.allowSessionOrigins === true || src.allow_session_origins === true;
   const allowEval = src.allowEval === true || src.allow_eval === true;
   const allowSensitiveReads = src.allowSensitiveReads === true || src.allow_sensitive_reads === true;
+  const allowProfilePasswords = src.allowProfilePasswords === true || src.allow_profile_passwords === true;
+  const inputProfile = String(src.inputProfile ?? src.input_profile ?? "instant").toLowerCase() === "natural"
+    ? "natural"
+    : "instant";
   const agentPermissions = normalizeAgentPermissions(src.agentPermissions ?? src.permissions ?? null);
   const maxSessionsRaw = Number(src.maxSessions ?? src.max_sessions_per_brand ?? src.max_sessions ?? 4);
   const maxSessions = Number.isInteger(maxSessionsRaw) ? Math.min(8, Math.max(1, maxSessionsRaw)) : 4;
@@ -421,6 +425,8 @@ function normalizeExtraAgentPolicy(raw = {}) {
     allowSessionOrigins,
     allowEval,
     allowSensitiveReads,
+    allowProfilePasswords,
+    inputProfile,
     agentPermissions,
     maxSessions,
     defaultTtlS,
@@ -457,6 +463,8 @@ async function writeAgentPolicy(db, uuid, agentAllowed, allowedOrigins, updatedA
         allowSessionOrigins: policyObj.allowSessionOrigins,
         allowEval: policyObj.allowEval,
         allowSensitiveReads: policyObj.allowSensitiveReads,
+        allowProfilePasswords: policyObj.allowProfilePasswords,
+        inputProfile: policyObj.inputProfile,
         agentPermissions: { ...policyObj.agentPermissions },
         maxSessions: policyObj.maxSessions,
         defaultTtlS: policyObj.defaultTtlS,
@@ -504,6 +512,8 @@ function rowBrand(row) {
     allowSessionOrigins: extraPolicy.allowSessionOrigins,
     allowEval: extraPolicy.allowEval,
     allowSensitiveReads: extraPolicy.allowSensitiveReads,
+    allowProfilePasswords: extraPolicy.allowProfilePasswords,
+    inputProfile: extraPolicy.inputProfile,
     agentPermissions: extraPolicy.agentPermissions,
     maxSessions: extraPolicy.maxSessions,
     defaultTtlS: extraPolicy.defaultTtlS,
@@ -1563,6 +1573,8 @@ export const BrandCatalog = {
           allowSessionOrigins: brand.allowSessionOrigins ?? old?.allowSessionOrigins,
           allowEval: brand.allowEval ?? old?.allowEval,
           allowSensitiveReads: brand.allowSensitiveReads ?? old?.allowSensitiveReads,
+          allowProfilePasswords: brand.allowProfilePasswords ?? old?.allowProfilePasswords,
+          inputProfile: brand.inputProfile ?? old?.inputProfile,
           agentPermissions: brand.agentPermissions ?? old?.agentPermissions,
           maxSessions: brand.maxSessions ?? old?.maxSessions,
           defaultTtlS: brand.defaultTtlS ?? old?.defaultTtlS,
@@ -1698,6 +1710,8 @@ export const BrandCatalog = {
         allowSessionOrigins: brand.allowSessionOrigins === true,
         allowEval: brand.allowEval === true,
         allowSensitiveReads: brand.allowSensitiveReads === true,
+        allowProfilePasswords: brand.allowProfilePasswords === true,
+        inputProfile: brand.inputProfile === "natural" ? "natural" : "instant",
         agentPermissions: { ...(brand.agentPermissions ?? {}) },
         maxSessions: brand.maxSessions ?? 4,
         defaultTtlS: brand.defaultTtlS ?? 600,
@@ -1722,6 +1736,8 @@ export const BrandCatalog = {
         allowSessionOrigins: policy.allowSessionOrigins ?? policy.allow_session_origins ?? brand.allowSessionOrigins,
         allowEval: policy.allowEval ?? policy.allow_eval ?? brand.allowEval,
         allowSensitiveReads: policy.allowSensitiveReads ?? policy.allow_sensitive_reads ?? brand.allowSensitiveReads,
+        allowProfilePasswords: policy.allowProfilePasswords ?? policy.allow_profile_passwords ?? brand.allowProfilePasswords,
+        inputProfile: policy.inputProfile ?? policy.input_profile ?? brand.inputProfile,
         agentPermissions: policy.agentPermissions ?? policy.permissions ?? brand.agentPermissions,
         maxSessions: policy.maxSessions ?? policy.max_sessions_per_brand ?? policy.max_sessions ?? brand.maxSessions,
         defaultTtlS: policy.defaultTtlS ?? policy.default_ttl_s ?? brand.defaultTtlS,
@@ -1753,6 +1769,8 @@ export const BrandCatalog = {
         allowSessionOrigins: extraPolicy.allowSessionOrigins,
         allowEval: extraPolicy.allowEval,
         allowSensitiveReads: extraPolicy.allowSensitiveReads,
+        allowProfilePasswords: extraPolicy.allowProfilePasswords,
+        inputProfile: extraPolicy.inputProfile,
         agentPermissions: { ...extraPolicy.agentPermissions },
         maxSessions: extraPolicy.maxSessions,
         defaultTtlS: extraPolicy.defaultTtlS,

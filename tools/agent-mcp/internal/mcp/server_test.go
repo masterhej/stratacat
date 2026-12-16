@@ -225,8 +225,8 @@ func TestMCPToolSchemas(t *testing.T) {
 	if err := json.Unmarshal(reply.Result, &result); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != len(browser.Tools) || len(browser.Tools) != 51 {
-		t.Fatalf("MCP exposes %d tools and browser defines %d, want 51 matching tools", len(result.Tools), len(browser.Tools))
+	if len(result.Tools) != len(browser.Tools) || len(browser.Tools) != 61 {
+		t.Fatalf("MCP exposes %d tools and browser defines %d, want 61 matching tools", len(result.Tools), len(browser.Tools))
 	}
 	seen := make(map[string]bool)
 	for _, exposed := range result.Tools {
@@ -333,6 +333,7 @@ func TestOptimalToolContracts(t *testing.T) {
 
 	observe := expectTool(t, "observe", "page.observe", true, []string{"tab_id"}, map[string]string{
 		"tab_id": "string", "scope_ref": "string", "max_actions": "integer", "max_bytes": "integer", "include_images": "boolean",
+		"since_rev": "string", "format": "string",
 	})
 	if !observe.Annotations.ReadOnlyHint || observe.Lane != "observer" {
 		t.Fatalf("observe annotations/lane = %+v/%q", observe.Annotations, observe.Lane)
@@ -350,6 +351,7 @@ func TestOptimalToolContracts(t *testing.T) {
 	batch := expectTool(t, "batch_actions", "input.batch", true, []string{"tab_id", "steps"}, map[string]string{
 		"tab_id": "string", "steps": "array", "timeout_ms": "integer", "continue_on_error": "boolean", "snapshot_after": "boolean",
 		"interactive_only": "boolean", "settle": "string", "settle_ms": "integer",
+		"after": "string", "after_max_bytes": "integer", "until": "object", "verbose": "boolean",
 	})
 	requireEnum(t, property(t, batch, "settle"), "auto", "none")
 	steps := property(t, batch, "steps")
@@ -374,6 +376,9 @@ func TestOptimalToolContracts(t *testing.T) {
 		"download": "boolean", "network_idle_ms": "integer", "any_of": "array", "timeout_ms": "integer",
 		"checked": "boolean", "date": "string", "path": "string", "paths": "array",
 		"asset_ids": "array", "drop": "boolean", "if_ok": "boolean",
+		"refs": "array", "secret_ref": "string", "secret": "object", "field": "string", "submit": "boolean",
+		"cred": "string", "username_ref": "string", "username": "string", "password_ref": "string", "confirm_ref": "string",
+		"request_id": "string", "length": "integer",
 	}
 	if len(step.Properties) != len(stepTypes) {
 		t.Fatalf("batch step has %d properties, want %d: %v", len(step.Properties), len(stepTypes), step.Properties)
@@ -384,7 +389,7 @@ func TestOptimalToolContracts(t *testing.T) {
 			t.Fatalf("batch step property %q = %+v, want type %q", key, property, wantType)
 		}
 	}
-	requireEnum(t, step.Properties["action"], "click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "set", "upload_file", "wait_for")
+	requireEnum(t, step.Properties["action"], "click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "set", "upload_file", "wait_for", "fill_secret", "fill_credential", "generate_password")
 	requireEnum(t, step.Properties["button"], "left", "middle", "right", "back", "forward")
 	requireStringArray(t, step.Properties["modifiers"], "modifiers")
 	requireStringArray(t, step.Properties["values"], "values")
@@ -394,6 +399,7 @@ func TestOptimalToolContracts(t *testing.T) {
 	expectTool(t, "release_tab", "tab.release", true, []string{"tab_id"}, map[string]string{"tab_id": "string", "to": "string"})
 	open := expectTool(t, "open_tab", "tab.open", true, []string{"url"}, map[string]string{
 		"url": "string", "viewport": "object", "block_media": "boolean", "wait_until": "string", "timeout_ms": "integer",
+		"after": "string", "after_max_bytes": "integer",
 	})
 	viewport := property(t, open, "viewport")
 	if !reflect.DeepEqual(viewport.Required, []string{"width", "height"}) ||
@@ -1349,8 +1355,11 @@ func TestMCPStructuredContentForSuccessTools(t *testing.T) {
 	if len(inlineShot.Content) != 1 || inlineShot.Content[0].Type != "image" || inlineShot.Content[0].Data != "cG5n" {
 		t.Fatalf("inline screenshot content = %+v", inlineShot.Content)
 	}
-	if inlineShot.StructuredContent["mime_type"] != "image/png" || inlineShot.StructuredContent["data_base64"] != "cG5n" || inlineShot.StructuredContent["width"] != float64(320) {
+	if inlineShot.StructuredContent["mime_type"] != "image/png" || inlineShot.StructuredContent["width"] != float64(320) {
 		t.Fatalf("inline screenshot structuredContent = %#v", inlineShot.StructuredContent)
+	}
+	if _, dup := inlineShot.StructuredContent["data_base64"]; dup {
+		t.Fatalf("inline screenshot duplicated data_base64 inside structuredContent: %#v", inlineShot.StructuredContent)
 	}
 
 	// 5. path-mode screenshot: text content + structuredContent with path.
@@ -1369,7 +1378,7 @@ func TestMCPStructuredContentForSuccessTools(t *testing.T) {
 }
 
 func TestMCPCompactSchemaSizeAndToolset(t *testing.T) {
-	// Default toolset ("all"): 51 tools under 38,000 chars.
+	// Default toolset ("all"): 61 tools under 45,000 chars.
 	hAll := startMCP(t)
 	hAll.runWith(t, mcp.Options{})
 	hAll.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
@@ -1378,17 +1387,17 @@ func TestMCPCompactSchemaSizeAndToolset(t *testing.T) {
 	if err := <-hAll.done; err != nil {
 		t.Fatal(err)
 	}
-	if len(allRaw) > 38000 {
-		t.Fatalf("all tools/list size = %d chars, want <= 38000", len(allRaw))
+	if len(allRaw) > 45000 {
+		t.Fatalf("all tools/list size = %d chars, want <= 45000", len(allRaw))
 	}
 	var allRes struct {
 		Tools []json.RawMessage `json:"tools"`
 	}
-	if err := json.Unmarshal(allRaw, &allRes); err != nil || len(allRes.Tools) != 51 {
-		t.Fatalf("all tools count = %d (err=%v), want 51", len(allRes.Tools), err)
+	if err := json.Unmarshal(allRaw, &allRes); err != nil || len(allRes.Tools) != 61 {
+		t.Fatalf("all tools count = %d (err=%v), want 61", len(allRes.Tools), err)
 	}
 
-	// Core toolset: 20 tools under 22,000 chars.
+	// Core toolset: 20 tools under 24,000 chars.
 	hCore := startMCP(t)
 	hCore.runWith(t, mcp.Options{Toolset: "core"})
 	hCore.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
@@ -1397,14 +1406,39 @@ func TestMCPCompactSchemaSizeAndToolset(t *testing.T) {
 	if err := <-hCore.done; err != nil {
 		t.Fatal(err)
 	}
-	if len(coreRaw) > 22000 {
-		t.Fatalf("core tools/list size = %d chars, want <= 22000", len(coreRaw))
+	if len(coreRaw) > 24000 {
+		t.Fatalf("core tools/list size = %d chars, want <= 24000", len(coreRaw))
 	}
 	var coreRes struct {
 		Tools []json.RawMessage `json:"tools"`
 	}
 	if err := json.Unmarshal(coreRaw, &coreRes); err != nil || len(coreRes.Tools) != 20 {
 		t.Fatalf("core tools count = %d (err=%v), want 20", len(coreRes.Tools), err)
+	}
+
+	// Browse toolset: 12 tools strictly under 12 KiB (12,288 bytes) AND tools/call enforces the filter.
+	hBrowse := startMCP(t)
+	hBrowse.runWith(t, mcp.Options{Toolset: "browse"})
+	hBrowse.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+	browseRaw := hBrowse.exchange(t, "list", "tools/list", nil)
+	var browseRes struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(browseRaw, &browseRes); err != nil || len(browseRes.Tools) != 12 {
+		t.Fatalf("browse tools count = %d (err=%v), want 12", len(browseRes.Tools), err)
+	}
+	if len(browseRaw) > 12288 {
+		t.Fatalf("browse tools/list size = %d bytes, want <= 12288 (12 KiB)", len(browseRaw))
+	}
+	// Calling a tool outside browse toolset (e.g. screenshot) must fail at tools/call.
+	hBrowse.send(t, "blocked-tool", "tools/call", tool("screenshot", map[string]any{"tab_id": "t-1"}))
+	blockedReply := <-hBrowse.replies
+	if blockedReply.Error == nil || blockedReply.Error.Code != -32602 {
+		t.Fatalf("expected -32602 toolset rejection for screenshot in browse mode, got %+v", blockedReply)
+	}
+	hBrowse.input.Close()
+	if err := <-hBrowse.done; err != nil {
+		t.Fatal(err)
 	}
 }
 

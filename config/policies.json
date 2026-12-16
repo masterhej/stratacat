@@ -372,6 +372,10 @@
         "Value": false,
         "Status": "locked"
       },
+      "signon.rustMirror.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
       "network.proxy.failover_direct": {
         "Value": false,
         "Status": "locked"

@@ -247,11 +247,18 @@ export class BrandAgentRegistry {
       ) {
         throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
       }
+      const revokedToHuman =
+        record.state === "handoff" ||
+        record.state === "suspended" ||
+        record.phase === "yielded" ||
+        record.phase === "revoking" ||
+        record.ownership === "human" ||
+        Boolean(session?.paused);
       if (
-        record.state !== "handoff" &&
         bc.agentJobOwnerId != null &&
         session?.jobOwnerId != null &&
-        numberOrZero(bc.agentJobOwnerId) !== numberOrZero(session.jobOwnerId)
+        numberOrZero(bc.agentJobOwnerId) !== numberOrZero(session.jobOwnerId) &&
+        !(revokedToHuman && numberOrZero(bc.agentJobOwnerId) === 0)
       ) {
         throw agentError("tab_not_found", `Unknown agent tab: ${id}`);
       }
@@ -529,16 +536,22 @@ export class BrandAgentRegistry {
     return false;
   }
 
-  serializeTab(record) {
+  serializeTab(record, { redactHumanOwned = false } = {}) {
     const owner = record?.ownerSessionId ? this.getSession(record.ownerSessionId) : null;
+    const hideLiveInfo = Boolean(
+      redactHumanOwned &&
+      (record?.state === "handoff" || record?.state === "suspended" || record?.ownership === "human"),
+    );
     return {
       tab_id: record?.id ?? "",
       browsing_context_id: numberOrZero(record?.browser?.browsingContext?.id),
-      url: effectiveTabUrl(record),
-      title: record?.browser?.contentTitle ?? record?.tab?.label ?? "",
+      url: hideLiveInfo ? "" : effectiveTabUrl(record),
+      title: hideLiveInfo ? "" : (record?.browser?.contentTitle ?? record?.tab?.label ?? ""),
       shared_by_user: record?.sharedByUser === true,
       opener_tab_id: record?.openerTabId ?? null,
       state: record?.state ?? "active",
+      ownership: record?.ownership ?? (record?.state === "handoff" || record?.state === "suspended" ? "human" : "agent"),
+      phase: record?.phase ?? record?.state ?? "active",
       owner_session_id: record?.ownerSessionId ?? null,
       holder: owner ? summarizeHolder(owner) : null,
       ...(record?.handoffId ? { handoff_id: record.handoffId } : {}),
@@ -578,6 +591,7 @@ export class BrandAgentRegistry {
       return null;
     }
     const session = this.getSession(handoff.sessionId);
+    const record = session?.tabs?.get?.(handoff.tabId) ?? null;
     return {
       handoff_id: handoff.id,
       session_id: handoff.sessionId,
@@ -591,7 +605,7 @@ export class BrandAgentRegistry {
       requested_at: handoff.requestedAt,
       timeout_at: handoff.timeoutAt,
       resolved_at: handoff.resolvedAt ?? null,
-      lease_epoch: session?.leaseEpoch ?? handoff.leaseEpoch ?? 0,
+      lease_epoch: record?.leaseEpoch ?? session?.leaseEpoch ?? handoff.leaseEpoch ?? 0,
     };
   }
 

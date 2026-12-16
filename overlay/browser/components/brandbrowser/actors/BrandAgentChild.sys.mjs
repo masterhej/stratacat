@@ -31,6 +31,23 @@ export class BrandAgentChild extends JSWindowActorChild {
     this._lastMouseY = null;
     this._tip = null;
     this._pickerObserver = null;
+    this._aborted = false;
+    this._synthesizingDepth = 0;
+    this._softYieldBound = null;
+  }
+
+  get _synthesizing() { return this._synthesizingDepth > 0; }
+  set _synthesizing(v) {
+    this._synthesizingDepth = v ? this._synthesizingDepth + 1 : Math.max(0, this._synthesizingDepth - 1);
+  }
+
+  withSynthesizing(fn) {
+    this._synthesizingDepth++;
+    try {
+      return fn();
+    } finally {
+      this._synthesizingDepth = Math.max(0, this._synthesizingDepth - 1);
+    }
   }
 
   get refStore() { return (this._refStore ??= new AgentRefStore(this)); }
@@ -83,6 +100,10 @@ export class BrandAgentChild extends JSWindowActorChild {
 
   receiveMessage(message) {
     const args = message.data ?? {};
+    if (message.name === "BrandAgent:Abort") {
+      this._handleAbort(args);
+      return { outcome: "done" };
+    }
     const allowHandoffRead =
       args.allowHandoffRead === true &&
       !args.scrollIntoView &&
@@ -90,6 +111,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     if (!allowHandoffRead && (!args.jobOwnerId || this.browsingContext?.top?.agentJobOwnerId !== args.jobOwnerId)) {
       return { outcome: "lease_revoked" };
     }
+    this._aborted = false;
     if (!allowHandoffRead && (args.leaseEpoch || args.minElementIndex || args.jobOwnerId)) {
       this.refStore.ensureRefState(args.leaseEpoch, {
         minElementIndex: args.minElementIndex,
@@ -98,6 +120,11 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
     registerContentPolicy();
     this._ensureConsoleCapture();
+    if (message.name === "BrandAgent:LeaseActive") {
+      if (args.softYield !== "off") this._attachSoftYield();
+      else this._detachSoftYield();
+      return { outcome: "done" };
+    }
     const attachHighWater = value => {
       if (args.minElementIndex && value && typeof value === "object" && !Array.isArray(value)) {
         return { ...value, _nextElementIndex: this.refStore.nextLocalElementIndex };
@@ -114,6 +141,8 @@ export class BrandAgentChild extends JSWindowActorChild {
       case "BrandAgent:CollectEffects": return finish(this.collectEffects(args));
       case "BrandAgent:CollectNavigationEffects": return finish(this.collectNavigationEffects(args));
       case "BrandAgent:DisarmEffects": return this.disarmEffects();
+      case "BrandAgent:ArmWaitWatch": return this.domSnapshotAndExtract.armWaitWatch(args);
+      case "BrandAgent:DisarmWaitWatch": return this._domSnapshotAndExtract?.disarmWaitWatch(args?.watchId) ?? { outcome: "done" };
       case "BrandAgent:SetField": return finish(this.inputSynthesizer.setField(args));
       case "BrandAgent:ResolveUploadTarget": return finish(this.inputSynthesizer.resolveUploadTarget(args));
       case "BrandAgent:ExtractPage": return finish(this.extractPage(args));
@@ -212,8 +241,52 @@ export class BrandAgentChild extends JSWindowActorChild {
   inspectSecretTarget(args) { return this.evalAndSecrets.inspectSecretTarget(args); }
   fillSecretValue(args) { return this.evalAndSecrets.fillSecretValue(args); }
 
-  didDestroy() {
+  _handleAbort(args = {}) {
+    this._aborted = true;
+    this._detachSoftYield();
     try { this.disarmEffects(); } catch {}
+    try { this._domSnapshotAndExtract?.disarmWaitWatch(); } catch {}
+    try { this._domSnapshotAndExtract?.abortAllFetches(); } catch {}
+    try { this._teardownConsoleCapture(); } catch {}
+    try { this._inputSynthesizer?.releaseInput({ onlyAgentHeld: true, noSyntheticClick: true, ...args }); } catch {}
+  }
+
+  _attachSoftYield() {
+    const win = this.win;
+    if (!win || this._softYieldBound) return;
+    const handler = event => {
+      if (!event?.isTrusted || this._synthesizing || this._aborted) return;
+      if (!numberOrZero(this.browsingContext?.top?.agentJobOwnerId)) return;
+      this._aborted = true;
+      this._detachSoftYield();
+      try {
+        this.sendAsyncMessage("BrandAgent:HumanInput", {
+          type: String(event.type || "input"),
+          leaseEpoch: this._leaseEpoch,
+        });
+      } catch {}
+    };
+    const types = ["pointerdown", "mousedown", "keydown", "touchstart", "compositionstart"];
+    for (const t of types) {
+      try { win.addEventListener(t, handler, { capture: true, passive: true }); } catch {}
+    }
+    this._softYieldBound = { win, handler, types };
+  }
+
+  _detachSoftYield() {
+    const bound = this._softYieldBound;
+    this._softYieldBound = null;
+    if (!bound) return;
+    for (const t of bound.types) {
+      try { bound.win.removeEventListener(t, bound.handler, { capture: true }); } catch {}
+    }
+  }
+
+  didDestroy() {
+    this._aborted = true;
+    this._detachSoftYield();
+    try { this.disarmEffects(); } catch {}
+    try { this._domSnapshotAndExtract?.disarmWaitWatch(); } catch {}
     try { this._domSnapshotAndExtract?.abortAllFetches(); } catch {}
     try { this._inputSynthesizer?.dispose(); } catch {}
     try { this._consoleObserver?.dispose(); } catch {}

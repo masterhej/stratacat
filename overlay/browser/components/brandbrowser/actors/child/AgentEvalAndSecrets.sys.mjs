@@ -7,6 +7,7 @@ import {
 import {
   clamp,
   inputValue,
+  markBrokerFilled,
   numberOrZero,
   sensitiveKindFor,
   setNativeControlValue,
@@ -272,12 +273,30 @@ ${expr}
         detail: "Target window does not have a valid innerWindowId",
       };
     }
+    let formActionOrigin = origin;
+    try {
+      const rawAction = el.form?.getAttribute?.("action") ?? el.form?.action ?? "";
+      if (typeof rawAction === "string" && rawAction.trim()) {
+        const parsedAction = new URL(rawAction.trim(), String(win.location?.href ?? origin));
+        if (/^https?:$/iu.test(parsedAction.protocol)) {
+          formActionOrigin = parsedAction.origin;
+        }
+      }
+    } catch {}
+    const isSensitive = Boolean(sensitiveKindFor(el));
+    const hasBeenTypePassword = Boolean(el.hasBeenTypePassword || rawType === "password");
+    const nonSensitiveValue = !isSensitive && !hasBeenTypePassword && rawType !== "password"
+      ? String(inputValue(el) ?? "").slice(0, 256)
+      : "";
     return {
       outcome: "ready",
       origin,
+      form_action_origin: formActionOrigin,
       url: String(win.location?.href ?? ""),
       input_type: isContentEditable ? "contenteditable" : rawType,
-      is_sensitive: Boolean(sensitiveKindFor(el)),
+      is_sensitive: isSensitive,
+      has_been_type_password: hasBeenTypePassword,
+      ...(nonSensitiveValue ? { non_sensitive_value: nonSensitiveValue } : {}),
       inner_window_id: innerWindowId,
     };
   }
@@ -326,6 +345,7 @@ ${expr}
     try {
       const tag = String(el.localName ?? "").toLowerCase();
       el.focus?.();
+      markBrokerFilled(el);
       setNativeControlValue(el, valueStr, win);
       const InputEv = win.InputEvent ?? win.Event;
       el.dispatchEvent?.(new InputEv("input", { bubbles: true, cancelable: false, composed: true }));

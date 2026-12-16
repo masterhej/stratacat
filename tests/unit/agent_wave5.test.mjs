@@ -535,7 +535,7 @@ test("Wave 5 (#10, #13, #34): extra_origins gating, live policy add/remove, bidi
 
   // 6. handoff.wait resolves immediately (<50ms) when handoff.complete returns the tab,
   // restoring agentJobOwnerId AND bumping leaseEpoch + snapshotGen!
-  const epochBefore = session.leaseEpoch;
+  const epochBefore = tabRecord.leaseEpoch ?? session.leaseEpoch;
   const genBefore = tabRecord.snapshotGen;
   const waitPromise = manager.dispatch("handoff.wait", {
     session_id: session.id,
@@ -552,7 +552,7 @@ test("Wave 5 (#10, #13, #34): extra_origins gating, live policy add/remove, bidi
   assert.equal(waited.status, "returned");
   assert.ok(Date.now() - t0 < 500);
   assert.equal(browsingContext.agentJobOwnerId, session.jobOwnerId);
-  assert.ok(session.leaseEpoch > epochBefore);
+  assert.ok(tabRecord.leaseEpoch > epochBefore);
   assert.ok(tabRecord.snapshotGen > genBefore);
   assert.equal(session.status, "active");
 
@@ -567,7 +567,7 @@ test("Wave 5 (#10, #13, #34): extra_origins gating, live policy add/remove, bidi
   assert.equal(ret.status, "returned");
   assert.equal(browsingContext.agentJobOwnerId, session.jobOwnerId);
 
-  // 8. Handoff timeout resolves as timed_out while keeping tab leased to the bot!
+  // 8. Handoff timeout fails closed (v1.4 G1): tab stays human-owned/suspended until explicit return!
   const shortReq = await manager.dispatch("handoff.request", {
     session_id: session.id,
     tab_id: tabRecord.id,
@@ -580,7 +580,13 @@ test("Wave 5 (#10, #13, #34): extra_origins gating, live policy add/remove, bidi
     timeout_s: 5,
   });
   assert.equal(timedOut.status, "timed_out");
+  assert.equal(browsingContext.agentJobOwnerId, 0);
+  assert.equal(tabRecord.state, "suspended");
+  assert.equal(tabRecord.ownership, "human");
+  const returnedAfterTimeout = manager.returnTab(session.id, tabRecord.id);
+  assert.equal(returnedAfterTimeout.ok, true);
   assert.equal(browsingContext.agentJobOwnerId, session.jobOwnerId);
+  assert.equal(tabRecord.state, "active");
   assert.equal(session.status, "active");
 
   // 9. Path-prefixed navigate_allow passes isWindowAuthorized (review finding #1).

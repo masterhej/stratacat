@@ -287,9 +287,10 @@ var BrandDrawer = class {
   }
 
   startAgentWatch() {
-    if (this.agentWatchVisible()) {
-      this.refreshAgentWatch().catch(() => {});
+    if (!this.agentWatchVisible()) {
+      return;
     }
+    this.refreshAgentWatch().catch(() => {});
   }
 
   async readAgentBackend(backend, method, args) {
@@ -419,6 +420,8 @@ var BrandDrawer = class {
         key: String(id),
         title: tab?.title || tab?.url || `Tab ${index + 1}`,
         url: tab?.url ?? "",
+        state: tab?.state ?? "",
+        phase: tab?.phase ?? "",
       }];
     });
     return { state, reason, tabs };
@@ -453,10 +456,12 @@ var BrandDrawer = class {
       state,
       reason,
       selected: this.agentSelectedTabId == null ? null : String(this.agentSelectedTabId),
-      tabs: tabs.map(tab => [tab.key, tab.title, tab.url]),
+      tabs: tabs.map(tab => [tab.key, tab.title, tab.url, tab.state, tab.phase]),
       frame: frameURL ? "frame" : this.agentFrameError ? "error" : "empty",
       capture: typeof backend.captureAgentWatchFrame === "function" &&
         typeof backend.getAgentBrandSnapshot === "function",
+      returnTab: typeof backend.returnTab === "function" ||
+        typeof backend.returnBrandAgentHandoff === "function",
       takeOver: typeof backend.takeOverBrandAgent === "function",
       pause: typeof backend.pauseBrandAgent === "function",
       resume: typeof backend.resumeBrandAgent === "function",
@@ -642,9 +647,17 @@ var BrandDrawer = class {
     }), "brandbrowser-agent-action brandbrowser-primary");
     takeOver.disabled = targetTabId == null || typeof backend.takeOverBrandAgent !== "function";
 
-    const returnToBot = state === "handoff" && typeof backend.returnBrandAgentHandoff === "function"
+    const returnMethod = typeof backend.returnTab === "function"
+      ? backend.returnTab
+      : backend.returnBrandAgentHandoff;
+    const selectedTab = tabs.find(t => t.value === targetTabId);
+    const tabCanReturn = state === "handoff" ||
+      selectedTab?.state === "handoff" ||
+      selectedTab?.state === "suspended" ||
+      selectedTab?.phase === "yielded";
+    const returnToBot = tabCanReturn && typeof returnMethod === "function"
       ? controller.button("agent-watch-return-bot", () => controller.run(async () => {
-        await backend.returnBrandAgentHandoff(brand.uuid, targetTabId, "returned");
+        await returnMethod.call(backend, brand.uuid, targetTabId, "returned");
         await this.refreshAgentWatch();
       }), "brandbrowser-agent-action brandbrowser-primary")
       : null;

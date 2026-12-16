@@ -57,6 +57,7 @@ type session struct {
 	closed          bool
 	protocolVersion string
 	toolset         string
+	defaultBrand    string
 
 	eventsBySession   map[string][]bufferedNotification
 	eventSeqBySession map[string]uint64
@@ -183,6 +184,24 @@ func (s *session) knownTokens() []string {
 	return out
 }
 
+func isOwnershipTransitionEvent(method string) bool {
+	switch method {
+	case "handoff_requested", "handoff_resolved", "tab_yielded", "tab_resumed",
+		"session_paused", "session_taken_over", "tab_closed":
+		return true
+	}
+	return false
+}
+
+func (s *session) invalidateEventsCache(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.eventsBySession, sessionID)
+	s.mu.Unlock()
+}
+
 func (s *session) handleNotificationForSession(boundSessionID, method string, params json.RawMessage) {
 	var envelope struct {
 		SessionID string `json:"session_id"`
@@ -204,9 +223,15 @@ func (s *session) handleNotificationForSession(boundSessionID, method string, pa
 		s.eventSeqBySession[sid]++
 		seq := s.eventSeqBySession[sid]
 		ev := bufferedNotification{Seq: seq, Method: method, Params: append(json.RawMessage(nil), params...)}
-		list := append(s.eventsBySession[sid], ev)
-		if len(list) > 200 {
-			list = list[len(list)-200:]
+		var list []bufferedNotification
+		if isOwnershipTransitionEvent(method) {
+			// Drop pre-transition buffered events so handoff/ownership changes never leak stale events.
+			list = []bufferedNotification{ev}
+		} else {
+			list = append(s.eventsBySession[sid], ev)
+			if len(list) > 200 {
+				list = list[len(list)-200:]
+			}
 		}
 		s.eventsBySession[sid] = list
 	}
@@ -646,11 +671,74 @@ func (s *session) secretBrokerFor(handle browser.SessionHandle) *secrets.Broker 
 		}
 	}
 	s.mu.Unlock()
-	return secrets.DefaultBroker().WithBrandContext(brands...)
+	return secrets.BrandScopedBroker(brands...)
+}
+
+func (s *session) ensureDefaultBrandSession(ctx context.Context) (browser.SessionHandle, error) {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+
+	s.mu.Lock()
+	s.ensureMapsLocked()
+	brand := strings.TrimSpace(s.defaultBrand)
+	if brand == "" {
+		s.mu.Unlock()
+		return browser.SessionHandle{}, errors.New("start a session or supply session_id")
+	}
+	if id, ok := s.byBrand[strings.ToLower(brand)]; ok {
+		if h, exists := s.sessions[id]; exists {
+			s.mu.Unlock()
+			return h, nil
+		}
+	}
+	if len(s.sessions) == 1 {
+		for _, h := range s.sessions {
+			s.mu.Unlock()
+			return h, nil
+		}
+	}
+	s.mu.Unlock()
+
+	conn, _, err := s.connect(ctx, true, "")
+	if err != nil {
+		return browser.SessionHandle{}, err
+	}
+	startArgs := map[string]any{
+		"brand":   brand,
+		"if_busy": "wait",
+	}
+	if name := os.Getenv("STRATACAT_CLIENT_NAME"); name != "" {
+		startArgs["client_name"] = name
+	}
+	if cid := os.Getenv("STRATACAT_CLIENT_ID"); cid != "" {
+		startArgs["client_id"] = cid
+	}
+	if purpose := os.Getenv("STRATACAT_CLIENT_PURPOSE"); purpose != "" {
+		startArgs["purpose"] = purpose
+	}
+	var raw json.RawMessage
+	if err := conn.Call(ctx, "session.start", startArgs, &raw); err != nil {
+		return browser.SessionHandle{}, err
+	}
+	var started browser.SessionHandle
+	if err := json.Unmarshal(raw, &started); err != nil || started.ID == "" {
+		return browser.SessionHandle{}, errors.New("browser did not return a session ID")
+	}
+	if started.BrandName == "" {
+		started.BrandName = brand
+	}
+	s.mu.Lock()
+	s.ensureMapsLocked()
+	s.sessions[started.ID] = started
+	s.indexBrandLocked(started, brand)
+	s.active = started
+	s.rememberTokenLocked(started.Token)
+	s.mu.Unlock()
+	return started, nil
 }
 
 func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]json.RawMessage) (json.RawMessage, error) {
-	if tool.Method == "session.start" || tool.Method == "session.stop" || tool.Method == "session.attach" {
+	if tool.Method == "session.start" || tool.Method == "session.stop" || tool.Method == "session.attach" || tool.Method == "session.detach" {
 		s.lifecycle.Lock()
 		defer s.lifecycle.Unlock()
 		if err := ctx.Err(); err != nil {
@@ -691,7 +779,13 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 	if tool.Session {
 		targetHandle, err = s.resolveTargetSession(tool, args)
 		if err != nil {
-			return nil, err
+			// Auto-bootstrap default --brand session on first tool call when configured.
+			if s.defaultBrand != "" && isMissingJSONArg(args["session_id"]) && isMissingJSONArg(args["brand"]) {
+				targetHandle, err = s.ensureDefaultBrandSession(ctx)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 		args["session_id"], _ = json.Marshal(targetHandle.ID)
 	}
@@ -748,6 +842,8 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		result, err = secrets.ExecuteFillSecret(ctx, s.secretBrokerFor(targetHandle), rpcCall, recordSecret, args)
 	case "input.fill_http_auth":
 		result, err = secrets.ExecuteFillHTTPAuth(ctx, s.secretBrokerFor(targetHandle), rpcCall, recordSecret, args)
+	case "input.batch":
+		result, err = secrets.ExecuteBatchActions(ctx, s.secretBrokerFor(targetHandle), rpcCall, recordSecret, args)
 	default:
 		err = conn.Call(ctx, tool.Method, args, &result)
 	}
@@ -766,6 +862,12 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		if started.BrandName == "" {
 			started.BrandName = requestedBrand
 		}
+		if !started.Durable && len(args["durable"]) > 0 {
+			var dur bool
+			if json.Unmarshal(args["durable"], &dur) == nil && dur {
+				started.Durable = true
+			}
+		}
 		s.mu.Lock()
 		s.ensureMapsLocked()
 		s.sessions[started.ID] = started
@@ -775,6 +877,24 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		s.mu.Unlock()
 		if started.Token == "" {
 			return nil, errors.New("browser did not return a reconnectable session token")
+		}
+	case "session.detach":
+		if targetHandle.ID != "" {
+			s.mu.Lock()
+			s.ensureMapsLocked()
+			if h, ok := s.sessions[targetHandle.ID]; ok {
+				h.Durable = true
+				s.sessions[targetHandle.ID] = h
+				if s.active.ID == h.ID {
+					s.active = h
+				}
+			}
+			delete(s.eventsBySession, targetHandle.ID)
+			s.mu.Unlock()
+		}
+	case "handoff.request", "handoff.wait":
+		if targetHandle.ID != "" {
+			s.invalidateEventsCache(targetHandle.ID)
 		}
 	case "session.attach":
 		var attached struct {
@@ -849,6 +969,9 @@ func (s *session) shutdown() error {
 
 	var errs []error
 	for _, h := range handles {
+		if h.Durable {
+			continue
+		}
 		conn, usingBootstrap, err := s.connectInternal(ctx, false, h.Token, true)
 		if err != nil {
 			errs = append(errs, err)

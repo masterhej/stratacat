@@ -35,8 +35,7 @@ function code(filename) {
 
 test("0033 follows the backup patch and has eight correctly sized hunks", () => {
   const series = read("patches/series");
-  assert.ok(series.includes("0032-backup-service-quiet-docsdir.patch\n" + name +
-    "\n\n# --- Upstream Mozilla Security Backports"));
+  assert.ok(series.includes("0032-backup-service-quiet-docsdir.patch\n" + name + "\n"));
   assert.deepEqual(hunks.map(h => h.path).sort(), Object.keys(starts).sort());
   for (const { header, from, to, range, lines, path, before, after } of hunks) {
     assert.equal(header, `diff --git a/${path} b/${path}`);

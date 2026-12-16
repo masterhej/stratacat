@@ -746,7 +746,8 @@ test("Wave 7 (#23, #30, #36, #48, #51): downloads API, scoped eval with redactio
       on_error_screenshot: true,
     });
     assert.equal(started.download_root, tmpDir);
-    assert.deepEqual(transientGeo, { latitude: 40.7128, longitude: -74.006, accuracy: 20 });
+    // v1.4 isolation: geo overrides are strictly per leased BrowsingContext, never leaked brand-wide.
+    assert.equal(transientGeo, null);
 
     const session = BrandAgentManager._sessions.get(started.session_id);
     // _applyTabOverrides wires BrowsingContext emulation + downloadFolderOverride (#23, #48)

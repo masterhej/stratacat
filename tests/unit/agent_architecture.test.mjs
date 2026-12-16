@@ -17,9 +17,12 @@ const AGENT_LAYERS = Object.freeze({
   "BrandAgentNetworkObserver.sys.mjs": 4,
   "BrandAgentDialogsAndAuth.sys.mjs": 4,
   "BrandAgentCookiePersistence.sys.mjs": 4,
+  "BrandAgentLeaseController.sys.mjs": 4,
   "BrandAgentHandoffService.sys.mjs": 5,
   "BrandAgentNavigationAndWait.sys.mjs": 5,
   "BrandAgentArtifactsAndMedia.sys.mjs": 5,
+  "BrandAgentActivityService.sys.mjs": 5,
+  "BrandCredentialService.sys.mjs": 5,
   "BrandAgentSessionService.sys.mjs": 6,
 });
 

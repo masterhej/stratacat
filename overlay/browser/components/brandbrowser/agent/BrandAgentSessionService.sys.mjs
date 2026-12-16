@@ -373,6 +373,8 @@ export class BrandAgentSessionService {
           allow_session_origins: brand.allowSessionOrigins === true,
           allow_eval: brand.allowEval === true,
           allow_sensitive_reads: brand.allowSensitiveReads === true,
+          allow_profile_passwords: brand.allowProfilePasswords === true,
+          input_profile: brand.inputProfile === "natural" ? "natural" : "instant",
           permissions,
           default_ttl_s: brand.defaultTtlS ?? 600,
           persist_session_cookies: brand.persistSessionCookies === true,
@@ -384,6 +386,8 @@ export class BrandAgentSessionService {
             allow_session_origins: brand.allowSessionOrigins === true,
             allow_eval: brand.allowEval === true,
             allow_sensitive_reads: brand.allowSensitiveReads === true,
+            allow_profile_passwords: brand.allowProfilePasswords === true,
+            input_profile: brand.inputProfile === "natural" ? "natural" : "instant",
             permissions,
             max_sessions: maxSessions,
             max_sessions_per_brand: maxSessions,
@@ -418,12 +422,17 @@ export class BrandAgentSessionService {
     dialogPolicy = null,
     trace = false,
     onErrorScreenshot = false,
+    durable = false,
+    inputProfile = "instant",
+    softYield = "hold",
     clientName = "",
     clientId = "",
     purpose = "",
     connectionId = null,
     peerPid = null,
   }) {
+    const normalizedInputProfile = inputProfile === "natural" ? "natural" : "instant";
+    const normalizedSoftYield = softYield === "auto" || softYield === "off" ? softYield : "hold";
     const session = {
       id: String(id),
       token: String(token),
@@ -439,6 +448,9 @@ export class BrandAgentSessionService {
       overrides,
       trace: Boolean(trace),
       onErrorScreenshot: Boolean(onErrorScreenshot || trace),
+      durable: Boolean(durable),
+      inputProfile: normalizedInputProfile,
+      softYield: normalizedSoftYield,
       downloads: new Map(),
       downloadsGen: 0,
       _traceLines: [],
@@ -544,6 +556,9 @@ export class BrandAgentSessionService {
     user_agent = null,
     trace = false,
     on_error_screenshot = false,
+    durable = false,
+    input_profile = null,
+    soft_yield = "hold",
     claim_shared_tabs = true,
   } = {}, meta = {}) {
     await this.catalog?.init?.();
@@ -702,6 +717,9 @@ export class BrandAgentSessionService {
       dialogPolicy: dialog_policy,
       trace,
       onErrorScreenshot: on_error_screenshot,
+      durable: Boolean(durable),
+      inputProfile: input_profile ?? record.inputProfile ?? "instant",
+      softYield: soft_yield ?? "hold",
       clientName: client_name || meta.clientName || "",
       clientId: client_id || meta.clientId || "",
       purpose,
@@ -744,6 +762,9 @@ export class BrandAgentSessionService {
       expires_at: session.expiresAt,
       hard_expires_at: session.hardExpiresAt,
       orphan_grace_s: session.orphanGraceS,
+      durable: Boolean(session.durable),
+      input_profile: session.inputProfile,
+      soft_yield: session.softYield,
       holder: summarizeHolder(session),
     };
   }
@@ -946,6 +967,9 @@ export class BrandAgentSessionService {
           dialogPolicy: recovered.dialogPolicy ?? null,
           trace: Boolean(recovered.trace),
           onErrorScreenshot: Boolean(recovered.onErrorScreenshot),
+          durable: Boolean(recovered.durable),
+          inputProfile: recovered.inputProfile ?? brandRecord.inputProfile ?? "instant",
+          softYield: recovered.softYield ?? "hold",
           clientName: recovered.clientName ?? meta.clientName ?? "",
           clientId: recovered.clientId ?? meta.clientId ?? "",
           purpose: recovered.purpose ?? "",
@@ -1100,6 +1124,16 @@ export class BrandAgentSessionService {
       session.connectionId = null;
       session._unbindEventListener?.();
       session._unbindEventListener = null;
+      if (session.durable) {
+        // Durable sessions survive socket disconnect until idle/hard TTL expiry.
+        session.orphanDeadlineAt = null;
+        if (session.orphanTimer != null) {
+          this._clearTimer(session.orphanTimer);
+          session.orphanTimer = null;
+        }
+        this._notifyStatus();
+        continue;
+      }
       const graceMs = clampInt(session.orphanGraceS, DEFAULT_ORPHAN_GRACE_S, 1, 300) * 1000;
       session.orphanDeadlineAt = this._now() + graceMs;
       if (session.orphanTimer != null) {
@@ -1113,6 +1147,33 @@ export class BrandAgentSessionService {
       }, graceMs);
       this._notifyStatus();
     }
+  }
+
+  async detachSession(sessionId, { ttl_s = null } = {}) {
+    const session = this.requireSession(sessionId);
+    session.durable = true;
+    session.connectionId = null;
+    session._unbindEventListener?.();
+    session._unbindEventListener = null;
+    if (session.orphanTimer != null) {
+      this._clearTimer(session.orphanTimer);
+      session.orphanTimer = null;
+    }
+    session.orphanDeadlineAt = null;
+    if (ttl_s != null) {
+      renewSessionExpiry(session, { now: this._now(), ttlS: ttl_s });
+      this.rescheduleSessionExpiry(session);
+    }
+    await this.persistSessionRegistry();
+    this._notifyStatus();
+    return {
+      ok: true,
+      detached: true,
+      session_id: session.id,
+      durable: true,
+      expires_at: session.expiresAt,
+      hard_expires_at: session.hardExpiresAt,
+    };
   }
 
   heartbeatSession(sessionId) {
@@ -1176,23 +1237,38 @@ export class BrandAgentSessionService {
     });
   }
 
-  assertSessionMutable(session, record = null, { allowDuringHandoff = false } = {}) {
+  assertSessionMutable(session, record = null, { allowDuringHandoff = false, allowBatchPending = false } = {}) {
     if (session.paused || session.status === "paused") {
       throw agentError("session_paused", "Agent session is paused");
     }
-    if (!allowDuringHandoff) {
-      if (record?.state === "handoff") {
+    if (record) {
+      if (!allowDuringHandoff && record.state === "handoff") {
         throw agentError("handoff_pending", "Tab is waiting for human handoff", {
           handoff_id: record.handoffId ?? session.handoff?.handoff_id ?? null,
           tab_id: record.id,
         });
       }
-      if (!record && session.handoff && session.status === "handoff") {
-        throw agentError("handoff_pending", "Agent session is waiting for human handoff", {
-          handoff_id: session.handoff?.handoff_id ?? null,
-          tab_id: session.handoff?.tab_id ?? null,
+      if (record.phase === "yielded") {
+        throw agentError("tab_yielded", "Tab yielded to human interaction; wait for return or resume", {
+          tab_id: record.id,
         });
       }
+      if (record.state === "suspended" || record.phase === "suspended" || record.phase === "revoking" || record.ownership === "human") {
+        throw agentError("human_owned", "Tab is currently controlled by the human operator", {
+          tab_id: record.id,
+        });
+      }
+      if (!allowBatchPending && record.batchContinuation) {
+        throw agentError("batch_pending", "A resumable batch continuation is pending on this tab", {
+          tab_id: record.id,
+          batch_id: record.batchContinuation.batchId,
+        });
+      }
+    } else if (!allowDuringHandoff && session.handoff && session.status === "handoff") {
+      throw agentError("handoff_pending", "Agent session is waiting for human handoff", {
+        handoff_id: session.handoff?.handoff_id ?? null,
+        tab_id: session.handoff?.tab_id ?? null,
+      });
     }
     if (session.status !== "active" && !(session.status === "handoff" && (allowDuringHandoff || (record && record.state !== "handoff")))) {
       throw agentError("session_inactive", `Agent session is ${session.status}`);
@@ -1210,7 +1286,7 @@ export class BrandAgentSessionService {
     }
   }
 
-  async withSessionMutation(sessionId, controlLane, operation, tabId = null, { captureTabDelta = false, allowDuringHandoff = false } = {}) {
+  async withSessionMutation(sessionId, controlLane, operation, tabId = null, { captureTabDelta = false, allowDuringHandoff = false, allowBatchPending = false } = {}) {
     const session = this.requireSession(sessionId);
     if (!controlLane && session.restorePromise) {
       await session.restorePromise;
@@ -1219,7 +1295,7 @@ export class BrandAgentSessionService {
     this.touchSession(session);
     const record = tabId != null ? this._tabResolver(session, tabId) : null;
     if (!controlLane) {
-      this.assertSessionMutable(session, record, { allowDuringHandoff });
+      this.assertSessionMutable(session, record, { allowDuringHandoff, allowBatchPending });
     }
     if (controlLane) {
       return Promise.resolve().then(() => operation(session));
@@ -1234,7 +1310,7 @@ export class BrandAgentSessionService {
       if (!leaseOk) {
         throw agentError("lease_revoked", "The action belongs to a released lease");
       }
-      this.assertSessionMutable(session, record, { allowDuringHandoff });
+      this.assertSessionMutable(session, record, { allowDuringHandoff, allowBatchPending });
       const seqBefore = captureTabDelta ? session.events.seq : 0;
       let outcome;
       if (record) {
@@ -1270,10 +1346,10 @@ export class BrandAgentSessionService {
     return result;
   }
 
-  summarizeTab(record) {
-    const base = this.registry.serializeTab(record);
+  summarizeTab(record, { redactHumanOwned = false } = {}) {
+    const base = this.registry.serializeTab(record, { redactHumanOwned });
     base.block_media = Boolean(record.blockMedia);
-    if (record?.lastChallenge) {
+    if (record?.lastChallenge && !(redactHumanOwned && (record.state === "handoff" || record.state === "suspended" || record.ownership === "human"))) {
       return { ...base, challenge: record.lastChallenge };
     }
     return base;
@@ -1281,6 +1357,12 @@ export class BrandAgentSessionService {
 
   sessionStatus(sessionId) {
     const session = this.requireSession(sessionId);
+    const hiddenTabIds = new Set();
+    for (const rec of session.tabs.values()) {
+      if (rec.state === "handoff" || rec.state === "suspended" || rec.ownership === "human") {
+        hiddenTabIds.add(rec.id);
+      }
+    }
     return {
       session_id: session.id,
       status: session.status,
@@ -1288,13 +1370,18 @@ export class BrandAgentSessionService {
       brand_name: session.brandName,
       paused: Boolean(session.paused),
       connected: Boolean(session.connectionId),
+      durable: Boolean(session.durable),
+      input_profile: session.inputProfile ?? "instant",
+      soft_yield: session.softYield ?? "hold",
       orphan_grace_s: session.orphanGraceS ?? DEFAULT_ORPHAN_GRACE_S,
       orphan_deadline_at: session.orphanDeadlineAt ?? null,
       holder: summarizeHolder(session),
       handoff: session.handoff ? { ...session.handoff } : null,
-      tabs: Array.from(session.tabs.values(), record => this.summarizeTab(record)),
-      pending_dialogs: Array.from(session.pendingDialogs?.values?.() ?? [], summarizeDialog),
-      blocked_prompts: [...(session.blockedPrompts ?? [])],
+      tabs: Array.from(session.tabs.values(), record => this.summarizeTab(record, { redactHumanOwned: true })),
+      pending_dialogs: Array.from(session.pendingDialogs?.values?.() ?? [])
+        .filter(d => !hiddenTabIds.has(d.tabId))
+        .map(summarizeDialog),
+      blocked_prompts: (session.blockedPrompts ?? []).filter(p => !hiddenTabIds.has(p?.tab_id)),
       staged_assets: Array.from(session.stagedAssets?.values?.() ?? [], asset => ({
         asset_id: asset.asset_id,
         name: asset.name,
@@ -1414,7 +1501,11 @@ export class BrandAgentSessionService {
       if (!session.tabs.has(record.id)) {
         return;
       }
-      const isHandedOff = record.state === "handoff" || session.handoff?.tab_id === record.id;
+      const isHandedOff =
+        record.state === "handoff" ||
+        record.state === "suspended" ||
+        record.ownership === "human" ||
+        session.handoff?.tab_id === record.id;
       const shouldKeep =
         record.sharedByUser ||
         mode === "all" ||
@@ -1476,16 +1567,10 @@ export class BrandAgentSessionService {
     return this._brandSlotWaiters.wakeAll(String(brandUuid ?? ""), true);
   }
 
-  syncBrandGeoOverride(brandUuid) {
-    let activeGeo = null;
-    for (const s of this.registry.sessions.values()) {
-      if (s.brandUuid === brandUuid && s.status === "active" && s.overrides?.geo) {
-        activeGeo = s.overrides.geo;
-      }
-    }
-    try {
-      this.catalog?.setTransientGeoOverride?.(brandUuid, activeGeo);
-    } catch {}
+  syncBrandGeoOverride(_brandUuid) {
+    // Geolocation overrides are strictly scoped per leased BrowsingContext inside
+    // BrandAgentTabController.applyTabOverrides() so human tabs in the same brand
+    // never inherit an agent session's geolocation override.
   }
 
   _buildRegistryEntries() {
@@ -1495,12 +1580,15 @@ export class BrandAgentSessionService {
       if (this.registry.isTerminalSession(s) || numberOrZero(s.expiresAt) <= now) {
         continue;
       }
-      const tabs = Array.from(s.tabs.values(), t => ({
-        tab_id: t.id,
-        url: effectiveTabUrl(t),
-        viewport: t.viewport,
-        block_media: Boolean(t.blockMedia),
-      }));
+      // Exclude human-shared tabs from agent recovery: SessionStore owns their persistence.
+      const tabs = Array.from(s.tabs.values())
+        .filter(t => !t.sharedByUser && t.provenance !== "human_shared")
+        .map(t => ({
+          tab_id: t.id,
+          url: effectiveTabUrl(t),
+          viewport: t.viewport,
+          block_media: Boolean(t.blockMedia),
+        }));
       // openTab registers the live record before its navigation finishes.
       for (const saved of s._pendingRestoreTabs ?? []) {
         if (!s.tabs.has(saved?.tab_id)) {
@@ -1520,6 +1608,9 @@ export class BrandAgentSessionService {
         expiresAt: s.expiresAt,
         hardExpiresAt: s.hardExpiresAt,
         orphanGraceS: s.orphanGraceS,
+        durable: Boolean(s.durable),
+        inputProfile: s.inputProfile ?? "instant",
+        softYield: s.softYield ?? "hold",
         allowedOrigins: Array.isArray(s.allowedOrigins) ? [...s.allowedOrigins] : [],
         requestedOriginPatterns: Array.isArray(s.requestedOriginPatterns) ? [...s.requestedOriginPatterns] : [],
         requestedNarrowOrigins: Boolean(s.requestedNarrowOrigins),
@@ -1548,7 +1639,9 @@ export class BrandAgentSessionService {
     const payload = new TextEncoder().encode(JSON.stringify({ schema_version: 1, sessions: entries }, null, 2) + "\n");
     try {
       await this.writer.write(filePath, payload, { mode: 0o600, enforceParent0700: false });
-    } catch {}
+    } catch (error) {
+      console.error?.("BrandAgentSessionService: failed to persist session registry", error);
+    }
   }
 
   async loadRecoveredSessions() {

@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.3",
+  "schema_version": "1.4",
   "exit_codes": {
     "2": "usage_or_invalid_params",
     "3": "auth_or_session",
@@ -270,8 +270,88 @@
       "rpc_code": -32000,
       "retryable": true,
       "cli_exit": 7,
-      "hint": "Wait on handoff.wait until the human clicks Return to bot; read-only screenshot/status remain allowed.",
+      "hint": "Wait on handoff.wait until the human clicks Return to bot.",
       "description": "Tab is currently handed off to a human operator."
+    },
+    {
+      "code": "read_blocked_handoff",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "Wait for handoff.wait to resolve with status='returned' before reading screenshots, network, console, or scripts from this tab.",
+      "description": "Diagnostic and visual reads are blocked while a tab is handed off to a human operator."
+    },
+    {
+      "code": "human_owned",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "The tab is controlled by the human operator (for example after pause, takeover, or handoff timeout). Wait for explicit human return.",
+      "description": "Tab is currently owned by the human operator rather than an active agent lease."
+    },
+    {
+      "code": "tab_yielded",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "Human input caused the tab to yield. Wait for return or resume before issuing new actions.",
+      "description": "Tab temporarily yielded control to live human input."
+    },
+    {
+      "code": "auth_phase_active",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 4,
+      "hint": "Complete authentication or navigate away before invoking screenshots, eval, console, or network inspection.",
+      "description": "Diagnostic reads and script evaluation are blocked during a protected credential fill phase."
+    },
+    {
+      "code": "batch_pending",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 5,
+      "hint": "Finish or cancel the pending resumable batch continuation before issuing unrelated mutations on this tab.",
+      "description": "Tab has an in-flight resumable batch continuation awaiting input.batch_continue."
+    },
+    {
+      "code": "vault_locked",
+      "rpc_code": -32000,
+      "retryable": true,
+      "cli_exit": 7,
+      "hint": "Ask the human operator to unlock Firefox Primary Password via handoff.request(reason='primary_password'), then retry once unlocked.",
+      "description": "Firefox Primary Password vault is locked and cannot decrypt or save profile logins without human unlock."
+    },
+    {
+      "code": "profile_passwords_disabled",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Enable allow_profile_passwords on this brand profile in the Brand Editor or via management brand.update.",
+      "description": "Profile password manager access is disabled for this brand profile."
+    },
+    {
+      "code": "credential_ambiguous",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Call credential.list on the target tab and pass an explicit opaque cred handle.",
+      "description": "Multiple saved credentials match this origin and no explicit credential handle was provided."
+    },
+    {
+      "code": "credential_not_found",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 2,
+      "hint": "Call credential.list to inspect available saved logins for this brand and origin.",
+      "description": "No saved brand credential matched the requested handle or origin."
+    },
+    {
+      "code": "geo_override_unavailable_shared_brand",
+      "rpc_code": -32000,
+      "retryable": false,
+      "cli_exit": 4,
+      "hint": "Remove the geo override or use an isolated brand without shared human tabs.",
+      "description": "Per-tab geolocation override cannot be applied cleanly without affecting human tabs."
     },
     {
       "code": "handoff_not_found",

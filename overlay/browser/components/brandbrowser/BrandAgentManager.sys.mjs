@@ -7,8 +7,11 @@ import { BrandAgentNetworkObserver, OBSERVER_TOPICS } from "resource:///modules/
 import { BrandAgentDialogsAndAuth } from "resource:///modules/brandbrowser/agent/BrandAgentDialogsAndAuth.sys.mjs";
 import { BrandAgentCookiePersistence } from "resource:///modules/brandbrowser/agent/BrandAgentCookiePersistence.sys.mjs";
 import { BrandAgentHandoffService } from "resource:///modules/brandbrowser/agent/BrandAgentHandoffService.sys.mjs";
+import { BrandAgentLeaseController } from "resource:///modules/brandbrowser/agent/BrandAgentLeaseController.sys.mjs";
 import { BrandAgentNavigationAndWait } from "resource:///modules/brandbrowser/agent/BrandAgentNavigationAndWait.sys.mjs";
 import { BrandAgentArtifactsAndMedia } from "resource:///modules/brandbrowser/agent/BrandAgentArtifactsAndMedia.sys.mjs";
+import { BrandCredentialService } from "resource:///modules/brandbrowser/agent/BrandCredentialService.sys.mjs";
+import { BrandAgentActivityService } from "resource:///modules/brandbrowser/agent/BrandAgentActivityService.sys.mjs";
 import { BrandAgentSessionService } from "resource:///modules/brandbrowser/agent/BrandAgentSessionService.sys.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import { BrandAgentFileBroker } from "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs";
@@ -60,6 +63,7 @@ const tabController = new BrandAgentTabController({
   windowResolver: resolveTopWindow,
   onTabOpened: tab => BrandAgentManager.registerOpenedPopupTab(tab),
   onTabClosed: tab => BrandAgentManager._noteTabClosed(tab),
+  onAuthNavigation: rec => leaseController.endAuthPhase(rec),
   ...timers,
 });
 const networkObserver = new BrandAgentNetworkObserver({ registry, policyEnforcer, notifyStatus });
@@ -89,8 +93,21 @@ const artifactsService = new BrandAgentArtifactsAndMedia({
   performInput: (s, act, p, g) => navService.performInput(s, act, { ...p, settle: "none" }, g),
   captureScreenshotHook: (s, opts) => BrandAgentManager.capturePageScreenshot(s, opts),
 });
+const leaseController = new BrandAgentLeaseController({
+  registry,
+  policyEnforcer,
+  tabController,
+  networkObserver,
+  fileBroker: BrandAgentFileBroker,
+  resolveDialog: (d, res) => dialogsAndAuth.resolveDialog(d, res),
+  clearSecretNonces: (sid, tid) => navService.clearSecretNoncesForSession(sid, tid),
+  cancelSessionWork: sid => artifactsService.cancelSessionWork(sid),
+  persistSessionRegistry: () => sessionService.persistSessionRegistry(),
+  notifyStatus,
+  ...timers,
+});
 const handoffService = new BrandAgentHandoffService({
-  registry, policyEnforcer, tabController, catalog: BrandCatalog, fileBroker: BrandAgentFileBroker,
+  registry, policyEnforcer, tabController, leaseController, catalog: BrandCatalog, fileBroker: BrandAgentFileBroker,
   stopSession: (s, opts) => sessionService.stopSessionRecord(s, opts),
   getBrandSnapshot: uuid => sessionService.getAgentBrandSnapshot(uuid),
   resolveDialog: (d, res) => dialogsAndAuth.resolveDialog(d, res),
@@ -113,6 +130,14 @@ const sessionService = new BrandAgentSessionService({
   sharedTabsResolver: id => BrandAgentManager._sharedTabsForBrand(id),
   ...timers,
 });
+const credentialService = new BrandCredentialService({
+  registry, policyEnforcer, leaseController, catalog: BrandCatalog,
+  tabResolver: (s, id) => BrandAgentManager._tab(s, id),
+  actorResolver: rec => BrandAgentManager._actorForTab(rec),
+  attachAfterPayload: (s, r, res, p) => navService.attachAfterPayload(s, r, res, p),
+});
+const activityService = new BrandAgentActivityService();
+navService.setCredentialService?.(credentialService);
 
 const touchIfSession = p => {
   if (p?.session_id) {
@@ -127,10 +152,22 @@ const requireMutableControl = p => {
   sessionService.assertSessionMutable(sess, rec);
   return sess;
 };
+const requireLiveSession = p => {
+  const sess = sessionService.requireSession(p?.session_id);
+  sessionService.touchSession(sess);
+  return sess;
+};
+const requireReadableTab = (p, kind) => {
+  const sess = requireLiveSession(p);
+  const rec = registry.getTabRecord(sess, p?.tab_id);
+  leaseController.assertReadable(sess, rec, kind);
+  return { sess, rec };
+};
 const DIRECT_RPC = Object.freeze({
   "brands.list": (_p, m) => sessionService.listAgentBrands(m),
   "session.start": (p, m) => sessionService.startSession(p, m),
   "session.attach": (p, m) => sessionService.attachSession(p, m),
+  "session.detach": p => sessionService.detachSession(p.session_id, p),
   "session.status": p => sessionService.sessionStatus(p.session_id),
   "session.heartbeat": p => sessionService.heartbeatSession(p.session_id),
   "session.renew": p => sessionService.renewSession(p.session_id, p),
@@ -141,15 +178,20 @@ const DIRECT_RPC = Object.freeze({
   "tab.list": p => { touchIfSession(p); return tabController.listTabs(p.session_id, p); },
   "dialog.handle": p => { requireMutableControl(p); return dialogsAndAuth.handleDialog(p); },
   "input.fill_http_auth": p => { requireMutableControl(p); return dialogsAndAuth.fillHttpAuth(p); },
-  "network.log": p => { touchIfSession(p); return networkObserver.networkLog(p); },
-  "network.capture": p => { touchIfSession(p); return networkObserver.networkCapture(p); },
-  "network.body": p => { touchIfSession(p); return networkObserver.networkBody(p); },
-  "console.log": p => { touchIfSession(p); return networkObserver.consoleLog(p); },
+  "network.log": p => { requireReadableTab(p, p?.include_bodies ? "network_body" : "network"); return networkObserver.networkLog(p); },
+  "network.capture": p => { requireReadableTab(p, "network_body"); return networkObserver.networkCapture(p); },
+  "network.body": p => { requireReadableTab(p, "network_body"); return networkObserver.networkBody(p); },
+  "console.log": p => { requireReadableTab(p, "console"); return networkObserver.consoleLog(p); },
   "handoff.status": p => handoffService.handoffStatus(p),
   "handoff.wait": p => handoffService.handoffWait(p),
   "handoff.complete": (p, m) => handoffService.completeHandoff(p, m),
   "brand.policy.add_origin": (p, m) => policyEnforcer.modifyBrandPolicyOrigin("add", p, m),
   "brand.policy.remove_origin": (p, m) => policyEnforcer.modifyBrandPolicyOrigin("remove", p, m),
+  "credential.status": p => credentialService.credentialStatus(requireLiveSession(p)),
+  "credential.list": p => credentialService.credentialList(requireLiveSession(p), p),
+  "bookmarks.list": p => activityService.listBookmarks(requireLiveSession(p), p),
+  "history.search": p => activityService.searchHistory(requireLiveSession(p), p),
+  "downloads.history": p => activityService.downloadsHistory(requireLiveSession(p), p),
 });
 
 function bindDelegates(target, service, entries) {
@@ -193,6 +235,7 @@ export const BrandAgentManager = {
         Services?.obs?.addObserver?.(this, "domwindowopened");
         networkObserver.registerObservers();
         dialogsAndAuth.registerObservers();
+        credentialService.registerObservers();
         if (typeof IOUtils !== "undefined") cookiePersistence.registerObservers();
       }
       for (const win of Services?.wm?.getEnumerator?.("navigator:browser") ?? []) {
@@ -221,6 +264,7 @@ export const BrandAgentManager = {
       try { Services?.obs?.removeObserver?.(this, "domwindowopened"); } catch {}
       networkObserver.unregisterObservers();
       dialogsAndAuth.unregisterObservers();
+      credentialService.unregisterObservers();
       if (typeof IOUtils !== "undefined") cookiePersistence.unregisterObservers();
     }
     try { for (const win of Services?.wm?.getEnumerator?.("navigator:browser") ?? []) this.detachWindow(win); } catch {}
@@ -236,11 +280,12 @@ export const BrandAgentManager = {
   _registerActor() {
     if (this._actorRegistered) return;
     try {
+      // Dormant-until-leased (v1.4): register with NO global DOMWindowCreated or
+      // DOMContentLoaded events so unleased human tabs instantiate 0 child actors.
       ChromeUtils.registerWindowActor(ACTOR_NAME, {
         parent: { esModuleURI: "resource:///modules/brandbrowser/actors/BrandAgentParent.sys.mjs" },
         child: {
           esModuleURI: "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs",
-          events: { DOMWindowCreated: { capture: true }, DOMContentLoaded: { capture: true } },
         },
         allFrames: true, includeChrome: false, matches: ["<all_urls>", "about:blank", "about:srcdoc"],
       });
@@ -260,6 +305,7 @@ export const BrandAgentManager = {
       try { Services?.obs?.removeObserver?.(this, "domwindowopened"); } catch {}
       networkObserver.unregisterObservers();
       dialogsAndAuth.unregisterObservers();
+      credentialService.unregisterObservers();
       if (typeof IOUtils !== "undefined") cookiePersistence.unregisterObservers();
     }
     try { for (const win of Services?.wm?.getEnumerator?.("navigator:browser") ?? []) this.detachWindow(win); } catch {}
@@ -268,6 +314,8 @@ export const BrandAgentManager = {
 
     // Ordered teardown L4 -> L3 -> L2 -> L1 so zero timers or waiters leak.
     await sessionService.shutdown();
+    leaseController.shutdown();
+    credentialService.shutdown();
     handoffService.shutdown();
     navService.shutdown();
     await artifactsService.shutdown();
@@ -312,8 +360,8 @@ export const BrandAgentManager = {
 
     const controlLane = isControlLaneMethod(method) || meta.controlLane === true;
     const observerLane = isObserverLaneMethod(method);
-    const mutate = (op, { control = controlLane, captureTabDelta = false, allowDuringHandoff = false } = {}) =>
-      sessionService.withSessionMutation(params.session_id, control, op, params.tab_id, { captureTabDelta, allowDuringHandoff });
+    const mutate = (op, { control = controlLane, captureTabDelta = false, allowDuringHandoff = false, allowBatchPending = false } = {}) =>
+      sessionService.withSessionMutation(params.session_id, control, op, params.tab_id, { captureTabDelta, allowDuringHandoff, allowBatchPending });
     const persistMutation = async mutation => {
       const result = await mutation;
       await sessionService.persistSessionRegistry();
@@ -325,7 +373,11 @@ export const BrandAgentManager = {
     }
     switch (method) {
       case "tab.open":
-        return mutate(s => persistMutation(tabController.openTab(s, params)));
+        return mutate(async s => {
+          const opened = await persistMutation(tabController.openTab(s, params));
+          const rec = opened?.tab_id ? s.tabs.get(opened.tab_id) : null;
+          return rec ? navService.attachAfterPayload(s, rec, opened, params) : opened;
+        });
       case "tab.claim": {
         const s = sessionService.requireSession(params.session_id);
         sessionService.touchSession(s);
@@ -365,10 +417,35 @@ export const BrandAgentManager = {
         return method === "page.find" ? navService.findElements(s, params) : navService.waitFor(s, params);
       }
       case "page.extract":
-      case "page.fetch": return mutate(s => navService.readPage(s, method, params), { control: false });
-      case "page.screenshot": return mutate(s => this.capturePageScreenshot(s, params), { allowDuringHandoff: true });
-      case "page.save_pdf": return mutate(s => this.savePagePdf(s, params));
-      case "page.evaluate": return mutate(s => navService.evaluatePage(s, params), { captureTabDelta: true });
+      case "page.fetch": return mutate(s => {
+        const rec = this._tab(s, params.tab_id);
+        leaseController.assertReadable(s, rec, method === "page.fetch" ? "network" : "dom");
+        return navService.readPage(s, method, params);
+      }, { control: false });
+      case "page.screenshot": {
+        requireReadableTab(params, "pixels");
+        return mutate(s => {
+          const rec = this._tab(s, params.tab_id);
+          leaseController.assertReadable(s, rec, "pixels");
+          return this.capturePageScreenshot(s, params);
+        });
+      }
+      case "page.save_pdf": {
+        requireReadableTab(params, "pixels");
+        return mutate(s => {
+          const rec = this._tab(s, params.tab_id);
+          leaseController.assertReadable(s, rec, "pixels");
+          return this.savePagePdf(s, params);
+        });
+      }
+      case "page.evaluate": {
+        requireReadableTab(params, "script");
+        return mutate(s => {
+          const rec = this._tab(s, params.tab_id);
+          leaseController.assertReadable(s, rec, "script");
+          return navService.evaluatePage(s, params);
+        }, { captureTabDelta: true });
+      }
       case "downloads.list":
       case "downloads.read": {
         const s = sessionService.requireSession(params.session_id);
@@ -378,8 +455,14 @@ export const BrandAgentManager = {
       case "input.batch":
         params.deadline_ms = Math.min(params.deadline_ms ?? Infinity, Date.now() + (params.timeout_ms ?? 60000));
         return mutate(s => navService.inputBatch(s, params), { control: false, captureTabDelta: true });
+      case "input.batch_continue":
+        return mutate(s => navService.inputBatchContinue(s, params), { control: false, captureTabDelta: true, allowBatchPending: true });
       case "input.inspect_secret_target": return mutate(s => navService.inspectSecretTarget(s, params));
       case "input.fill_secret": return mutate(s => navService.fillSecret(s, params), { captureTabDelta: true });
+      case "credential.fill": return mutate(s => credentialService.credentialFill(s, params), { captureTabDelta: true });
+      case "credential.generate_password": return mutate(s => credentialService.credentialGeneratePassword(s, params), { captureTabDelta: true });
+      case "bookmarks.add": return mutate(s => activityService.addBookmark(s, params));
+      case "bookmarks.remove": return mutate(s => activityService.removeBookmark(s, params));
       case "file.stage": return mutate(s => artifactsService.stageFile(s, params.path));
       case "file.upload": return mutate(s => navService.uploadFiles(s, params), { captureTabDelta: true });
       case "handoff.request": {
@@ -416,36 +499,13 @@ export const BrandAgentManager = {
     else if (event.type === "TabClose") this._noteTabClosed(tab);
   },
 
-  isHandoffReadAuthorized(windowGlobal, context = {}) {
-    const jobOwnerId = numberOrZero(context?.jobOwnerId);
-    if (!windowGlobal || !jobOwnerId) return false;
-    const session = registry.getSessionByJobOwnerId(jobOwnerId);
-    if (!session || !registry.isSessionLive(session)) return false;
-    const found = registry.findTabByBrowsingContext(windowGlobal.browsingContext);
-    if (!found || found.session !== session || found.record?.state !== "handoff") return false;
-    const principal = windowGlobal.documentPrincipal;
-    const spec = windowGlobal.documentURI?.spec ?? "";
-    return Boolean(
-      principal &&
-      !principal.isSystemPrincipal &&
-      !principal.originAttributes?.privateBrowsingId &&
-      numberOrZero(principal.originAttributes?.userContextId) === numberOrZero(session.userContextId) &&
-      /^https?:\/\//iu.test(spec) &&
-      (windowGlobal.browsingContext !== windowGlobal.browsingContext?.top
-        ? policyEnforcer.isSubframeAllowedForTab(session, found.record, spec)
-        : policyEnforcer.isNavigationAllowedForTab(session, found.record, spec)),
-    );
+  isHandoffReadAuthorized() {
+    // Removed in v1.4: agent reads/screenshots are never authorized during human handoff.
+    return false;
   },
 
   isLeaseCurrent(jobOwnerId, leaseEpoch = null, tabId = null) {
-    if (tabId != null || leaseEpoch == null) return registry.isLeaseCurrent(jobOwnerId, leaseEpoch, tabId);
-    if (registry.isLeaseCurrent(jobOwnerId, leaseEpoch)) return true;
-    const session = registry.getSessionByJobOwnerId(jobOwnerId);
-    if (!session || !registry.isSessionLive(session)) return false;
-    const target = numberOrZero(leaseEpoch);
-    return Array.from(session.tabs.values()).some(rec =>
-      numberOrZero(rec.leaseEpoch) === target && registry.isLeaseCurrent(jobOwnerId, target, rec.id),
-    );
+    return registry.isLeaseCurrent(jobOwnerId, leaseEpoch, tabId);
   },
 
   registerOpenedPopupTab(tab, optsOrInfo = null) {
@@ -490,7 +550,7 @@ bindDelegates(BrandAgentManager, registry, [
   "isContextLeased", "sessionForToken", "getLiveOverview", "getTabAgentState", "getTabAgentHolder", ["_tab", "getTabRecord"],
 ]);
 bindDelegates(BrandAgentManager, tabController, [
-  "toggleTabAgentShare", "attachWindow", "detachWindow", "listTabs", "openTab", "_actorForTab",
+  "toggleTabAgentShare", "attachWindow", "detachWindow", "listTabs", "openTab", "_actorForTab", "noteTabDomActivity",
   ["_createTabRecord", "createTabRecord"], ["_applyTabOverrides", "applyTabOverrides"], ["_clearTabOverrides", "clearTabOverrides"],
 ]);
 bindDelegates(BrandAgentManager, navService, [
@@ -507,13 +567,16 @@ bindDelegates(BrandAgentManager, artifactsService, [
   ["_maybeAttachErrorScreenshot", "maybeAttachErrorScreenshot"],
 ]);
 bindDelegates(BrandAgentManager, handoffService, [
-  "pauseBrandAgent", "resumeBrandAgent", "takeOverBrandAgent", "returnBrandAgentHandoff", "stopBrandAgent",
+  "pauseBrandAgent", "resumeBrandAgent", "takeOverBrandAgent", "returnBrandAgentHandoff", "returnTab", "noteHumanInput", "stopBrandAgent",
   "pauseSessionById", "resumeSessionById", "stopSessionById",
+]);
+bindDelegates(BrandAgentManager, leaseController, [
+  "assertReadable", "assertMutable", "enterAuthPhase", "endAuthPhase",
 ]);
 bindDelegates(BrandAgentManager, sessionService, [
   "getHealthSummary", "getSessionSummary", "getAgentBrandSnapshot", "getTabElement", "getTabHolderInfo",
   "stopAllSessions", "bindConnectionToSession", "onConnectionClosed", "listAgentBrands", "startSession",
-  "attachSession", "sessionStatus", "stopSession", "expireSession", "_sharedTabsForBrand",
+  "attachSession", "detachSession", "sessionStatus", "stopSession", "expireSession", "_sharedTabsForBrand",
   ["_stopSession", "stopSessionRecord"],
   ["_sweepStrayAgentTabs", "sweepStrayAgentTabs"], ["_persistSessionRegistry", "persistSessionRegistry"],
   ["_loadRecoveredSessions", "loadRecoveredSessions"], ["_withSessionMutation", "withSessionMutation"],

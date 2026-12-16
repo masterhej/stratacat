@@ -284,6 +284,22 @@ var BrandDialogs = class {
     agentEnabled.checked = brand?.agentAllowed === true;
     const agentEnabledField = this.field("agent-allowed", agentEnabled);
     agentEnabledField.classList.add("brandbrowser-checkbox");
+    const allowProfilePasswords = this.input("checkbox");
+    allowProfilePasswords.name = "allowProfilePasswords";
+    allowProfilePasswords.checked = brand?.allowProfilePasswords === true;
+    const allowProfilePasswordsField = this.field("agent-allow-profile-passwords", allowProfilePasswords);
+    allowProfilePasswordsField.classList.add("brandbrowser-checkbox");
+    const inputProfile = controller.element("select");
+    inputProfile.name = "inputProfile";
+    for (const [val, labelKey] of [
+      ["instant", "agent-input-profile-instant"],
+      ["natural", "agent-input-profile-natural"],
+    ]) {
+      const opt = controller.label(controller.element("option"), labelKey);
+      opt.value = val;
+      inputProfile.append(opt);
+    }
+    inputProfile.value = brand?.inputProfile === "natural" ? "natural" : "instant";
     const allowedOrigins = controller.element("textarea");
     allowedOrigins.name = "allowedOrigins";
     allowedOrigins.value = (brand?.allowedOrigins ?? []).join("\n");
@@ -297,6 +313,8 @@ var BrandDialogs = class {
     });
     const updateAllowedOrigins = () => {
       allowedOrigins.disabled = !agentEnabled.checked;
+      allowProfilePasswords.disabled = !agentEnabled.checked;
+      inputProfile.disabled = !agentEnabled.checked;
       if (allowedOrigins.disabled) {
         originError.hidden = true;
       }
@@ -319,6 +337,8 @@ var BrandDialogs = class {
     }, "brandbrowser-agent-global-link");
     agent.append(
       agentEnabledField,
+      allowProfilePasswordsField,
+      this.field("agent-input-profile", inputProfile),
       this.field("agent-allowed-origins", allowedOrigins),
       originError,
       agentGlobalHint,
@@ -369,6 +389,8 @@ var BrandDialogs = class {
         route: routeValue,
         ...(routeValue.type !== "direct" && { privacy: route.getPrivacy() }),
         agentAllowed: agentEnabled.checked,
+        allowProfilePasswords: allowProfilePasswords.checked,
+        inputProfile: inputProfile.value === "natural" ? "natural" : "instant",
         allowedOrigins: origins,
       };
       // Let the catalog choose the default at save time across all windows.

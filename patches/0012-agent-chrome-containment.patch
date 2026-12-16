@@ -906,16 +906,12 @@ diff --git a/toolkit/mozapps/handling/ContentDispatchChooser.sys.mjs b/toolkit/m
 diff --git a/browser/components/sessionstore/TabState.sys.mjs b/browser/components/sessionstore/TabState.sys.mjs
 --- a/browser/components/sessionstore/TabState.sys.mjs
 +++ b/browser/components/sessionstore/TabState.sys.mjs
-@@ -75,6 +75,14 @@
+@@ -75,6 +75,10 @@
      }
  
      tabData.hidden = tab.hidden;
 +
-+    if (
-+      tab.getAttribute("stratacat-agent-ephemeral") === "1" ||
-+      browser?._brandAgentKeepAlive ||
-+      browser?.browsingContext?.agentJobOwnerId > 0
-+    ) {
++    if (tab.getAttribute("stratacat-agent-ephemeral") === "1") {
 +      tabData.stratacatAgentEphemeral = true;
 +    }
  

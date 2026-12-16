@@ -31,6 +31,7 @@
 0031-sigterm-graceful-shutdown.patch
 0032-backup-service-quiet-docsdir.patch
 0033-quiet-startup-and-extension-errorpages.patch
+0034-login-brand-partition.patch
 
 # --- Upstream Mozilla Security Backports (auto-pruned on ESR bump) ---
 backports/bug2045809-orb-cache-reuse.patch

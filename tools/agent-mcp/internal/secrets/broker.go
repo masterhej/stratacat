@@ -51,6 +51,8 @@ type Config struct {
 // configures STRATACAT_SECRET_COMMAND_ALLOW.
 type AliasEntry struct {
 	Source         string            `json:"source"` // env | file | keepassxc | totp | command
+	Brand          string            `json:"brand,omitempty"`
+	Brands         []string          `json:"brands,omitempty"`
 	AllowedOrigins []string          `json:"allowed_origins"`
 	Env            string            `json:"env,omitempty"`
 	UsernameEnv    string            `json:"username_env,omitempty"`
@@ -138,11 +140,16 @@ func DefaultBroker() *Broker {
 	}
 }
 
-// WithBrandContext returns a copy of the broker that enforces KeePassXC's
-// Stratacat/<brand>/<site> entry layout against the active session brand name,
-// slug, and aliases. Brand enforcement is deliberately opt-in on the broker so
-// legacy direct alias resolution remains compatible, while MCP session calls
-// always enable it.
+// BrandScopedBroker creates a default broker pinned to the active session's brand
+// identifiers. Both MCP and CLI MUST construct secret brokers through this helper
+// so brand-partitioning rules are identical across surfaces.
+func BrandScopedBroker(brands ...string) *Broker {
+	return DefaultBroker().WithBrandContext(brands...)
+}
+
+// WithBrandContext returns a copy of the broker that enforces brand isolation
+// across KeePassXC entries, brand-prefixed aliases (<brand>/<site>), explicit
+// alias brand filters, and generated vault keys.
 func (b *Broker) WithBrandContext(brands ...string) *Broker {
 	if b == nil {
 		b = DefaultBroker()
@@ -360,6 +367,9 @@ func (b *Broker) Resolve(ctx context.Context, alias, field, targetOrigin string)
 	entry, ok := cfg.Aliases[alias]
 	if !ok {
 		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("unknown secret_ref alias %q", alias)}
+	}
+	if err := b.validateAliasBrand(alias, entry); err != nil {
+		return "", err
 	}
 	// CRITICAL (#12): verify targetOrigin against allowed_origins BEFORE touching
 	// env vars, files, commands, or KeePassXC so mismatched origins never trigger
@@ -1025,6 +1035,44 @@ func (b *Broker) resolveKeePassXC(ctx context.Context, entry AliasEntry, field s
 		return "", &Error{Code: "secret_not_found", Message: fmt.Sprintf("keepassxc entry returned empty %q", field)}
 	}
 	return val, nil
+}
+
+func (b *Broker) validateAliasBrand(alias string, entry AliasEntry) error {
+	if !b.brandScopeRequired {
+		return nil
+	}
+	explicitBrands := make([]string, 0, 1+len(entry.Brands))
+	if strings.TrimSpace(entry.Brand) != "" {
+		explicitBrands = append(explicitBrands, strings.TrimSpace(entry.Brand))
+	}
+	for _, br := range entry.Brands {
+		if trimmed := strings.TrimSpace(br); trimmed != "" {
+			explicitBrands = append(explicitBrands, trimmed)
+		}
+	}
+	if len(explicitBrands) > 0 {
+		for _, allowed := range explicitBrands {
+			if allowed == "*" {
+				return nil
+			}
+		}
+		if len(b.brandContext) == 0 {
+			return &Error{Code: "secret_source_denied", Message: "active session brand is unknown; refusing brand-scoped secret alias"}
+		}
+		for _, allowed := range explicitBrands {
+			if brandScopeMatches(allowed, b.brandContext) {
+				return nil
+			}
+		}
+		return &Error{Code: "secret_source_denied", Message: fmt.Sprintf("secret alias %q is not permitted for the active brand", alias)}
+	}
+	if slash := strings.IndexByte(alias, '/'); slash > 0 && len(b.brandContext) > 0 {
+		prefix := strings.TrimSpace(alias[:slash])
+		if prefix != "" && !strings.EqualFold(prefix, "shared") && !brandScopeMatches(prefix, b.brandContext) {
+			return &Error{Code: "secret_source_denied", Message: fmt.Sprintf("secret alias %q belongs to a different brand", alias)}
+		}
+	}
+	return nil
 }
 
 func (b *Broker) validateKeePassXCEntry(entryPath string) error {

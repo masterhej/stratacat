@@ -47,7 +47,11 @@ const SECRET_METHODS = new Set([
   "input.fill_secret",
   "input.inspect_secret_target",
   "input.fill_http_auth",
+  "input.batch_continue",
+  "credential.fill",
+  "credential.generate_password",
 ]);
+const SECRET_BATCH_ACTIONS = new Set(["fill_secret", "fill_credential", "generate_password"]);
 const BEFORE_SHOT_METHODS = new Set([
   "tab.navigate",
   "input.click",
@@ -300,7 +304,18 @@ export class BrandAgentArtifactsAndMedia {
     filename = null,
   } = {}) {
     const record = this._tab(session, tab_id);
-    const inHandoff = record.state === "handoff";
+    if (record.state === "handoff" || record.phase === "handoff") {
+      throw agentError("read_blocked_handoff", "Agent screenshots are blocked while tab is handed off to a human", {
+        tab_id: record.id,
+        handoff_id: record.handoffId ?? null,
+      });
+    }
+    if (record.state === "suspended" || record.phase === "suspended" || record.ownership === "human") {
+      throw agentError("human_owned", "Tab is currently controlled by the human operator", { tab_id: record.id });
+    }
+    if (record.authPhase) {
+      throw agentError("auth_phase_active", "Agent screenshots are blocked during protected credential entry", { tab_id: record.id });
+    }
     const global = record.browser?.browsingContext?.currentWindowGlobal;
     if (!global?.drawSnapshot) {
       throw agentError("screenshot_unavailable", "drawSnapshot is unavailable for this tab");
@@ -309,17 +324,8 @@ export class BrandAgentArtifactsAndMedia {
       if (record.browser.browsingContext?.currentWindowGlobal !== global) {
         return false;
       }
-      if (inHandoff) {
-        const principal = global.documentPrincipal;
-        const spec = global.documentURI?.spec ?? "";
-        return Boolean(
-          principal &&
-          !principal.isSystemPrincipal &&
-          !principal.originAttributes?.privateBrowsingId &&
-          numberOrZero(principal.originAttributes?.userContextId) === numberOrZero(session.userContextId) &&
-          /^https?:\/\//iu.test(spec) &&
-          isSubframeAllowed(spec, this.policyEnforcer.policyForTab(session, record)),
-        );
+      if (record.state !== "active" || record.authPhase || (record.ownership ?? "agent") !== "agent") {
+        return false;
       }
       return numberOrZero(global.browsingContext?.agentJobOwnerId) === numberOrZero(session.jobOwnerId) &&
         this._isWindowAuthorized(global);
@@ -328,7 +334,6 @@ export class BrandAgentArtifactsAndMedia {
       throw agentError("origin_not_allowed", "The tab document is outside this lease");
     }
 
-    // Allow element-crop screenshots (ref) during handoff without mutating human scroll.
     const actor = this._actorForTab(record);
     let annotations = [];
     let crop = null;
@@ -338,17 +343,17 @@ export class BrandAgentArtifactsAndMedia {
 
     if (ref) {
       const inspected = await actor?.inspectRef?.(
-        { ref, scrollIntoView: !inHandoff },
-        { ...this._actorContext(session, record), snapshotGen: record.snapshotGen, allowHandoffRead: inHandoff },
+        { ref, scrollIntoView: true },
+        { ...this._actorContext(session, record), snapshotGen: record.snapshotGen },
       );
       if (inspected?.outcome !== "ready" || !inspected.box) {
         return { outcome: inspected?.outcome ?? "stale_ref" };
       }
       crop = inspected.box;
-      if (annotate && !inHandoff && inspected.interactive) {
+      if (annotate && inspected.interactive) {
         annotations.push({ ref, box: crop });
       }
-    } else if (!inHandoff) {
+    } else {
       if (full_page && actor?.scrollDimensions) {
         const dims = await actor.scrollDimensions(this._actorContext(session, record));
         if (dims?.outcome === "ready" && dims.width > 0 && dims.height > 0) {
@@ -1256,6 +1261,10 @@ export class BrandAgentArtifactsAndMedia {
     if (!session?.trace || !params?.tab_id || !session.tabs?.has?.(String(params.tab_id))) {
       return null;
     }
+    const rec = session.tabs.get(String(params.tab_id));
+    if (!rec || rec.state !== "active" || rec.authPhase || (rec.ownership ?? "agent") !== "agent") {
+      return null;
+    }
     const safeMethod = String(method ?? "act").replace(/[^a-zA-Z0-9_-]/gu, "_");
     const filename = `traces/before-${this._now()}-${++this._traceShotSeq}-${safeMethod}.jpg`;
     const capture = this._captureScreenshotHook ?? ((s, opts) => this.capturePageScreenshot(s, opts));
@@ -1275,6 +1284,10 @@ export class BrandAgentArtifactsAndMedia {
 
   async maybeAttachErrorScreenshot(session, method, params) {
     if (!params?.tab_id || !session?.tabs?.has?.(String(params.tab_id))) {
+      return null;
+    }
+    const rec = session.tabs.get(String(params.tab_id));
+    if (!rec || rec.state !== "active" || rec.authPhase || (rec.ownership ?? "agent") !== "agent") {
       return null;
     }
     const safeMethod = String(method ?? "err").replace(/[^a-zA-Z0-9_-]/gu, "_");
@@ -1406,7 +1419,9 @@ export class BrandAgentArtifactsAndMedia {
 
   async runWithTrace(method, params, executeFn, { errorScreenshotHook = null } = {}) {
     const startedAt = this._now();
-    const isSecretMethod = SECRET_METHODS.has(method);
+    const isSecretMethod = SECRET_METHODS.has(method) ||
+      (method === "input.batch" && Array.isArray(params?.actions) &&
+        params.actions.some(step => SECRET_BATCH_ACTIONS.has(String(step?.action ?? ""))));
     const errShotFn = errorScreenshotHook ?? ((s, m, p) => this.maybeAttachErrorScreenshot(s, m, p));
     const preSession = params?.session_id ? this.registry.getSession(params.session_id) : null;
     let beforeShot = null;

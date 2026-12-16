@@ -229,6 +229,10 @@ brandbrowser-fail-closed = Fail-closed kill switch
 
 brandbrowser-agent-section = AI Agent
 brandbrowser-agent-allowed = Allow local AI agent access
+brandbrowser-agent-allow-profile-passwords = Allow AI agent to use saved passwords for this profile
+brandbrowser-agent-input-profile = Agent input cadence
+brandbrowser-agent-input-profile-instant = Instant (default)
+brandbrowser-agent-input-profile-natural = Natural
 brandbrowser-agent-allowed-origins = Allowed origins (one per line, optional; use * for any site)
 brandbrowser-agent-global-hint = Local AI agents also require enabling the global runtime in Settings > Tabs and browsing (or launching with --agent).
 brandbrowser-agent-open-global-settings = Open Global Agent Settings

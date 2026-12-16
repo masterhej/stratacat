@@ -8,7 +8,7 @@
       "auth_tier": "session",
       "session": true,
       "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-      "description": "Capture an accessibility and interactive DOM snapshot with stable WeakMap refs, optional incremental diffs, viewport filtering, and byte budgets. Prefer extract for reading prose; use compact format and max_nodes to minimize tokens.",
+      "description": "Capture DOM/accessibility snapshot with stable refs (compact, max_nodes); prefer extract for reading prose.",
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "scope_ref": { "type": "string", "description": "Optional element ref to restrict snapshot traversal to a subtree.", "examples": ["@e3"] },
@@ -59,12 +59,22 @@
         "scope_ref": { "type": "string", "description": "Optional element ref to restrict observation to a subtree.", "examples": ["@e3"] },
         "max_actions": { "type": "integer", "default": 25, "minimum": 1, "maximum": 100, "description": "Maximum number of top actionable controls to return (1 to 100)." },
         "max_bytes": { "type": "integer", "default": 8192, "minimum": 256, "description": "Maximum UTF-8 byte budget for the serialized observation." },
-        "include_images": { "type": "boolean", "default": true, "description": "Include metadata for non-decorative preview images without exposing raw signed URLs or query strings." }
+        "include_images": { "type": "boolean", "default": true, "description": "Include metadata for non-decorative preview images without exposing raw signed URLs or query strings." },
+        "since_rev": { "type": "string", "description": "Return a compact delta or unchanged marker relative to a previous observation rev token." },
+        "format": { "type": "string", "enum": ["full", "compact"], "default": "full", "description": "Observation formatting verbosity: 'full' (default) or 'compact'." }
       },
       "required": ["tab_id"],
       "outputSchema": {
         "type": "object",
         "properties": {
+          "rev": { "type": "string" },
+          "base_rev": { "type": "string" },
+          "unchanged": { "type": "boolean" },
+          "reset": { "type": "boolean" },
+          "full": { "type": "boolean" },
+          "added": { "type": "array", "items": { "type": "object" } },
+          "updated": { "type": "array", "items": { "type": "object" } },
+          "removed": { "type": "array", "items": { "type": "string" } },
           "url": { "type": "string" },
           "title": { "type": "string" },
           "ready_state": { "type": "string" },
@@ -83,7 +93,7 @@
             }
           },
           "needs_human": { "type": "boolean" },
-          "human_reason": { "type": "string", "enum": ["captcha", "2fa_sms", "2fa_app", "passkey", "login", "payment"] },
+          "human_reason": { "type": "string", "enum": ["captcha", "2fa_sms", "2fa_app", "passkey", "login", "payment", "primary_password"] },
           "challenge": { "type": "object" },
           "blockers": {
             "type": "array",

@@ -8,7 +8,15 @@ const SENSITIVE_KEY_RE = new RegExp(
   `(?:${CONTRACT_SENSITIVE_KEY_SUBSTRINGS.map(s => s.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|")}|^pass$|^username$|^user$)`,
   "iu",
 );
-const REDACTED_FILL_METHODS = new Set(["input.fill", "input.insert_text", "input.fill_secret", "input.fill_http_auth"]);
+const REDACTED_FILL_METHODS = new Set([
+  "input.fill",
+  "input.insert_text",
+  "input.fill_secret",
+  "input.fill_http_auth",
+  "input.batch_continue",
+  "credential.fill",
+  "credential.generate_password",
+]);
 
 /**
  * Constant-time UTF-8 string comparison. Avoids early-exit length or byte leaks.

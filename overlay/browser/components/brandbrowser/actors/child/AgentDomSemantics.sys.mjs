@@ -576,9 +576,33 @@ export function inputValue(element) {
   return "value" in element ? String(element.value ?? "") : (element.textContent ?? "");
 }
 
+const brokerFilledElements = new WeakSet();
+
+export function markBrokerFilled(element) {
+  if (element && typeof element === "object") {
+    try {
+      brokerFilledElements.add(element);
+    } catch {}
+  }
+}
+
+export function isBrokerFilled(element) {
+  if (!element || typeof element !== "object") {
+    return false;
+  }
+  try {
+    return brokerFilledElements.has(element);
+  } catch {
+    return false;
+  }
+}
+
 export function sensitiveKindFor(element) {
   if (!element || element.nodeType !== 1) {
     return null;
+  }
+  if (isBrokerFilled(element)) {
+    return "password";
   }
   const tag = element.localName?.toLowerCase() ?? "";
   if (tag !== "input" && tag !== "textarea" && !element.isContentEditable) {

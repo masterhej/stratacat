@@ -1,6 +1,53 @@
 # Stratacat Agent RPC & MCP Tool Reference
 
-> Generated from `schemas/v1/methods/*.json` (protocol `1.3`, Stratacat `1.3.0`). Do not edit manually.
+> Generated from `schemas/v1/methods/*.json` (protocol `1.4`, Stratacat `1.3.0`). Do not edit manually.
+
+## Domain: `activity`
+
+### `bookmarks.list` (MCP: `bookmarks_list`)
+
+- **Auth tier:** `session` | **Lane:** `observer` | **Session required:** `true`
+- **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
+- **Description:** List bookmarks belonging strictly to the session's brand profile.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `query` | string | no |  | Optional case-insensitive substring filter across title and URL. |
+| `limit` | integer | no | `50` | Maximum number of bookmarks to return (1 to 200). |
+| `cursor` | integer | no | `0` | Offset cursor for paging bookmarks. |
+
+### `bookmarks.add` (MCP: `bookmarks_add`)
+
+- **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
+- **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
+- **Description:** Add a bookmark inside the session's brand bookmark folder.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `url` | string | yes |  | HTTP(S) URL to bookmark. |
+| `title` | string | no |  | Optional bookmark title. |
+
+### `bookmarks.remove` (MCP: `bookmarks_remove`)
+
+- **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
+- **Hints:** readOnly=`false`, destructive=`true`, idempotent=`true`
+- **Description:** Remove a bookmark by GUID after verifying it belongs strictly to the session's brand folder.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `id` | string | yes |  | Bookmark GUID from bookmarks_list. |
+
+### `history.search` (MCP: `history_search`)
+
+- **Auth tier:** `session` | **Lane:** `observer` | **Session required:** `true`
+- **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
+- **Description:** Search sanitized browsing history scoped strictly to the session's brand profile.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `query` | string | no |  | Optional case-insensitive substring filter across title and URL. |
+| `limit` | integer | no | `50` | Maximum number of history entries to return (1 to 200). |
+| `cursor` | integer | no | `0` | Offset cursor for paging history results. |
 
 ## Domain: `audit`
 
@@ -198,6 +245,59 @@
 | --- | --- | :---: | --- | --- |
 | `path` | string | yes |  | Source catalog backup file path. |
 
+## Domain: `credentials`
+
+### `credential.status` (MCP: `credential_status`)
+
+- **Auth tier:** `session` | **Lane:** `observer` | **Session required:** `true`
+- **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
+- **Description:** Report whether profile password access is enabled on the session brand and whether Firefox Primary Password is unset, unlocked, or locked.
+
+### `credential.list` (MCP: `credential_list`)
+
+- **Auth tier:** `session` | **Lane:** `observer` | **Session required:** `true`
+- **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
+- **Description:** List opaque per-session handles and usernames for brand-scoped Firefox Password Manager logins matching the active tab origin (never returns passwords or raw GUIDs).
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `tab_id` | string | yes |  | Target tab identifier whose verified parent origin scopes the lookup. |
+
+### `credential.fill` (MCP: `credential_fill`)
+
+- **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
+- **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
+- **Description:** Blindly fill a brand-scoped Firefox Password Manager credential into a verified password input inside a protected auth phase (plaintext never leaves Gecko).
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `tab_id` | string | yes |  | Target tab identifier. |
+| `cred` | string | no |  | Opaque credential handle from credential_list (optional when exactly one login matches the tab origin). |
+| `username_ref` | string | no |  | Optional username input element ref to fill alongside the password. |
+| `password_ref` | string | yes |  | Target password input element ref. |
+| `submit` | boolean | no | `false` | Press Enter after filling to submit the login form. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-fill change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-fill observation data (256 to 16384). |
+
+### `credential.generate_password` (MCP: `credential_generate_password`)
+
+- **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
+- **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
+- **Description:** Generate a strong password inside Firefox, save it durably in the brand's partitioned Firefox Password Manager before filling, and fill password and optional confirm inputs blindly.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `tab_id` | string | yes |  | Target tab identifier. |
+| `password_ref` | string | yes |  | Target password input element ref. |
+| `confirm_ref` | string | no |  | Optional confirm-password input ref. |
+| `username_ref` | string | no |  | Optional username input ref whose current value is saved alongside the generated password. |
+| `username` | string | no |  | Optional explicit username/email to associate with the saved brand login. |
+| `request_id` | string | yes |  | Idempotency key so retries reuse the same newly generated password for this signup flow. |
+| `length` | integer | no | `20` | Generated password length (12 to 64). |
+| `submit` | boolean | no | `false` | Press Enter after filling to submit the signup form. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-fill change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-fill observation data (256 to 16384). |
+
 ## Domain: `dialog`
 
 ### `dialog.handle` (MCP: `handle_dialog`)
@@ -241,6 +341,8 @@
 | `drop` | boolean | no | `false` | Synthesize a DataTransfer drag-and-drop sequence on non-input dropzones. |
 | `settle` | string (`auto`, `none`) | no | `"auto"` | Post-upload settling mode: observe brief page effects automatically or return immediately. |
 | `settle_ms` | integer | no |  | Maximum post-upload settling time in milliseconds (0 to 5000). |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-upload change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-upload observation data (256 to 16384). |
 
 ### `downloads.list` (MCP: `downloads_list`)
 
@@ -264,6 +366,17 @@
 | `max_bytes` | integer | no | `65536` | Maximum bytes to read (capped at 524288). |
 | `cursor` | integer | no | `0` | Byte offset cursor for paging truncated downloads. |
 
+### `downloads.history` (MCP: `downloads_history`)
+
+- **Auth tier:** `session` | **Lane:** `observer` | **Session required:** `true`
+- **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
+- **Description:** List recent brand-scoped download metadata from the brand activity store (read-only metadata; use downloads_read for confined session download bytes).
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `limit` | integer | no | `50` | Maximum number of download records to return (1 to 200). |
+| `cursor` | integer | no | `0` | Offset cursor for paging download history. |
+
 ## Domain: `handoff`
 
 ### `handoff.request` (MCP: `request_human_handoff`)
@@ -275,7 +388,7 @@
 | Parameter | Type | Required | Default | Description |
 | --- | --- | :---: | --- | --- |
 | `tab_id` | string | yes |  | Target tab identifier. |
-| `reason` | string (`captcha`, `2fa_sms`, `2fa_app`, `passkey`, `login`, `payment`, `review`, `other`) | yes | `"other"` | Intervention reason category. |
+| `reason` | string (`captcha`, `2fa_sms`, `2fa_app`, `passkey`, `login`, `payment`, `primary_password`, `review`, `other`) | yes | `"other"` | Intervention reason category. |
 | `message` | string | no |  | Optional concise instructions displayed to the human operator. |
 | `notify` | array | no |  | Notification channels to fire when requesting handoff. |
 | `wait` | boolean | no | `false` | Legacy blocking wait flag; prefer non-blocking request_handoff followed by handoff_wait. |
@@ -334,6 +447,8 @@
 | `modifiers` | array | no |  | Keyboard modifier keys held during click. |
 | `settle` | string (`auto`, `none`) | no | `"auto"` | Post-action settling mode: observe brief page effects automatically or return immediately. |
 | `settle_ms` | integer | no |  | Maximum post-action settling time in milliseconds (0 to 5000). |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-action change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384). |
 
 ### `input.hover` (MCP: `hover`)
 
@@ -349,6 +464,8 @@
 | `y` | number | no |  | Viewport Y coordinate in CSS pixels. |
 | `steps` | integer | no | `1` | Optional intermediate pointer move steps. |
 | `modifiers` | array | no |  | Keyboard modifier keys held during hover. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-action change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384). |
 
 ### `input.drag` (MCP: `drag`)
 
@@ -368,6 +485,8 @@
 | `steps` | integer | no | `8` | Intermediate pointer move steps. |
 | `button` | string (`left`, `middle`, `right`, `back`, `forward`) | no | `"left"` | Mouse button held during drag. |
 | `modifiers` | array | no |  | Keyboard modifier keys held during drag. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-action change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384). |
 
 ### `input.scroll` (MCP: `scroll`)
 
@@ -384,6 +503,8 @@
 | `delta_x` | number | no | `0` | Horizontal scroll delta in pixels. |
 | `delta_y` | number | no | `400` | Vertical scroll delta in pixels. |
 | `modifiers` | array | no |  | Keyboard modifier keys held during scroll. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-action change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384). |
 
 ### `input.fill` (MCP: `fill`)
 
@@ -400,6 +521,8 @@
 | `mode` | string (`auto`, `composition`, `type`, `setter`) | no | `"auto"` | Input dispatch strategy: 'type' emits per-key keydown/keyup events; 'setter' handles date/time/color/range. |
 | `delay_ms` | integer | no | `0` | Delay between keystrokes in milliseconds when mode='type'. |
 | `press_sequentially` | boolean | no | `false` | Alias enabling per-keystroke typing events. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-action change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384). |
 
 ### `input.insert_text` (MCP: `insert_text`)
 
@@ -412,6 +535,8 @@
 | `tab_id` | string | yes |  | Target tab identifier. |
 | `ref` | string | no |  | Optional target element ref. |
 | `text` | string | yes |  | Text to insert. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-action change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384). |
 
 ### `input.press_key` (MCP: `press_key`)
 
@@ -427,6 +552,8 @@
 | `modifiers` | array | no |  | Optional modifier keys held during press. |
 | `settle` | string (`auto`, `none`) | no | `"auto"` | Post-action settling mode: observe brief page effects automatically or return immediately. |
 | `settle_ms` | integer | no |  | Maximum post-action settling time in milliseconds (0 to 5000). |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-action change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384). |
 
 ### `input.select_option` (MCP: `select_option`)
 
@@ -444,6 +571,8 @@
 | `values` | array | no |  | Multiple option values for multi-select elements. |
 | `settle` | string (`auto`, `none`) | no | `"auto"` | Post-action settling mode: observe brief page effects automatically or return immediately. |
 | `settle_ms` | integer | no |  | Maximum post-action settling time in milliseconds (0 to 5000). |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-action change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384). |
 
 ### `input.batch` (MCP: `batch_actions`)
 
@@ -460,7 +589,27 @@
 | `interactive_only` | boolean | no | `true` | Filter post-batch snapshot to interactive controls. |
 | `settle` | string (`auto`, `none`) | no | `"auto"` | Post-batch settling mode: observe brief page effects automatically or return immediately. |
 | `settle_ms` | integer | no |  | Maximum post-batch settling time in milliseconds (0 to 5000). |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-batch change summary or page observation. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-batch observation data (256 to 16384). |
+| `until` | object | no |  | Optional bounded postcondition evaluated after the final step completes. |
+| `verbose` | boolean | no | `false` | Include full per-step result payloads even when every step succeeds. |
 | `timeout_ms` | integer | no | `60000` | Overall batch deadline in milliseconds (max 120000). |
+
+### `input.batch_continue` (RPC only)
+
+- **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
+- **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
+- **Description:** Internal continuation for resumable external fill_secret steps inside input.batch.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `tab_id` | string | yes |  | Target tab identifier. |
+| `batch_id` | string | yes |  | Pending batch identifier. |
+| `step_index` | integer | no |  | Zero-based step index being continued. |
+| `slot` | string | no |  | Batch-local secret slot identifier. |
+| `target_nonce` | string | no |  | Single-use target binding nonce from the batch continuation. |
+| `expected_origin` | string | no |  | Verified origin asserted by the Go broker before secret resolution. |
+| `cancel` | boolean | no | `false` | Abort and clear the pending batch continuation. |
 
 ### `input.inspect_secret_target` (RPC only)
 
@@ -564,7 +713,7 @@
 
 - **Auth tier:** `session` | **Lane:** `mutation` | **Session required:** `true`
 - **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
-- **Description:** Capture an accessibility and interactive DOM snapshot with stable WeakMap refs, optional incremental diffs, viewport filtering, and byte budgets. Prefer extract for reading prose; use compact format and max_nodes to minimize tokens.
+- **Description:** Capture DOM/accessibility snapshot with stable refs (compact, max_nodes); prefer extract for reading prose.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | :---: | --- | --- |
@@ -594,6 +743,8 @@
 | `max_actions` | integer | no | `25` | Maximum number of top actionable controls to return (1 to 100). |
 | `max_bytes` | integer | no | `8192` | Maximum UTF-8 byte budget for the serialized observation. |
 | `include_images` | boolean | no | `true` | Include metadata for non-decorative preview images without exposing raw signed URLs or query strings. |
+| `since_rev` | string | no |  | Return a compact delta or unchanged marker relative to a previous observation rev token. |
+| `format` | string (`full`, `compact`) | no | `"full"` | Observation formatting verbosity: 'full' (default) or 'compact'. |
 
 ### `page.find` (MCP: `find`)
 
@@ -788,6 +939,9 @@
 | `user_agent` | string | no |  | Optional User-Agent string override for this session. |
 | `trace` | boolean | no | `false` | Record action trace, compact snapshots, and error screenshots to download_root/traces/<session>.zip. |
 | `on_error_screenshot` | boolean | no | `false` | Attach a compact JPEG screenshot path whenever an action fails. |
+| `durable` | boolean | no | `false` | Keep session alive across socket disconnects until idle or hard TTL expiry. |
+| `input_profile` | string (`instant`, `natural`) | no | `"instant"` | Input dispatch cadence profile: 'instant' (default) or opt-in 'natural' cadence. |
+| `soft_yield` | string (`hold`, `auto`, `off`) | no | `"hold"` | Behavior when live human input occurs in an agent tab: 'hold' until explicit return (default), 'auto' brief yield, or 'off'. |
 
 ### `session.attach` (MCP: `session_attach`)
 
@@ -799,6 +953,16 @@
 | --- | --- | :---: | --- | --- |
 | `session_id` | string | yes |  | Existing session identifier to reattach. |
 | `session_token` | string | yes |  | Per-session bearer token originally issued by session.start. |
+
+### `session.detach` (MCP: `session_detach`)
+
+- **Auth tier:** `session` | **Lane:** `control` | **Session required:** `true`
+- **Hints:** readOnly=`false`, destructive=`false`, idempotent=`true`
+- **Description:** Mark the current session durable and detach the socket cleanly without closing tabs so a later client can reattach.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `ttl_s` | integer | no |  | Optional idle TTL in seconds to apply while detached (capped by hard_expires_at). |
 
 ### `session.status` (MCP: `session_status`)
 
@@ -871,6 +1035,8 @@
 | `block_media` | boolean | no | `false` | Block images and media loads on this tab to save bandwidth. |
 | `wait_until` | string (`none`, `commit`, `domcontentloaded`, `load`, `networkidle`) | no | `"load"` | Load lifecycle state to await before returning. |
 | `timeout_ms` | integer | no | `30000` | Maximum milliseconds to wait for wait_until. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-navigation change summary or page observation in the same round-trip. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-navigation observation data (256 to 16384). |
 
 ### `tab.list` (MCP: `list_tabs`)
 
@@ -929,6 +1095,8 @@
 | `wait_until` | string (`none`, `commit`, `domcontentloaded`, `load`, `networkidle`) | no | `"load"` | Load lifecycle state to wait for before returning. |
 | `timeout_ms` | integer | no | `30000` | Maximum milliseconds to wait for navigation completion. |
 | `beforeunload` | string (`accept`, `report`) | no |  | Override beforeunload dialog handling for this navigation. |
+| `after` | string (`none`, `changes`, `observe`) | no | `"none"` | Optionally attach a compact post-navigation change summary or page observation in the same round-trip. |
+| `after_max_bytes` | integer | no | `2048` | Maximum UTF-8 byte budget for attached post-navigation observation data (256 to 16384). |
 
 ### `brand.lock` (MCP: `brand_lock`)
 

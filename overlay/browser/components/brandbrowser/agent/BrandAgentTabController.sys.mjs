@@ -85,6 +85,7 @@ export class BrandAgentTabController {
     windowEnumerator = null,
     onTabOpened = null,
     onTabClosed = null,
+    onAuthNavigation = null,
     now = () => Date.now(),
     setTimer = (fn, ms) => setTimeout(fn, ms),
     clearTimer = id => clearTimeout(id),
@@ -97,6 +98,7 @@ export class BrandAgentTabController {
     this._windowEnumerator = typeof windowEnumerator === "function" ? windowEnumerator : null;
     this._onTabOpened = typeof onTabOpened === "function" ? onTabOpened : null;
     this._onTabClosed = typeof onTabClosed === "function" ? onTabClosed : null;
+    this._onAuthNavigation = typeof onAuthNavigation === "function" ? onAuthNavigation : null;
     this._now = now;
     this._setTimer = setTimer;
     this._clearTimer = clearTimer;
@@ -228,12 +230,21 @@ export class BrandAgentTabController {
       openerTabId,
       popup,
       state: "active",
+      ownership: "agent",
+      phase: "active",
+      provenance: sharedByUser ? "human_shared" : "agent_ephemeral",
+      captureEpoch: 1,
+      authPhase: null,
+      observationCache: null,
+      pausedFromAgent: false,
+      batchContinuation: null,
       actionQueue: new TabActionQueue(),
       activeObservers: new Set(),
       network: new TabNetworkRing(),
       console: new TabConsoleRing(),
       dialogWaiters: new Set(),
       promptBlockedWaiters: new Set(),
+      domActivityWaiters: new Set(),
       suspendedAction: null,
       activeNavigation: null,
       beforeUnloadOverride: null,
@@ -266,6 +277,12 @@ export class BrandAgentTabController {
           }
           const spec = location?.spec ?? browser.currentURI?.spec ?? "";
           record.url = spec || record.url;
+          const sameDocFlag = typeof Ci !== "undefined" ? (Ci.nsIWebProgressListener?.LOCATION_CHANGE_SAME_DOCUMENT ?? 1) : 1;
+          if (record.authPhase && !(flags & sameDocFlag)) {
+            this._onAuthNavigation?.(record);
+          }
+          this._notifyDomActivity(record, { kind: "location", url: record.url });
+          this._activateLeasedActor(record);
           const challenge = record.pendingAuthChallenge;
           if (challenge && spec && spec !== "about:blank") {
             // Gecko can commit the challenged response's own HTML body; Fission
@@ -294,7 +311,7 @@ export class BrandAgentTabController {
           }
           tracker.noteCommit(spec);
         },
-        onStateChange(webProgress, request, stateFlags, status) {
+        onStateChange: (webProgress, request, stateFlags, status) => {
           if (!webProgress?.isTopLevel) {
             return;
           }
@@ -331,6 +348,7 @@ export class BrandAgentTabController {
               if (!(tracker?.requestedUrl && tracker.requestedUrl !== "about:blank" && currentUrl === "about:blank")) {
                 record.url = currentUrl || record.url;
                 tracker?.noteDomContentLoaded(currentUrl, currentTitle);
+                this._notifyDomActivity(record, { kind: "domcontentloaded", url: record.url });
               }
             }
             return;
@@ -368,6 +386,7 @@ export class BrandAgentTabController {
           }
           record.url = currentUrl || record.url;
           tracker?.noteLoad(currentUrl, currentTitle);
+          this._notifyDomActivity(record, { kind: "load", url: record.url });
         },
         onProgressChange() {},
         onStatusChange() {},
@@ -401,6 +420,26 @@ export class BrandAgentTabController {
     }
     record.url = currentUrl || record.url;
     record.activeNavigation?.noteDomContentLoaded(currentUrl, currentTitle);
+    this._notifyDomActivity(record, { kind: "domcontentloaded", url: record.url });
+  }
+
+  _notifyDomActivity(record, data = {}) {
+    if (!record?.domActivityWaiters?.size) {
+      return;
+    }
+    for (const waiter of Array.from(record.domActivityWaiters)) {
+      try {
+        waiter(data);
+      } catch {}
+    }
+  }
+
+  noteTabDomActivity(browsingContext, data = {}) {
+    const found = this.registry.findTabByBrowsingContext(browsingContext);
+    if (!found?.record) {
+      return;
+    }
+    this._notifyDomActivity(found.record, data);
   }
 
   detachTabListeners(record) {
@@ -426,6 +465,7 @@ export class BrandAgentTabController {
         pending.resolve?.({ ok: false, username: "", password: "" });
       }
       record.network?.clearInFlight?.();
+      record.domActivityWaiters?.clear?.();
       this.registry.untrackChannelsForRecord(record);
     }
   }
@@ -469,8 +509,20 @@ export class BrandAgentTabController {
     handoff.resolvedAt = this._now();
     record.handoffId = null;
     if (record.state === "handoff") {
-      record.state = "active";
-      record.tab?.removeAttribute?.(AGENT_HANDOFF_ATTR);
+      // Fail closed (v1.4 G1): cancelling or timing out a handoff leaves the tab
+      // in human/suspended rather than silently re-granting agent control.
+      record.state = "suspended";
+      record.phase = "suspended";
+      record.ownership = "human";
+      record.captureEpoch = numberOrZero(record.captureEpoch) + 1;
+      try {
+        if (record.browser?.browsingContext) {
+          record.browser.browsingContext.agentJobOwnerId = 0;
+        }
+        if (record.browser) {
+          record.browser._brandAgentJobOwnerId = 0;
+        }
+      } catch {}
     }
     const session = handoff.sessionId ? this.registry.getSession(handoff.sessionId) : null;
     if (session) {
@@ -525,6 +577,24 @@ export class BrandAgentTabController {
     }
   }
 
+  _activateLeasedActor(record) {
+    if (!record || (record.state ?? "active") !== "active" || (record.ownership ?? "agent") !== "agent") {
+      return;
+    }
+    const session = record.ownerSessionId ? this.registry.getSession?.(record.ownerSessionId) : null;
+    if (!session || this.registry.isTerminalSession?.(session) || session.paused) {
+      return;
+    }
+    try {
+      const actor = this._actorForTab(record);
+      actor?.sendAsyncMessage?.("BrandAgent:LeaseActive", {
+        jobOwnerId: session.jobOwnerId,
+        leaseEpoch: record.leaseEpoch ?? session.leaseEpoch,
+        softYield: session.softYield ?? "hold",
+      });
+    } catch {}
+  }
+
   _actorForTab(record) {
     try {
       return record?.browser?.browsingContext?.currentWindowGlobal?.getActor?.(ACTOR_NAME) ?? null;
@@ -533,7 +603,7 @@ export class BrandAgentTabController {
     }
   }
 
-  async releaseTabInput(session, record) {
+  async releaseTabInput(session, record, { onlyAgentHeld = false } = {}) {
     const actor = this._actorForTab(record);
     if (!actor?.releaseInput) {
       return { outcome: "done" };
@@ -545,6 +615,7 @@ export class BrandAgentTabController {
           jobOwnerId: session.jobOwnerId,
           leaseEpoch: record.leaseEpoch ?? session.leaseEpoch,
           snapshotGen: record.snapshotGen,
+          onlyAgentHeld: Boolean(onlyAgentHeld),
         }),
         new Promise(resolve => {
           timer = this._setTimer(() => resolve({ outcome: "timeout" }), RELEASE_INPUT_TIMEOUT_MS);
@@ -753,7 +824,7 @@ export class BrandAgentTabController {
     delete browser._brandAgentViewportRestore;
   }
 
-  leaseBrowser(session, browser, viewport = DEFAULT_VIEWPORT) {
+  leaseBrowser(session, browser, viewport = DEFAULT_VIEWPORT, { skipOverrides = viewport === null } = {}) {
     if (!browser?.browsingContext || !("agentJobOwnerId" in browser.browsingContext)) {
       throw agentError("tab_unavailable", "The tab has no browser element or agent lease support");
     }
@@ -764,10 +835,11 @@ export class BrandAgentTabController {
     }
     browser._brandAgentKeepAlive = true;
     browser._brandAgentJobOwnerId = session.jobOwnerId;
-    this.applyTabOverrides(session, browser);
-    if (viewport === null) {
+    // Never overwrite human-shared tabs with agent viewport/UA/timezone/language/geo/mute overrides.
+    if (skipOverrides || viewport === null) {
       return;
     }
+    this.applyTabOverrides(session, browser);
     try {
       browser.mute?.();
       if (browser.audioMuted !== undefined) {
@@ -790,10 +862,12 @@ export class BrandAgentTabController {
     try {
       browser.browsingContext.agentJobOwnerId = 0;
     } catch {}
-    this.clearTabOverrides(browser);
+    if (!record.sharedByUser && record.provenance !== "human_shared") {
+      this.clearTabOverrides(browser);
+    }
     browser._brandAgentKeepAlive = false;
     delete browser._brandAgentJobOwnerId;
-    if (record.sharedByUser) {
+    if (record.sharedByUser || record.provenance === "human_shared") {
       return;
     }
     try {
@@ -1037,11 +1111,13 @@ export class BrandAgentTabController {
 
   listTabs(sessionId, { include_pool = false } = {}) {
     const session = this.registry.requireSession(sessionId);
-    const tabs = Array.from(session.tabs.values(), record => this.registry.serializeTab(record));
+    const tabs = Array.from(session.tabs.values(), record =>
+      this.registry.serializeTab(record, { redactHumanOwned: true }),
+    );
     if (include_pool) {
       for (const record of this.registry.poolTabs.values()) {
         if (record.brandUuid === session.brandUuid && !record.tab?.closing && record.browser?.isConnected !== false) {
-          tabs.push(this.registry.serializeTab(record));
+          tabs.push(this.registry.serializeTab(record, { redactHumanOwned: true }));
         }
       }
     }
@@ -1289,6 +1365,10 @@ export class BrandAgentTabController {
     record.sessionId = session.id;
     record.jobOwnerId = session.jobOwnerId;
     record.state = "active";
+    record.ownership = "agent";
+    record.phase = "active";
+    record.captureEpoch = numberOrZero(record.captureEpoch) + 1;
+    record.tab?.removeAttribute?.(AGENT_HANDOFF_ATTR);
     session.tabs.set(record.id, record);
     this.registry.tabsById.set(record.id, record);
     if (record.tab) {

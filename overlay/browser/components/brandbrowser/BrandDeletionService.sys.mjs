@@ -167,6 +167,10 @@ export const BrandDeletionService = {
         await this._retireContextualIdentity(userContextId);
       }
 
+      if (typeof Services.logins?.removeAllLoginsForBrand === "function") {
+        await Services.logins.removeAllLoginsForBrand(uuid);
+      }
+
       await BrandBookmarks.deleteBrandFolder(uuid);
       // The catalog transaction cascades to brand_privacy.
       await BrandCatalog.finalizeBrandRemoval(uuid);

@@ -1,0 +1,1609 @@
+--- a/browser/components/aboutlogins/AboutLoginsParent.sys.mjs
++++ b/browser/components/aboutlogins/AboutLoginsParent.sys.mjs
+@@ -12,6 +12,7 @@
+ const lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandLoginScope: "resource:///modules/brandbrowser/BrandLoginScope.sys.mjs",
+   LoginBreaches: "resource:///modules/LoginBreaches.sys.mjs",
+   LoginCSVImport: "resource://gre/modules/LoginCSVImport.sys.mjs",
+   LoginExport: "resource://gre/modules/LoginExport.sys.mjs",
+@@ -162,7 +163,20 @@
+     return this.browsingContext.embedderElement?.documentGlobal;
+   }
+ 
++  #brandUuid() {
++    return (
++      lazy.BrandLoginScope.scopeForChromeWindow(
++        this.#documentGlobal,
++        this.browsingContext
++      )?.brandUuid || ""
++    );
++  }
++
+   async #createLogin(newLogin) {
++    const brandUuid = this.#brandUuid();
++    if (!brandUuid) {
++      return;
++    }
+     if (!Services.policies.isAllowed("removeMasterPassword")) {
+       if (!lazy.LoginHelper.isPrimaryPasswordSet()) {
+         this.#documentGlobal.openDialog(
+@@ -188,6 +202,7 @@
+       formActionOrigin: "",
+       usernameField: "",
+       passwordField: "",
++      stratacatBrandUuid: brandUuid,
+     });
+     newLogin = lazy.LoginHelper.vanillaObjectToLogin(newLogin);
+     try {
+@@ -209,7 +224,12 @@
+   }
+ 
+   async #deleteLogin(loginObject) {
++    const brandUuid = this.#brandUuid();
++    if (!brandUuid) {
++      return;
++    }
+     let login = lazy.LoginHelper.vanillaObjectToLogin(loginObject);
++    login.QueryInterface(Ci.nsILoginMetaInfo).stratacatBrandUuid = brandUuid;
+     await Services.logins.removeLoginAsync(login);
+   }
+ 
+@@ -299,7 +319,7 @@
+     AboutLogins._authExpirationTime = Number.NEGATIVE_INFINITY;
+     AboutLogins.addObservers();
+ 
+-    const logins = await AboutLogins.getAllLogins();
++    const logins = await AboutLogins.getAllLogins(this.#brandUuid());
+     try {
+       let syncState = await AboutLogins.getSyncState();
+ 
+@@ -342,8 +362,13 @@
+   }
+ 
+   async #updateLogin(loginUpdates) {
++    const brandUuid = this.#brandUuid();
++    if (!brandUuid) {
++      return;
++    }
+     let logins = await Services.logins.searchLoginsAsync({
+       guid: loginUpdates.guid,
++      stratacatBrandUuid: brandUuid,
+     });
+     if (logins.length != 1) {
+       lazy.log.warn(
+@@ -420,10 +445,16 @@
+       await this.sendQuery("AboutLogins:WaitForFocus");
+     }
+ 
++    const brandUuid = this.#brandUuid();
+     let fp = Cc["@mozilla.org/filepicker;1"].createInstance(Ci.nsIFilePicker);
+-    function fpCallback(aResult) {
++    async function fpCallback(aResult) {
+       if (aResult != Ci.nsIFilePicker.returnCancel) {
+-        lazy.LoginExport.exportAsCSV(fp.file.path);
++        const scopedLogins = brandUuid
++          ? await Services.logins.searchLoginsAsync({
++              stratacatBrandUuid: brandUuid,
++            })
++          : [];
++        await lazy.LoginExport.exportAsCSV(fp.file.path, scopedLogins);
+         Glean.pwmgr.mgmtMenuItemUsedExportComplete.record();
+       }
+     }
+@@ -484,9 +515,15 @@
+     );
+ 
+     if (result != Ci.nsIFilePicker.returnCancel) {
++      const brandUuid = this.#brandUuid();
++      if (!brandUuid) {
++        return;
++      }
+       let summary;
+       try {
+-        summary = await lazy.LoginCSVImport.importFromCSV(path);
++        summary = await lazy.LoginCSVImport.importFromCSV(path, {
++          stratacatBrandUuid: brandUuid,
++        });
+       } catch (e) {
+         console.error(e);
+         this.sendAsyncMessage(
+@@ -502,7 +539,11 @@
+   }
+ 
+   async #removeAllLogins() {
+-    await Services.logins.removeAllUserFacingLoginsAsync();
++    const brandUuid = this.#brandUuid();
++    if (!brandUuid) {
++      return;
++    }
++    await Services.logins.removeAllLoginsForBrand(brandUuid);
+   }
+ 
+   #handleLoginStorageErrors(login, error) {
+@@ -596,17 +637,19 @@
+ 
+   async #addLogin(subject) {
+     const login = convertSubjectToLogin(subject);
+-    if (!login) {
++    if (!login || !login.stratacatBrandUuid) {
+       return;
+     }
+ 
+     if (lazy.BREACH_ALERTS_ENABLED) {
+-      this.#messageSubscribers(
++      this.#messageSubscribersForBrand(
++        login.stratacatBrandUuid,
+         "AboutLogins:UpdateBreaches",
+         await lazy.LoginBreaches.getPotentialBreachesByLoginGUID([login])
+       );
+       if (lazy.VULNERABLE_PASSWORDS_ENABLED) {
+-        this.#messageSubscribers(
++        this.#messageSubscribersForBrand(
++          login.stratacatBrandUuid,
+           "AboutLogins:UpdateVulnerableLogins",
+           await lazy.LoginBreaches.getPotentiallyVulnerablePasswordsByLoginGUID(
+             [login]
+@@ -614,17 +657,22 @@
+         );
+       }
+     }
+-    this.#messageSubscribers(
++    this.#messageSubscribersForBrand(
++      login.stratacatBrandUuid,
+       "AboutLogins:UpdateChangePasswordURLs",
+       await lazy.ChangePasswordURLs.getChangePasswordURLsByLoginGUID([login])
+     );
+-    this.#messageSubscribers("AboutLogins:LoginAdded", login);
++    this.#messageSubscribersForBrand(
++      login.stratacatBrandUuid,
++      "AboutLogins:LoginAdded",
++      login
++    );
+   }
+ 
+   async #modifyLogin(subject) {
+     subject.QueryInterface(Ci.nsIArrayExtensions);
+     const login = convertSubjectToLogin(subject.GetElementAt(1));
+-    if (!login) {
++    if (!login || !login.stratacatBrandUuid) {
+       return;
+     }
+ 
+@@ -634,7 +682,8 @@
+       let breachData = breachesForThisLogin.size
+         ? breachesForThisLogin.get(login.guid)
+         : false;
+-      this.#messageSubscribers(
++      this.#messageSubscribersForBrand(
++        login.stratacatBrandUuid,
+         "AboutLogins:UpdateBreaches",
+         new Map([[login.guid, breachData]])
+       );
+@@ -644,35 +693,57 @@
+             [login]
+           );
+         let isLoginVulnerable = !!vulnerablePasswordsForThisLogin.size;
+-        this.#messageSubscribers(
++        this.#messageSubscribersForBrand(
++          login.stratacatBrandUuid,
+           "AboutLogins:UpdateVulnerableLogins",
+           new Map([[login.guid, isLoginVulnerable]])
+         );
+       }
+     }
+-    this.#messageSubscribers(
++    this.#messageSubscribersForBrand(
++      login.stratacatBrandUuid,
+       "AboutLogins:UpdateChangePasswordURLs",
+       await lazy.ChangePasswordURLs.getChangePasswordURLsByLoginGUID([login])
+     );
+-    this.#messageSubscribers("AboutLogins:LoginModified", login);
++    this.#messageSubscribersForBrand(
++      login.stratacatBrandUuid,
++      "AboutLogins:LoginModified",
++      login
++    );
+   }
+ 
+   #removeLogin(subject) {
+     const login = convertSubjectToLogin(subject);
+-    if (!login) {
++    if (!login || !login.stratacatBrandUuid) {
+       return;
+     }
+-    this.#messageSubscribers("AboutLogins:LoginRemoved", login);
++    this.#messageSubscribersForBrand(
++      login.stratacatBrandUuid,
++      "AboutLogins:LoginRemoved",
++      login
++    );
+   }
+ 
+   async #removeAllLogins() {
+-    this.#messageSubscribers("AboutLogins:RemoveAllLogins", []);
++    await this.#reloadAllLogins();
+   }
+ 
+   async #reloadAllLogins() {
+-    let logins = await this.getAllLogins();
+-    this.#messageSubscribers("AboutLogins:AllLogins", logins);
+-    await this.sendAllLoginRelatedObjects(logins);
++    for (let subscriber of this.#subscriberIterator()) {
++      const brandUuid = this.#subscriberBrandUuid(subscriber);
++      const logins = await this.getAllLogins(brandUuid);
++      try {
++        if (subscriber.currentWindowGlobal) {
++          let actor = subscriber.currentWindowGlobal.getActor("AboutLogins");
++          actor.sendAsyncMessage("AboutLogins:AllLogins", logins);
++        }
++      } catch (ex) {
++        if (ex.result != Cr.NS_ERROR_NOT_INITIALIZED) {
++          throw ex;
++        }
++      }
++      await this.sendAllLoginRelatedObjects(logins, subscriber);
++    }
+   }
+ 
+   #showPrimaryPasswordLoginNotifications() {
+@@ -770,6 +841,41 @@
+     }
+   }
+ 
++  #subscriberBrandUuid(subscriber) {
++    return (
++      lazy.BrandLoginScope.scopeForChromeWindow(
++        subscriber?.embedderElement?.documentGlobal,
++        subscriber
++      )?.brandUuid || ""
++    );
++  }
++
++  #messageSubscribersForBrand(brandUuid, name, details) {
++    if (!brandUuid) {
++      return;
++    }
++    for (let subscriber of this.#subscriberIterator()) {
++      if (this.#subscriberBrandUuid(subscriber) !== brandUuid) {
++        continue;
++      }
++      try {
++        if (subscriber.currentWindowGlobal) {
++          let actor = subscriber.currentWindowGlobal.getActor("AboutLogins");
++          actor.sendAsyncMessage(name, details);
++        }
++      } catch (ex) {
++        if (ex.result == Cr.NS_ERROR_NOT_INITIALIZED) {
++          lazy.log.debug(
++            "messageSubscribersForBrand: exception when calling sendAsyncMessage",
++            ex
++          );
++        } else {
++          throw ex;
++        }
++      }
++    }
++  }
++
+   #messageSubscribers(name, details) {
+     for (let subscriber of this.#subscriberIterator()) {
+       try {
+@@ -791,9 +897,14 @@
+     }
+   }
+ 
+-  async getAllLogins() {
++  async getAllLogins(brandUuid = "") {
++    if (typeof brandUuid !== "string" || !brandUuid.trim()) {
++      return [];
++    }
+     try {
+-      let logins = await lazy.LoginHelper.getAllUserFacingLogins();
++      let logins = await lazy.LoginHelper.getAllUserFacingLogins(
++        brandUuid.trim()
++      );
+       return logins
+         .map(lazy.LoginHelper.loginToVanillaObject)
+         .map(augmentVanillaLoginObject);
+--- a/toolkit/components/passwordmgr/LoginCSVImport.sys.mjs
++++ b/toolkit/components/passwordmgr/LoginCSVImport.sys.mjs
+@@ -107,7 +107,7 @@
+    * @param {string} filePath
+    * @returns {object[]} An array of rows where each is mapped to a row in the CSV and it's import information.
+    */
+-  static async importFromCSV(filePath) {
++  static async importFromCSV(filePath, { stratacatBrandUuid = "" } = {}) {
+     let csvColumnToFieldMap = LoginCSVImport._getCSVColumnToFieldMap();
+     let csvFieldToColumnMap = new Map();
+ 
+@@ -166,7 +166,9 @@
+       );
+     });
+ 
+-    let report = await lazy.LoginHelper.maybeImportLogins(loginsToImport);
++    let report = await lazy.LoginHelper.maybeImportLogins(loginsToImport, {
++      stratacatBrandUuid,
++    });
+ 
+     for (const reportRow of report) {
+       if (reportRow.result === "error_missing_field") {
+--- a/toolkit/components/passwordmgr/LoginHelper.sys.mjs
++++ b/toolkit/components/passwordmgr/LoginHelper.sys.mjs
+@@ -106,6 +106,7 @@
+       let existingLogins = await Services.logins.searchLoginsAsync({
+         guid: loginData.guid,
+         origin: loginData.origin, // Ignored outside of GV.
++        stratacatBrandUuid: loginData.stratacatBrandUuid || "",
+       });
+ 
+       if (existingLogins.length) {
+@@ -185,6 +186,7 @@
+       origin: login.origin,
+       formActionOrigin: login.formActionOrigin,
+       httpRealm: login.httpRealm,
++      stratacatBrandUuid: login.stratacatBrandUuid || "",
+     });
+ 
+     // Check for an existing login that matches *including* the password.
+@@ -278,6 +280,7 @@
+     login.timesUsed = loginData.timesUsed || 1;
+     login.timeLastBreachAlertDismissed =
+       loginData.timeLastBreachAlertDismissed || null;
++    login.stratacatBrandUuid = loginData.stratacatBrandUuid || "";
+     login.guid = loginData.guid || null;
+     return login;
+   }
+@@ -777,6 +780,23 @@
+     aLogin2,
+     { ignorePassword = false, ignoreSchemes = false }
+   ) {
++    const getBrandUuid = login => {
++      if (!login) {
++        return "";
++      }
++      try {
++        if (typeof login.QueryInterface == "function") {
++          login.QueryInterface(Ci.nsILoginMetaInfo);
++        }
++      } catch {}
++      return typeof login.stratacatBrandUuid == "string"
++        ? login.stratacatBrandUuid
++        : "";
++    };
++    if (getBrandUuid(aLogin1) != getBrandUuid(aLogin2)) {
++      return false;
++    }
++
+     if (
+       aLogin1.httpRealm != aLogin2.httpRealm ||
+       aLogin1.username != aLogin2.username
+@@ -863,6 +883,16 @@
+       );
+       newLogin.unknownFields = aNewLoginData.unknownFields;
+       newLogin.QueryInterface(Ci.nsILoginMetaInfo);
++      let requestedBrand = "";
++      try {
++        aNewLoginData.QueryInterface(Ci.nsILoginMetaInfo);
++        requestedBrand = aNewLoginData.stratacatBrandUuid || "";
++      } catch {}
++      const existingBrand = aOldStoredLogin.stratacatBrandUuid || "";
++      if (requestedBrand && requestedBrand !== existingBrand) {
++        throw new Error("Cannot reassign stratacatBrandUuid");
++      }
++      newLogin.stratacatBrandUuid = existingBrand;
+ 
+       // Automatically update metainfo when password is changed.
+       if (newLogin.password != aOldStoredLogin.password) {
+@@ -872,6 +902,7 @@
+       // Clone the existing login, along with all its properties.
+       newLogin = aOldStoredLogin.clone();
+       newLogin.QueryInterface(Ci.nsILoginMetaInfo);
++      newLogin.stratacatBrandUuid = aOldStoredLogin.stratacatBrandUuid || "";
+ 
+       // Automatically update metainfo when password is changed.
+       // (Done before the main property updates, lest the caller be
+@@ -904,6 +935,15 @@
+             newLogin[prop.name] = prop.value;
+             break;
+ 
++          case "stratacatBrandUuid":
++            if (
++              String(prop.value || "") !==
++              String(aOldStoredLogin.stratacatBrandUuid || "")
++            ) {
++              throw new Error("Cannot reassign stratacatBrandUuid");
++            }
++            break;
++
+           // Fake property, allows easy incrementing.
+           case "timesUsedIncrement":
+             newLogin.timesUsed += prop.value;
+@@ -1255,8 +1295,10 @@
+     });
+     const browser = browserWindow.gBrowser ?? browserWindow.opener?.gBrowser;
+ 
++    const userContextId = Number(browser?.selectedTab?.userContextId || 0);
+     const tab = browser.addTrustedTab(`about:logins${paramsPart}`, {
+       inBackground: false,
++      ...(userContextId > 0 ? { userContextId } : {}),
+     });
+ 
+     tab.setAttribute("preselect-login", preselectedLogin);
+@@ -1417,7 +1459,7 @@
+    * @param {object[]} loginDatas - For each login, the data that needs to be added.
+    * @returns {object[]} An entry for each processed row containing how the row was processed and the login data.
+    */
+-  async maybeImportLogins(loginDatas) {
++  async maybeImportLogins(loginDatas, { stratacatBrandUuid = "" } = {}) {
+     // by setting this flag we ensure no events are submitted
+     this.importing = true;
+     const processor = new ImportRowProcessor();
+@@ -1426,6 +1468,9 @@
+       for (let rawLoginData of loginDatas) {
+         // Do some sanitization on a clone of the loginData.
+         let loginData = ChromeUtils.shallowClone(rawLoginData);
++        if (stratacatBrandUuid) {
++          loginData.stratacatBrandUuid = stratacatBrandUuid;
++        }
+         if (processor.checkNonUniqueGuidError(loginData)) {
+           continue;
+         }
+@@ -1505,8 +1550,10 @@
+       "timePasswordChanged",
+       "timesUsed",
+       "timeLastBreachAlertDismissed",
++      "stratacatBrandUuid",
+     ]) {
+-      formLogin[prop] = login[prop];
++      formLogin[prop] =
++        prop === "stratacatBrandUuid" ? login[prop] || "" : login[prop];
+     }
+     return formLogin;
+   },
+@@ -1777,9 +1824,14 @@
+     return login.origin != "chrome://FirefoxAccounts"; // FXA_PWDMGR_HOST
+   },
+ 
+-  async getAllUserFacingLogins() {
++  async getAllUserFacingLogins(brandUuid = "") {
+     try {
+-      let logins = await Services.logins.getAllLogins();
++      if (typeof brandUuid !== "string" || !brandUuid.trim()) {
++        return [];
++      }
++      let logins = await Services.logins.searchLoginsAsync({
++        stratacatBrandUuid: brandUuid.trim(),
++      });
+       return logins.filter(this.isUserFacingLogin);
+     } catch (e) {
+       if (e.result == Cr.NS_ERROR_ABORT) {
+--- a/toolkit/components/passwordmgr/LoginInfo.sys.mjs
++++ b/toolkit/components/passwordmgr/LoginInfo.sys.mjs
+@@ -87,6 +87,14 @@
+   },
+ 
+   equals(aLogin) {
++    let thisBrand = this.stratacatBrandUuid || "";
++    let otherBrand = "";
++    try {
++      if (typeof aLogin.QueryInterface == "function") {
++        aLogin.QueryInterface(Ci.nsILoginMetaInfo);
++      }
++      otherBrand = aLogin.stratacatBrandUuid || "";
++    } catch {}
+     if (
+       this.origin != aLogin.origin ||
+       this.formActionOrigin != aLogin.formActionOrigin ||
+@@ -94,7 +102,8 @@
+       this.username != aLogin.username ||
+       this.password != aLogin.password ||
+       this.usernameField != aLogin.usernameField ||
+-      this.passwordField != aLogin.passwordField
++      this.passwordField != aLogin.passwordField ||
++      thisBrand != otherBrand
+     ) {
+       return false;
+     }
+@@ -124,6 +133,7 @@
+     clone.timePasswordChanged = this.timePasswordChanged;
+     clone.timesUsed = this.timesUsed;
+     clone.timeLastBreachAlertDismissed = this.timeLastBreachAlertDismissed;
++    clone.stratacatBrandUuid = this.stratacatBrandUuid || "";
+     clone.syncCounter = this.syncCounter;
+     clone.everSynced = this.everSynced;
+ 
+@@ -143,4 +153,5 @@
+   timePasswordChanged: null,
+   timesUsed: null,
+   timeLastBreachAlertDismissed: null,
++  stratacatBrandUuid: "",
+ }; // end of nsLoginInfo implementation
+--- a/toolkit/components/passwordmgr/LoginManager.sys.mjs
++++ b/toolkit/components/passwordmgr/LoginManager.sys.mjs
+@@ -245,6 +245,13 @@
+     return resultLogin;
+   },
+ 
++  async addLoginNonInteractiveAsync(login) {
++    this._checkLogin(login);
++
++    lazy.log.debug("Adding login (non-interactive)");
++    return this._storage.addLoginNonInteractiveAsync(login);
++  },
++
+   /**
+    * Add multiple logins to login storage.
+    * TODO: rename to `addLoginsAsync` https://bugzilla.mozilla.org/show_bug.cgi?id=1832757
+@@ -387,18 +394,26 @@
+ 
+   async searchLoginsAsync(matchData) {
+     lazy.log.debug(
+-      `Searching for matching logins for origin: ${matchData.origin}`
++      `Searching for matching logins for origin: ${matchData?.origin}`
+     );
+ 
+-    if (!matchData.guid && !matchData.origin) {
++    if (!matchData?.guid && !matchData?.origin && !matchData?.stratacatBrandUuid) {
+       lazy.log.warn(
+-        "A `guid` or `origin` field is recommended for searchLoginsAsync matchData."
++        "A `guid`, `origin`, or `stratacatBrandUuid` field is recommended for searchLoginsAsync matchData."
+       );
+     }
+ 
+     return this._storage.searchLoginsAsync(matchData);
+   },
+ 
++  async searchLoginsMetadata(matchData) {
++    return this._storage.searchLoginsMetadata(matchData);
++  },
++
++  async removeAllLoginsForBrand(brandUuid) {
++    return this._storage.removeAllLoginsForBrand(brandUuid);
++  },
++
+   async countLoginsAsync(origin, formActionOrigin, httpRealm) {
+     const loginsCount = await this._storage.countLoginsAsync(
+       origin,
+--- a/toolkit/components/passwordmgr/LoginManagerAuthPrompter.sys.mjs
++++ b/toolkit/components/passwordmgr/LoginManagerAuthPrompter.sys.mjs
+@@ -18,6 +18,7 @@
+ /* eslint-disable block-scoped-var, no-var */
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandLoginScope: "resource:///modules/brandbrowser/BrandLoginScope.sys.mjs",
+   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
+ });
+ 
+@@ -338,6 +339,20 @@
+     return lazy.LoginHelper.privateBrowsingCaptureEnabled;
+   },
+ 
++  _brandUuid() {
++    return (
++      lazy.BrandLoginScope.scopeForBrowsingContext(
++        this._browser?.browsingContext
++      )?.brandUuid ||
++      lazy.BrandLoginScope.scopeForChromeWindow(this._chromeWindow)?.brandUuid ||
++      ""
++    );
++  },
++
++  _isAgentBlocked() {
++    return lazy.BrandLoginScope.isAgentLeased(this._browser?.browsingContext);
++  },
++
+   /* ---------- nsIAuthPrompt prompts ---------- */
+ 
+   /**
+@@ -407,7 +422,8 @@
+     var [origin, realm] = this._getRealmInfo(aPasswordRealm);
+ 
+     // If origin is null, we can't save this login.
+-    if (origin) {
++    const brandUuid = this._brandUuid();
++    if (origin && brandUuid && !this._isAgentBlocked()) {
+       if (this._allowRememberLogin) {
+         canRememberLogin =
+           aSavePassword == Ci.nsIAuthPrompt.SAVE_PASSWORD_PERMANENTLY &&
+@@ -418,6 +434,7 @@
+       foundLogins = await Services.logins.searchLoginsAsync({
+         origin,
+         httpRealm: realm,
++        stratacatBrandUuid: brandUuid,
+       });
+ 
+       // XXX Like the original code, we can't deal with multiple
+@@ -485,6 +502,7 @@
+       aUsername.value,
+       aPassword.value
+     );
++    newLogin.QueryInterface(Ci.nsILoginMetaInfo).stratacatBrandUuid = brandUuid;
+     if (!selectedLogin) {
+       // add as new
+       this.log(`New login seen for: ${realm}.`);
+@@ -546,7 +564,8 @@
+ 
+     let canRememberLogin = false;
+     // If origin is null, we can't save this login.
+-    if (origin && !this._inPrivateBrowsing) {
++    const brandUuid = this._brandUuid();
++    if (origin && brandUuid && !this._isAgentBlocked() && !this._inPrivateBrowsing) {
+       canRememberLogin =
+         aSavePassword == Ci.nsIAuthPrompt.SAVE_PASSWORD_PERMANENTLY &&
+         Services.logins.getLoginSavingEnabled(origin);
+@@ -555,6 +574,7 @@
+         let foundLogins = await Services.logins.searchLoginsAsync({
+           origin,
+           httpRealm: realm,
++          stratacatBrandUuid: brandUuid,
+         });
+ 
+         // XXX Like the original code, we can't deal with multiple
+@@ -582,7 +602,7 @@
+       aPassword
+     );
+ 
+-    if (ok && canRememberLogin && aPassword.value) {
++    if (ok && canRememberLogin && brandUuid && aPassword.value) {
+       let newLogin = new LoginInfo(
+         origin,
+         null,
+@@ -590,6 +610,7 @@
+         username,
+         aPassword.value
+       );
++      newLogin.QueryInterface(Ci.nsILoginMetaInfo).stratacatBrandUuid = brandUuid;
+ 
+       this.log(`New login seen for ${realm}.`);
+ 
+@@ -654,12 +675,18 @@
+         aAuthInfo
+       ));
+ 
++      const brandUuid = this._brandUuid();
++      const agentBlocked = this._isAgentBlocked();
+       // Looks for existing logins to prefill the prompt with.
+-      foundLogins = await Services.logins.searchLoginsAsync({
+-        origin,
+-        httpRealm,
+-        schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
+-      });
++      foundLogins =
++        brandUuid && !agentBlocked
++          ? await Services.logins.searchLoginsAsync({
++              origin,
++              httpRealm,
++              stratacatBrandUuid: brandUuid,
++              schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
++            })
++          : [];
+       this.log(`Found ${foundLogins.length} matching logins.`);
+       let resolveBy = ["scheme", "timePasswordChanged"];
+       foundLogins = lazy.LoginHelper.dedupeLogins(
+@@ -692,7 +719,10 @@
+         }
+       }
+ 
+-      var canRememberLogin = Services.logins.getLoginSavingEnabled(origin);
++      var canRememberLogin =
++        Boolean(brandUuid) &&
++        !agentBlocked &&
++        Services.logins.getLoginSavingEnabled(origin);
+       if (!this._allowRememberLogin) {
+         canRememberLogin = false;
+       }
+@@ -770,6 +800,8 @@
+       // If we didn't find an existing login, or if the username
+       // changed, save as a new login.
+       let newLogin = new LoginInfo(origin, null, httpRealm, username, password);
++      newLogin.QueryInterface(Ci.nsILoginMetaInfo).stratacatBrandUuid =
++        this._brandUuid();
+       if (!selectedLogin) {
+         this.log(`New login seen for origin: ${origin}.`);
+ 
+--- a/toolkit/components/passwordmgr/LoginManagerContextMenu.sys.mjs
++++ b/toolkit/components/passwordmgr/LoginManagerContextMenu.sys.mjs
+@@ -5,6 +5,7 @@
+ const lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandLoginScope: "resource:///modules/brandbrowser/BrandLoginScope.sys.mjs",
+   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
+ });
+ 
+@@ -26,7 +27,18 @@
+    * @returns Promise {DocumentFragment} a promise resolving to a document fragment with all the login items.
+    */
+   async addLoginsToMenu(inputElementIdentifier, browser, formOrigin) {
+-    let foundLogins = await this._findLogins(formOrigin);
++    let bc =
++      BrowsingContext.get(inputElementIdentifier?.browsingContextId) ??
++      browser?.browsingContext;
++    if (lazy.BrandLoginScope.isAgentLeased(bc)) {
++      return null;
++    }
++    let brandUuid =
++      lazy.BrandLoginScope.scopeForBrowsingContext(bc)?.brandUuid || "";
++    if (!brandUuid) {
++      return null;
++    }
++    let foundLogins = await this._findLogins(formOrigin, brandUuid);
+ 
+     if (!foundLogins.length) {
+       return null;
+@@ -107,9 +119,13 @@
+    *
+    * @returns {nsILoginInfo[]} a login list
+    */
+-  async _findLogins(formOrigin) {
++  async _findLogins(formOrigin, brandUuid = "") {
++    if (!brandUuid) {
++      return [];
++    }
+     let searchParams = {
+       origin: formOrigin,
++      stratacatBrandUuid: brandUuid,
+       schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
+     };
+     let logins = await Services.logins.searchLoginsAsync(searchParams);
+--- a/toolkit/components/passwordmgr/LoginManagerParent.sys.mjs
++++ b/toolkit/components/passwordmgr/LoginManagerParent.sys.mjs
+@@ -27,6 +27,7 @@
+ });
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandLoginScope: "resource:///modules/brandbrowser/BrandLoginScope.sys.mjs",
+   ChromeMigrationUtils: "resource:///modules/ChromeMigrationUtils.sys.mjs",
+   FirefoxRelay: "resource://gre/modules/FirefoxRelay.sys.mjs",
+   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
+@@ -233,6 +234,20 @@
+     return this.#origin;
+   }
+ 
++  #brandUuid(browsingContext = this.getBrowsingContextToUse()) {
++    return (
++      lazy.BrandLoginScope.scopeForBrowsingContext(browsingContext)
++        ?.brandUuid || ""
++    );
++  }
++
++  #isAgentBlocked(browsingContext = this.getBrowsingContextToUse()) {
++    return (
++      lazy.BrandLoginScope.isAgentLeased(browsingContext) &&
++      !lazy.BrandLoginScope.isAuthorizedAgentFill(browsingContext)
++    );
++  }
++
+   /**
+    * @param {origin} formOrigin
+    * @param {object} options
+@@ -250,11 +265,16 @@
+       httpRealm,
+       ignoreActionAndRealm,
+       relatedRealms,
++      stratacatBrandUuid,
+     } = {}
+   ) {
++    if (typeof stratacatBrandUuid !== "string" || !stratacatBrandUuid.trim()) {
++      return [];
++    }
+     let logins;
+     let matchData = {
+       origin: formOrigin,
++      stratacatBrandUuid: stratacatBrandUuid.trim(),
+       schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
+       acceptDifferentSubdomains,
+     };
+@@ -434,7 +454,12 @@
+   }
+ 
+   async #onRemoveLogin(login) {
++    const brandUuid = this.#brandUuid();
++    if (!brandUuid || this.#isAgentBlocked()) {
++      return;
++    }
+     login = lazy.LoginHelper.vanillaObjectToLogin(login);
++    login.QueryInterface(Ci.nsILoginMetaInfo).stratacatBrandUuid = brandUuid;
+     Services.logins.removeLoginAsync(login);
+   }
+ 
+@@ -583,6 +608,15 @@
+     inputElementIdentifier,
+     style,
+   }) {
++    const brandUuid = this.#brandUuid(this.browsingContext);
++    let loginBrand = "";
++    try {
++      login.QueryInterface(Ci.nsILoginMetaInfo);
++      loginBrand = login.stratacatBrandUuid || "";
++    } catch {}
++    if (!brandUuid || loginBrand !== brandUuid) {
++      return;
++    }
+     const recipes = await this.#getRecipesForHost(loginFormOrigin);
+ 
+     // Convert the array of nsILoginInfo to vanilla JS objects since nsILoginInfo
+@@ -613,6 +647,14 @@
+   ) {
+     const recipes = await this.#getRecipesForHost(formOrigin);
+ 
++    if (this.#isAgentBlocked()) {
++      return { logins: [], recipes };
++    }
++    const brandUuid = this.#brandUuid();
++    if (!brandUuid) {
++      return { logins: [], recipes };
++    }
++
+     if (!showPrimaryPassword && !Services.logins.isLoggedIn) {
+       return { logins: [], recipes };
+     }
+@@ -671,6 +713,7 @@
+       logins = await Services.logins.searchLoginsAsync({
+         guid,
+         origin: formOrigin,
++        stratacatBrandUuid: brandUuid,
+       });
+     } else {
+       let relatedRealmsOrigins = [];
+@@ -684,6 +727,7 @@
+         acceptDifferentSubdomains:
+           lazy.LoginHelper.includeOtherSubdomainsInLookup,
+         relatedRealms: relatedRealmsOrigins,
++        stratacatBrandUuid: brandUuid,
+       });
+ 
+       if (lazy.LoginHelper.relatedRealmsEnabled) {
+@@ -720,6 +764,13 @@
+   ) {
+     // Note: previousResult is a regular object, not an
+     // nsIAutoCompleteResult.
++    if (this.#isAgentBlocked()) {
++      return { logins: [] };
++    }
++    const brandUuid = this.#brandUuid();
++    if (!brandUuid) {
++      return { logins: [] };
++    }
+ 
+     // Cancel if the primary password prompt is already showing or we unsuccessfully prompted for it too recently.
+     if (!Services.logins.isLoggedIn) {
+@@ -770,6 +821,7 @@
+         acceptDifferentSubdomains:
+           lazy.LoginHelper.includeOtherSubdomainsInLookup,
+         relatedRealms: relatedRealmsOrigins,
++        stratacatBrandUuid: brandUuid,
+       });
+     }
+ 
+@@ -803,6 +855,7 @@
+           origin: formOrigin,
+           formActionOrigin: actionOrigin,
+           httpRealm: null,
++          stratacatBrandUuid: brandUuid,
+         });
+       willAutoSaveGeneratedPassword = !potentialConflictingLogins.find(
+         login => login.username == ""
+@@ -1033,6 +1086,13 @@
+     }
+ 
+     let browsingContext = BrowsingContext.get(browsingContextId);
++    if (!browsingContext || this.#isAgentBlocked(browsingContext)) {
++      return;
++    }
++    const brandUuid = this.#brandUuid(browsingContext);
++    if (!brandUuid) {
++      return;
++    }
+     let framePrincipalOrigin =
+       browsingContext.currentWindowGlobal.documentPrincipal.origin;
+ 
+@@ -1045,6 +1105,7 @@
+       usernameField?.name ?? "",
+       newPasswordField.name
+     );
++    formLogin.QueryInterface(Ci.nsILoginMetaInfo).stratacatBrandUuid = brandUuid;
+     // we don't auto-save logins on form submit
+     let notifySaved = false;
+ 
+@@ -1052,6 +1113,7 @@
+       let loginsForGuid = await Services.logins.searchLoginsAsync({
+         guid: autoFilledLoginGuid,
+         origin: formOrigin, // Ignored outside of GV.
++        stratacatBrandUuid: brandUuid,
+       });
+       if (
+         loginsForGuid.length == 1 &&
+@@ -1073,6 +1135,7 @@
+     // matching scheme being preferred.
+     const logins = await LoginManagerParent.searchAndDedupeLogins(formOrigin, {
+       formActionOrigin,
++      stratacatBrandUuid: brandUuid,
+     });
+ 
+     const generatedPW =
+@@ -1226,7 +1289,11 @@
+     }
+ 
+     let browsingContext = this.getBrowsingContextToUse();
+-    if (!browsingContext) {
++    if (!browsingContext || this.#isAgentBlocked(browsingContext)) {
++      return;
++    }
++    const brandUuid = this.#brandUuid(browsingContext);
++    if (!brandUuid) {
+       return;
+     }
+ 
+@@ -1253,6 +1320,7 @@
+       usernameField?.name ?? "",
+       newPasswordField.name
+     );
++    formLogin.QueryInterface(Ci.nsILoginMetaInfo).stratacatBrandUuid = brandUuid;
+     let existingLogin = null;
+     let canMatchExistingLogin = true;
+     let shouldAutoSaveLogin = triggeredByFillingGenerated;
+@@ -1263,6 +1331,7 @@
+       let [matchedLogin] = await Services.logins.searchLoginsAsync({
+         guid: autoFilledLoginGuid,
+         origin: formOrigin, // Ignored outside of GV.
++        stratacatBrandUuid: brandUuid,
+       });
+       if (
+         matchedLogin &&
+@@ -1290,6 +1359,7 @@
+     // matching scheme being preferred.
+     let logins = await LoginManagerParent.searchAndDedupeLogins(formOrigin, {
+       formActionOrigin,
++      stratacatBrandUuid: brandUuid,
+     });
+     // only used in the generated pw case where we auto-save
+     let formLoginWithoutUsername;
+@@ -1303,6 +1373,9 @@
+         "",
+         newPasswordField.value
+       );
++      formLoginWithoutUsername.QueryInterface(
++        Ci.nsILoginMetaInfo
++      ).stratacatBrandUuid = brandUuid;
+ 
+       if (newPasswordField.value != generatedPW.value) {
+         // The user edited the field after generation to a non-empty value.
+@@ -1335,6 +1408,7 @@
+         [autoSavedLogin] = await Services.logins.searchLoginsAsync({
+           guid: generatedPW.storageGUID,
+           origin: formOrigin, // Ignored outside of GV.
++          stratacatBrandUuid: brandUuid,
+         });
+ 
+         if (autoSavedLogin) {
+--- a/toolkit/components/passwordmgr/LoginManagerPrompter.sys.mjs
++++ b/toolkit/components/passwordmgr/LoginManagerPrompter.sys.mjs
+@@ -9,6 +9,7 @@
+ const lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandLoginScope: "resource:///modules/brandbrowser/BrandLoginScope.sys.mjs",
+   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
+ });
+ 
+@@ -248,13 +249,30 @@
+       }
+     };
+ 
++    const resolveBrandUuid = () => {
++      try {
++        login.QueryInterface(Ci.nsILoginMetaInfo);
++        if (login.stratacatBrandUuid) {
++          return login.stratacatBrandUuid;
++        }
++      } catch {}
++      return (
++        lazy.BrandLoginScope.scopeForBrowsingContext(browser?.browsingContext)
++          ?.brandUuid || ""
++      );
++    };
++
+     const updateButtonLabel = async () => {
+-      const foundLogins = await Services.logins.searchLoginsAsync({
+-        formActionOrigin: login.formActionOrigin,
+-        origin: login.origin,
+-        httpRealm: login.httpRealm,
+-        schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
+-      });
++      const brandUuid = resolveBrandUuid();
++      const foundLogins = brandUuid
++        ? await Services.logins.searchLoginsAsync({
++            formActionOrigin: login.formActionOrigin,
++            origin: login.origin,
++            httpRealm: login.httpRealm,
++            stratacatBrandUuid: brandUuid,
++            schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
++          })
++        : [];
+ 
+       const logins = this._filterUpdatableLogins(
+         login,
+@@ -352,10 +370,15 @@
+     };
+ 
+     const persistData = async () => {
++      const brandUuid = resolveBrandUuid();
++      if (!brandUuid) {
++        return;
++      }
+       const foundLogins = await Services.logins.searchLoginsAsync({
+         formActionOrigin: login.formActionOrigin,
+         origin: login.origin,
+         httpRealm: login.httpRealm,
++        stratacatBrandUuid: brandUuid,
+         schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
+       });
+ 
+@@ -401,17 +424,18 @@
+         // Create a new login, don't update an original.
+         // The original login we have been provided with might have its own
+         // metadata, but we don't want it propagated to the newly created one.
+-        await Services.logins.addLoginAsync(
+-          new LoginInfo(
+-            login.origin,
+-            login.formActionOrigin,
+-            login.httpRealm,
+-            login.username,
+-            login.password,
+-            login.usernameField,
+-            login.passwordField
+-          )
++        const newSavedLogin = new LoginInfo(
++          login.origin,
++          login.formActionOrigin,
++          login.httpRealm,
++          login.username,
++          login.password,
++          login.usernameField,
++          login.passwordField
+         );
++        newSavedLogin.QueryInterface(Ci.nsILoginMetaInfo).stratacatBrandUuid =
++          brandUuid;
++        await Services.logins.addLoginAsync(newSavedLogin);
+       } else if (
+         loginToUpdate.password == login.password &&
+         loginToUpdate.username == login.username
+@@ -563,11 +587,17 @@
+             "weave:telemetry:histogram",
+             histogramName
+           );
+-          const matchingLogins = await Services.logins.searchLoginsAsync({
+-            guid: login.guid,
+-            origin: login.origin,
+-          });
+-          await Services.logins.removeLoginAsync(matchingLogins[0]);
++          const brandUuid = resolveBrandUuid();
++          const matchingLogins = brandUuid
++            ? await Services.logins.searchLoginsAsync({
++                guid: login.guid,
++                origin: login.origin,
++                stratacatBrandUuid: brandUuid,
++              })
++            : [];
++          if (matchingLogins.length) {
++            await Services.logins.removeLoginAsync(matchingLogins[0]);
++          }
+           browser.focus();
+           lazy.log.debug("Showing the ConfirmationHint");
+           showConfirmation(browser, "confirmation-hint-password-removed");
+@@ -1016,11 +1046,19 @@
+       return [];
+     }
+ 
+-    const baseDomainLogins = await Services.logins.searchLoginsAsync({
+-      origin: login.origin,
+-      schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
+-      acceptDifferentSubdomains: true,
+-    });
++    let brandUuid = "";
++    try {
++      login.QueryInterface(Ci.nsILoginMetaInfo);
++      brandUuid = login.stratacatBrandUuid || "";
++    } catch {}
++    const baseDomainLogins = brandUuid
++      ? await Services.logins.searchLoginsAsync({
++          origin: login.origin,
++          stratacatBrandUuid: brandUuid,
++          schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
++          acceptDifferentSubdomains: true,
++        })
++      : [];
+ 
+     const saved = baseDomainLogins.map(savedLogin => {
+       return { text: savedLogin.username, style: "login" };
+--- a/toolkit/components/passwordmgr/crypto-SDR.sys.mjs
++++ b/toolkit/components/passwordmgr/crypto-SDR.sys.mjs
+@@ -262,6 +262,26 @@
+     return this._uiBusy;
+   },
+ 
++  encryptNonInteractive(plainText) {
++    if (!this.isLoggedIn) {
++      throw Components.Exception(
++        "Primary password token is locked",
++        Cr.NS_ERROR_NOT_AVAILABLE
++      );
++    }
++    return this.encrypt(plainText);
++  },
++
++  decryptNonInteractive(cipherText) {
++    if (!this.isLoggedIn) {
++      throw Components.Exception(
++        "Primary password token is locked",
++        Cr.NS_ERROR_NOT_AVAILABLE
++      );
++    }
++    return this.decrypt(cipherText);
++  },
++
+   /*
+    * isLoggedIn
+    */
+--- a/toolkit/components/passwordmgr/nsILoginManager.idl
++++ b/toolkit/components/passwordmgr/nsILoginManager.idl
+@@ -342,6 +342,24 @@
+   * can ask for decrypted logins without triggering a prompt.
+   */
+   readonly attribute boolean isLoggedIn;
++
++  /**
++   * Stratacat: search plaintext metadata for logins matching matchData without
++   * triggering NSS decryption or Primary Password prompts.
++   */
++  Promise searchLoginsMetadata(in jsval matchData);
++
++  /**
++   * Stratacat: add a login using non-interactive NSS encryption. Rejects with
++   * NS_ERROR_NOT_AVAILABLE if the Primary Password token is locked.
++   */
++  Promise addLoginNonInteractiveAsync(in nsILoginInfo aLogin);
++
++  /**
++   * Stratacat: remove all logins belonging to a brand UUID without requiring
++   * NSS decryption or Primary Password unlock. Resolves to removed count.
++   */
++  Promise removeAllLoginsForBrand(in AString aBrandUuid);
+ };
+ 
+ %{C++
+--- a/toolkit/components/passwordmgr/nsILoginManagerCrypto.idl
++++ b/toolkit/components/passwordmgr/nsILoginManagerCrypto.idl
+@@ -86,4 +86,11 @@
+    * Default encryption type used by an implementation of this interface.
+    */
+   readonly attribute unsigned long defaultEncType;
++
++  /**
++   * Stratacat: encrypt/decrypt only if NSS token is already unlocked; throws
++   * NS_ERROR_NOT_AVAILABLE without displaying any prompt when locked.
++   */
++  AString encryptNonInteractive(in AString plainText);
++  AString decryptNonInteractive(in AString cipherText);
+ };
+--- a/toolkit/components/passwordmgr/nsILoginMetaInfo.idl
++++ b/toolkit/components/passwordmgr/nsILoginMetaInfo.idl
+@@ -57,4 +57,9 @@
+    * breach alert for this login. Null if never dismissed.
+    */
+   attribute unsigned long long timeLastBreachAlertDismissed;
++
++  /**
++   * Stratacat brand UUID partitioning this login. Empty for unscoped records.
++   */
++  attribute AString stratacatBrandUuid;
+ };
+--- a/toolkit/components/passwordmgr/storage-desktop.sys.mjs
++++ b/toolkit/components/passwordmgr/storage-desktop.sys.mjs
+@@ -22,14 +22,17 @@
+       this.#logger.log("json storage already initialized");
+     } else {
+       this.#jsonStorage = new LoginManagerStorage_json();
+-      this.#rustStorage = new LoginManagerRustStorage();
+-
+-      this.#initializationPromise = this.#jsonStorage
+-        .initialize()
+-        .then(() => this.#rustStorage.initialize())
+-        .then(() => {
+-          new LoginManagerRustMirror(this.#jsonStorage, this.#rustStorage);
+-        });
++      if (Services.prefs.getBoolPref("signon.rustMirror.enabled", false)) {
++        this.#rustStorage = new LoginManagerRustStorage();
++        this.#initializationPromise = this.#jsonStorage
++          .initialize()
++          .then(() => this.#rustStorage.initialize())
++          .then(() => {
++            new LoginManagerRustMirror(this.#jsonStorage, this.#rustStorage);
++          });
++      } else {
++        this.#initializationPromise = this.#jsonStorage.initialize();
++      }
+     }
+ 
+     this.#initializationPromise.then(() => callback?.());
+--- a/toolkit/components/passwordmgr/storage-json.sys.mjs
++++ b/toolkit/components/passwordmgr/storage-json.sys.mjs
+@@ -244,7 +244,9 @@
+         // We have an existing GUID, but it's possible that entry is unable
+         // to be decrypted - if that's the case we remove the existing one
+         // and allow this one to be added.
+-        let existing = this._searchLogins({ guid })[0];
++        let existing = this._searchLogins({ guid }, false, {
++          allowUnscoped: true,
++        })[0];
+         if (this._decryptLogins(existing).length) {
+           // Existing item is good, so it's an error to try and re-add it.
+           throw new Error("specified GUID already exists");
+@@ -297,6 +299,7 @@
+       timePasswordChanged: loginClone.timePasswordChanged,
+       timesUsed: loginClone.timesUsed,
+       timeLastBreachAlertDismissed: loginClone.timeLastBreachAlertDismissed,
++      stratacatBrandUuid: loginClone.stratacatBrandUuid || "",
+       syncCounter: loginClone.syncCounter,
+       everSynced: loginClone.everSynced,
+       encryptedUnknownFields: loginClone.unknownFields,
+@@ -312,17 +315,26 @@
+       return logins;
+     }
+ 
++    for (const login of logins) {
++      login.QueryInterface(Ci.nsILoginMetaInfo);
++      if (!isFXAHost(login) && !(login.stratacatBrandUuid || "").trim()) {
++        throw new Error("Login requires stratacatBrandUuid");
++      }
++    }
++
+     const encryptedLogins = await this.#encryptLogins(logins);
+ 
+     const resultLogins = [];
+     for (const [login, encryptedLogin] of encryptedLogins) {
+-      // check for duplicates
++      login.QueryInterface(Ci.nsILoginMetaInfo);
++      // check for duplicates within the same brand scope
+       let loginData = {
+         origin: login.origin,
+         formActionOrigin: login.formActionOrigin,
+         httpRealm: login.httpRealm,
++        stratacatBrandUuid: login.stratacatBrandUuid || "",
+       };
+-      const existingLogins = await Services.logins.searchLoginsAsync(loginData);
++      const existingLogins = await this.searchLoginsAsync(loginData);
+ 
+       const matchingLogin = existingLogins.find(l => login.matches(l, true));
+       if (matchingLogin) {
+@@ -353,6 +365,55 @@
+     return resultLogins;
+   }
+ 
++  async addLoginNonInteractiveAsync(login) {
++    this._store.ensureDataReady();
++    login.QueryInterface(Ci.nsILoginMetaInfo);
++    const brandUuid = (login.stratacatBrandUuid || "").trim();
++    if (!isFXAHost(login) && !brandUuid) {
++      throw new Error("Login requires stratacatBrandUuid");
++    }
++    if (!this._crypto.isLoggedIn) {
++      throw Components.Exception(
++        "Primary password token is locked",
++        Cr.NS_ERROR_NOT_AVAILABLE
++      );
++    }
++
++    const encUsername = this._crypto.encryptNonInteractive(login.username);
++    const encPassword = this._crypto.encryptNonInteractive(login.password);
++    const encUnknownFields = login.unknownFields
++      ? this._crypto.encryptNonInteractive(login.unknownFields)
++      : null;
++
++    const encryptedLogin = login.clone();
++    encryptedLogin.username = encUsername;
++    encryptedLogin.password = encPassword;
++    encryptedLogin.unknownFields = encUnknownFields;
++
++    const [existingRaw] = this._searchLogins({
++      origin: login.origin,
++      formActionOrigin: login.formActionOrigin,
++      httpRealm: login.httpRealm,
++      stratacatBrandUuid: brandUuid,
++    });
++    const existingLogins = this._decryptLogins(existingRaw, {
++      nonInteractive: true,
++    });
++    const matchingLogin = existingLogins.find(l => login.matches(l, true));
++    if (matchingLogin) {
++      throw lazy.LoginHelper.createLoginAlreadyExistsError(matchingLogin.guid);
++    }
++
++    const resultLogin = await this.#addLogin(encryptedLogin);
++    resultLogin.username = login.username;
++    resultLogin.password = login.password;
++
++    if (this.#isActive) {
++      lazy.LoginHelper.notifyStorageChanged("addLogin", resultLogin);
++    }
++    return resultLogin;
++  }
++
+   async removeLoginAsync(login, fromSync) {
+     this._store.ensureDataReady();
+ 
+@@ -409,7 +470,9 @@
+ 
+     // Look for an existing entry in case key properties changed.
+     if (!newLogin.matches(oldLogin, true)) {
+-      const matchData = {};
++      const matchData = {
++        stratacatBrandUuid: newLogin.stratacatBrandUuid || "",
++      };
+       for (const field of ["origin", "formActionOrigin", "httpRealm"]) {
+         if (newLogin[field] !== "") {
+           matchData[field] = newLogin[field];
+@@ -455,6 +518,7 @@
+         loginItem.timesUsed = newLogin.timesUsed;
+         loginItem.timeLastBreachAlertDismissed =
+           newLogin.timeLastBreachAlertDismissed;
++        loginItem.stratacatBrandUuid = newLogin.stratacatBrandUuid || "";
+         loginItem.encryptedUnknownFields = encUnknownFields;
+         loginItem.syncCounter = newLogin.syncCounter;
+         this._store.saveSoon();
+@@ -532,10 +596,18 @@
+    *
+    * @returns {Promise<nsILoginInfo[]>}
+    */
+-  async getAllLogins(includeDeleted) {
++  async getAllLogins(includeDeleted, brandUuid = "") {
+     this._store.ensureDataReady();
+ 
+-    let [logins] = this._searchLogins({}, includeDeleted);
++    if (typeof brandUuid !== "string" || !brandUuid.trim()) {
++      // Fail closed: unscoped queries never return brand-partitioned logins.
++      return [];
++    }
++
++    let [logins] = this._searchLogins(
++      { stratacatBrandUuid: brandUuid.trim() },
++      includeDeleted
++    );
+     if (!logins.length) {
+       return [];
+     }
+@@ -551,15 +623,25 @@
+    */
+   async searchLoginsAsync(matchData, includeDeleted) {
+     lazy.logger.log(
+-      `Searching for matching logins for origin ${matchData.origin}.`
++      `Searching for matching logins for origin ${matchData?.origin}.`
+     );
+     this._store.ensureDataReady();
+ 
++    if (!matchData || typeof matchData !== "object") {
++      return [];
++    }
++
+     let realMatchData = {};
+     let options = {};
+ 
+     if ("guid" in matchData) {
+       realMatchData.guid = matchData.guid;
++      if ("stratacatBrandUuid" in matchData) {
++        realMatchData.stratacatBrandUuid = matchData.stratacatBrandUuid;
++      }
++      if ("nonInteractive" in matchData) {
++        options.nonInteractive = Boolean(matchData.nonInteractive);
++      }
+     } else {
+       for (const name in matchData) {
+         switch (name) {
+@@ -567,6 +649,7 @@
+           case "schemeUpgrades":
+           case "acceptRelatedRealms":
+           case "relatedRealms":
++          case "nonInteractive":
+             options[name] = matchData[name];
+             break;
+           default:
+@@ -576,9 +659,97 @@
+       }
+     }
+ 
++    if (
++      typeof realMatchData.stratacatBrandUuid !== "string" ||
++      !realMatchData.stratacatBrandUuid.trim()
++    ) {
++      return [];
++    }
++
+     let [logins] = this._searchLogins(realMatchData, includeDeleted, options);
+ 
+-    return this._decryptLogins(logins);
++    return this._decryptLogins(logins, {
++      nonInteractive: Boolean(options.nonInteractive),
++    });
++  }
++
++  async searchLoginsMetadata(matchData) {
++    this._store.ensureDataReady();
++    if (!matchData || typeof matchData !== "object") {
++      return [];
++    }
++    let realMatchData = {};
++    let options = {};
++    if ("guid" in matchData) {
++      realMatchData.guid = matchData.guid;
++      if ("stratacatBrandUuid" in matchData) {
++        realMatchData.stratacatBrandUuid = matchData.stratacatBrandUuid;
++      }
++    } else {
++      for (const name in matchData) {
++        switch (name) {
++          case "acceptDifferentSubdomains":
++          case "schemeUpgrades":
++          case "acceptRelatedRealms":
++          case "relatedRealms":
++            options[name] = matchData[name];
++            break;
++          default:
++            realMatchData[name] = matchData[name];
++            break;
++        }
++      }
++    }
++    if (
++      typeof realMatchData.stratacatBrandUuid !== "string" ||
++      !realMatchData.stratacatBrandUuid.trim()
++    ) {
++      return [];
++    }
++
++    const [logins] = this._searchLogins(realMatchData, false, options);
++    return logins.map(login => {
++      login.QueryInterface(Ci.nsILoginMetaInfo);
++      return {
++        guid: login.guid,
++        origin: login.origin,
++        formActionOrigin: login.formActionOrigin,
++        httpRealm: login.httpRealm,
++        stratacatBrandUuid: login.stratacatBrandUuid || "",
++        timeCreated: login.timeCreated,
++        timeLastUsed: login.timeLastUsed,
++        timePasswordChanged: login.timePasswordChanged,
++        timesUsed: login.timesUsed,
++      };
++    });
++  }
++
++  async removeAllLoginsForBrand(brandUuid) {
++    if (typeof brandUuid !== "string" || !brandUuid.trim()) {
++      return 0;
++    }
++    const targetUuid = brandUuid.trim();
++    this._store.ensureDataReady();
++
++    let removedCount = 0;
++    const remainingLogins = [];
++    for (const login of this._store.data.logins) {
++      if (!login.deleted && (login.stratacatBrandUuid || "") === targetUuid) {
++        removedCount++;
++        continue;
++      }
++      remainingLogins.push(login);
++    }
++
++    if (removedCount > 0) {
++      this._store.data.logins = remainingLogins;
++      this.__decryptedPotentiallyVulnerablePasswords = null;
++      this._store.saveSoon();
++      if (this.#isActive) {
++        Services.obs.notifyObservers(null, "passwordmgr-reload-all");
++      }
++    }
++    return removedCount;
+   }
+ 
+   /**
+@@ -604,6 +775,14 @@
+     },
+     candidateLogins = this._store.data.logins
+   ) {
++    if (
++      !aOptions?.allowUnscoped &&
++      (typeof matchData?.stratacatBrandUuid !== "string" ||
++        !matchData.stratacatBrandUuid.trim())
++    ) {
++      return [[], []];
++    }
++
+     let foundLogins = [],
+       foundIds = [];
+     for (let loginItem of candidateLogins) {
+@@ -636,6 +815,7 @@
+         login.everSynced = loginItem.everSynced;
+         login.timeLastBreachAlertDismissed =
+           loginItem.timeLastBreachAlertDismissed;
++        login.stratacatBrandUuid = loginItem.stratacatBrandUuid || "";
+ 
+         // Any unknown fields along for the ride
+         login.unknownFields = loginItem.encryptedUnknownFields;
+@@ -715,6 +895,7 @@
+         loginInfo.everSynced = login.everSynced;
+         loginInfo.timeLastBreachAlertDismissed =
+           login.timeLastBreachAlertDismissed;
++        loginInfo.stratacatBrandUuid = login.stratacatBrandUuid || "";
+ 
+         // Any unknown fields along for the ride
+         loginInfo.unknownFields = login.encryptedUnknownFields;
+@@ -813,6 +994,11 @@
+           }
+         // Normal cases.
+         // fall through
++        case "stratacatBrandUuid":
++          if ((aLoginItem.stratacatBrandUuid || "") !== (wantedValue || "")) {
++            return false;
++          }
++          break;
+         case "httpRealm":
+         case "id":
+         case "usernameField":
+@@ -933,13 +1119,25 @@
+   _getIdForLogin(login) {
+     this._store.ensureDataReady();
+ 
++    login.QueryInterface(Ci.nsILoginMetaInfo);
++    const brandUuid = (login.stratacatBrandUuid || "").trim();
++    if (!brandUuid && !isFXAHost(login)) {
++      return [null, null];
++    }
++
+     let matchData = {};
+     for (let field of ["origin", "formActionOrigin", "httpRealm"]) {
+       if (login[field] != "") {
+         matchData[field] = login[field];
+       }
+     }
+-    let [logins, ids] = this._searchLogins(matchData);
++    const searchOpts = isFXAHost(login) && !brandUuid
++      ? { allowUnscoped: true }
++      : undefined;
++    if (brandUuid) {
++      matchData.stratacatBrandUuid = brandUuid;
++    }
++    let [logins, ids] = this._searchLogins(matchData, false, searchOpts);
+ 
+     let id = null;
+     let foundLogin = null;
+@@ -1094,8 +1292,11 @@
+    * to lose unencrypted entries (eg, because the user clicked Cancel
+    * instead of entering their primary password)
+    */
+-  _decryptLogins(logins) {
++  _decryptLogins(logins, { nonInteractive = false } = {}) {
+     let result = [];
++    const decryptFn = nonInteractive
++      ? value => this._crypto.decryptNonInteractive(value)
++      : value => this._crypto.decrypt(value);
+ 
+     for (let login of logins) {
+       if (this.#loginIsDeleted(login.guid)) {
+@@ -1104,11 +1305,11 @@
+       }
+ 
+       try {
+-        login.username = this._crypto.decrypt(login.username);
+-        login.password = this._crypto.decrypt(login.password);
++        login.username = decryptFn(login.username);
++        login.password = decryptFn(login.password);
+         // Verify unknownFields actually has a value
+         if (login.unknownFields) {
+-          login.unknownFields = this._crypto.decrypt(login.unknownFields);
++          login.unknownFields = decryptFn(login.unknownFields);
+         }
+       } catch (e) {
+         // If decryption failed (corrupt entry?), just skip it.

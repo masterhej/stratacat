@@ -152,7 +152,10 @@
         "device": { "type": "string", "enum": ["desktop", "mobile"], "description": "Optional viewport and user-agent preset." },
         "user_agent": { "type": "string", "description": "Optional User-Agent string override for this session." },
         "trace": { "type": "boolean", "default": false, "description": "Record action trace, compact snapshots, and error screenshots to download_root/traces/<session>.zip." },
-        "on_error_screenshot": { "type": "boolean", "default": false, "description": "Attach a compact JPEG screenshot path whenever an action fails." }
+        "on_error_screenshot": { "type": "boolean", "default": false, "description": "Attach a compact JPEG screenshot path whenever an action fails." },
+        "durable": { "type": "boolean", "default": false, "description": "Keep session alive across socket disconnects until idle or hard TTL expiry." },
+        "input_profile": { "type": "string", "enum": ["instant", "natural"], "default": "instant", "description": "Input dispatch cadence profile: 'instant' (default) or opt-in 'natural' cadence." },
+        "soft_yield": { "type": "string", "enum": ["hold", "auto", "off"], "default": "hold", "description": "Behavior when live human input occurs in an agent tab: 'hold' until explicit return (default), 'auto' brief yield, or 'off'." }
       },
       "required": ["brand"],
       "outputSchema": {
@@ -190,6 +193,30 @@
           "recovered": { "type": "boolean" },
           "tabs": { "type": "array", "items": { "type": "object" } },
           "lost_tabs": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    {
+      "method": "session.detach",
+      "mcp_tool": "session_detach",
+      "lane": "control",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
+      "description": "Mark the current session durable and detach the socket cleanly without closing tabs so a later client can reattach.",
+      "properties": {
+        "ttl_s": { "type": "integer", "minimum": 1, "maximum": 28800, "description": "Optional idle TTL in seconds to apply while detached (capped by hard_expires_at)." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "detached": { "type": "boolean" },
+          "session_id": { "type": "string" },
+          "durable": { "type": "boolean" },
+          "expires_at": { "type": "integer" },
+          "hard_expires_at": { "type": "integer" }
         }
       }
     },

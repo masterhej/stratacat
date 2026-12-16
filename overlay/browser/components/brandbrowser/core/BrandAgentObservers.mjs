@@ -581,6 +581,7 @@ export class TabNetworkRing {
     requestHeaders = null,
     isPending = null,
     onPruned = null,
+    captureEpoch = 0,
     now = Date.now(),
   } = {}) {
     // Auth retries can repeat modify-request without a matching stop.
@@ -594,6 +595,7 @@ export class TabNetworkRing {
     const entry = {
       id,
       gen,
+      capture_epoch: Number(captureEpoch) || 0,
       method: String(method || "GET").toUpperCase(),
       url: String(url ?? ""),
       type: String(type || "other"),
@@ -782,8 +784,13 @@ export class TabNetworkRing {
     return true;
   }
 
-  getBody(id, { maxBytes = 20000 } = {}) {
-    const record = this._bodies.get(String(id ?? ""));
+  getBody(id, { maxBytes = 20000, captureEpoch = null } = {}) {
+    const key = String(id ?? "");
+    const entry = this._byId.get(key);
+    if (captureEpoch != null && entry && entry.capture_epoch && entry.capture_epoch !== Number(captureEpoch)) {
+      return null;
+    }
+    const record = this._bodies.get(key);
     if (!record) {
       return null;
     }
@@ -834,7 +841,12 @@ export class TabNetworkRing {
     }));
   }
 
-  query({ sinceGen = 0, filter = null, includeBodies = false, maxEntries = 50 } = {}) {
+  clearCapturedBodies() {
+    this._bodies.clear();
+    this._capturedBytes = 0;
+  }
+
+  query({ sinceGen = 0, filter = null, includeBodies = false, maxEntries = 50, captureEpoch = null } = {}) {
     const after = Math.max(0, Number(sinceGen) || 0);
     const limit = Math.max(1, Math.min(this._maxEntries, Number(maxEntries) || 50));
     const urlGlob = filter?.url_glob ? String(filter.url_glob) : null;
@@ -846,6 +858,9 @@ export class TabNetworkRing {
     const matched = [];
     for (const entry of this._entries) {
       if (entry.gen <= after) {
+        continue;
+      }
+      if (captureEpoch != null && entry.capture_epoch && entry.capture_epoch !== Number(captureEpoch)) {
         continue;
       }
       if (urlGlob && !matchGlob(entry.url, urlGlob)) {
@@ -873,7 +888,7 @@ export class TabNetworkRing {
         ...(entry.response_headers ? { response_headers: entry.response_headers } : {}),
       };
       if (includeBodies) {
-        const body = this.getBody(entry.id, { maxBytes: 20000 });
+        const body = this.getBody(entry.id, { maxBytes: 20000, captureEpoch });
         if (body) {
           item.body = body.body;
           item.body_truncated = body.truncated;
@@ -936,6 +951,7 @@ export class TabConsoleRing {
     column = 0,
     timestamp = Date.now(),
     stack = "",
+    captureEpoch = 0,
   } = {}) {
     const rawLevel = String(level ?? "log").toLowerCase();
     const normalized = VALID_CONSOLE_LEVELS.has(rawLevel)
@@ -949,6 +965,7 @@ export class TabConsoleRing {
     const entry = {
       id: `c${gen}`,
       gen,
+      capture_epoch: Number(captureEpoch) || 0,
       level: normalized,
       text: String(text ?? "").slice(0, 4096),
       source: String(source ?? ""),
@@ -964,7 +981,11 @@ export class TabConsoleRing {
     return entry;
   }
 
-  query({ sinceGen = 0, levels = null, maxEntries = 50 } = {}) {
+  clear() {
+    this._entries.length = 0;
+  }
+
+  query({ sinceGen = 0, levels = null, maxEntries = 50, captureEpoch = null } = {}) {
     const after = Math.max(0, Number(sinceGen) || 0);
     const limit = Math.max(1, Math.min(this._maxEntries, Number(maxEntries) || 50));
     const levelSet = Array.isArray(levels) && levels.length
@@ -973,6 +994,9 @@ export class TabConsoleRing {
     const matched = [];
     for (const entry of this._entries) {
       if (entry.gen <= after) {
+        continue;
+      }
+      if (captureEpoch != null && entry.capture_epoch && entry.capture_epoch !== Number(captureEpoch)) {
         continue;
       }
       if (levelSet && !levelSet.has(entry.level)) {

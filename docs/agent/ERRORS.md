@@ -1,6 +1,6 @@
 # Stratacat Agent Error Code Reference
 
-> Generated from `schemas/v1/errors.json` (protocol `1.3`). Do not edit manually.
+> Generated from `schemas/v1/errors.json` (protocol `1.4`). Do not edit manually.
 
 ## CLI Exit Code Families
 
@@ -49,7 +49,17 @@
 | `value_mismatch` | `-32000` | yes | `5` | Re-read the field or use fill mode='type' for masked or custom widgets. |
 | `dialog_pending` | `-32000` | yes | `5` | Call dialog.handle for the pending dialog in session.status before mutating this tab. |
 | `dialog_not_found` | `-32000` | no | `5` | Inspect session.status.pending_dialogs for active dialog IDs. |
-| `handoff_pending` | `-32000` | yes | `7` | Wait on handoff.wait until the human clicks Return to bot; read-only screenshot/status remain allowed. |
+| `handoff_pending` | `-32000` | yes | `7` | Wait on handoff.wait until the human clicks Return to bot. |
+| `read_blocked_handoff` | `-32000` | yes | `7` | Wait for handoff.wait to resolve with status='returned' before reading screenshots, network, console, or scripts from this tab. |
+| `human_owned` | `-32000` | yes | `7` | The tab is controlled by the human operator (for example after pause, takeover, or handoff timeout). Wait for explicit human return. |
+| `tab_yielded` | `-32000` | yes | `7` | Human input caused the tab to yield. Wait for return or resume before issuing new actions. |
+| `auth_phase_active` | `-32000` | yes | `4` | Complete authentication or navigate away before invoking screenshots, eval, console, or network inspection. |
+| `batch_pending` | `-32000` | yes | `5` | Finish or cancel the pending resumable batch continuation before issuing unrelated mutations on this tab. |
+| `vault_locked` | `-32000` | yes | `7` | Ask the human operator to unlock Firefox Primary Password via handoff.request(reason='primary_password'), then retry once unlocked. |
+| `profile_passwords_disabled` | `-32000` | no | `4` | Enable allow_profile_passwords on this brand profile in the Brand Editor or via management brand.update. |
+| `credential_ambiguous` | `-32000` | no | `2` | Call credential.list on the target tab and pass an explicit opaque cred handle. |
+| `credential_not_found` | `-32000` | no | `2` | Call credential.list to inspect available saved logins for this brand and origin. |
+| `geo_override_unavailable_shared_brand` | `-32000` | no | `4` | Remove the geo override or use an isolated brand without shared human tabs. |
 | `handoff_not_found` | `-32000` | no | `5` | Check handoff.status or session.status for active handoff IDs. |
 | `prompt_blocked` | `-32000` | yes | `7` | For WebAuthn/passkeys request a human handoff; for HTTP auth call input.fill_http_auth. |
 | `human_required` | `-32000` | yes | `7` | Request a human handoff with the appropriate reason, then continue with handoff.wait after the human returns control. |

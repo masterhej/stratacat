@@ -542,6 +542,9 @@ const BATCH_PARAMETERS = new Map(Object.entries({
   select_option: ["ref", "value", "values", "label", "index"],
   set: ["ref", "text", "value", "label", "values", "index", "checked", "date", "clear", "mode"],
   upload_file: ["ref", "path", "paths", "asset_ids", "drop"],
+  fill_secret: ["ref", "refs", "slot", "field", "submit"],
+  fill_credential: ["cred", "username_ref", "password_ref", "submit"],
+  generate_password: ["password_ref", "confirm_ref", "username_ref", "username", "request_id", "length", "submit"],
   wait_for: [
     "ref", "selector", "state", "text", "in", "url", "url_pattern", "match",
     "value", "load", "dialog", "new_tab", "download", "network_idle_ms", "any_of", "timeout_ms",
@@ -684,11 +687,31 @@ function validateBatchStep(step, target, errors) {
     validateSetBatchStep(params, errors);
     return;
   }
+  if (action === "fill_secret") {
+    requireString(params, "slot", errors);
+    const hasRef = typeof params.ref === "string" && Boolean(parseFrameRef(params.ref));
+    const hasRefs = Array.isArray(params.refs) && params.refs.length > 0 &&
+      params.refs.every(r => typeof r === "string" && Boolean(parseFrameRef(r)));
+    if (!hasRef && !hasRefs) {
+      errors.push("fill_secret requires ref or non-empty refs with frame-qualified element references");
+    }
+    if (params.field != null && !["password", "username", "totp"].includes(params.field)) {
+      errors.push("field must be one of password, username, totp");
+    }
+    if (params.submit != null && typeof params.submit !== "boolean") {
+      errors.push("submit must be a boolean");
+    }
+    return;
+  }
   const method = action === "wait_for"
     ? "page.wait_for"
     : action === "upload_file"
       ? "file.upload"
-      : "input." + action;
+      : action === "fill_credential"
+        ? "credential.fill"
+        : action === "generate_password"
+          ? "credential.generate_password"
+          : "input." + action;
   errors.push(...validateRpcParams(method, { ...params, ...target }).errors);
 }
 

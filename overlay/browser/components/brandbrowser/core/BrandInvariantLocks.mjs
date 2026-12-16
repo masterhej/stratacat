@@ -8,6 +8,8 @@ export const IMMUTABLE_LOCKS = Object.freeze({
   "layout.css.visited_links_enabled": false,
   "browser.zoom.siteSpecific": false,
   "signon.autofillForms": false,
+  "signon.rustMirror.enabled": false,
+  "services.sync.engine.passwords": false,
   "network.proxy.failover_direct": false,
   "network.proxy.allow_hijacking_localhost": false,
   "network.proxy.socks_remote_dns": true,

@@ -16,6 +16,7 @@ EXTRA_JS_MODULES.brandbrowser += [
     "BrandDeletionService.sys.mjs",
     "BrandFileGuard.sys.mjs",
     "BrandImageSearch.sys.mjs",
+    "BrandLoginScope.sys.mjs",
     "BrandPreferences.sys.mjs",
     "BrandRouter.sys.mjs",
     "BrandTabUnloader.sys.mjs",
@@ -25,11 +26,13 @@ EXTRA_JS_MODULES.brandbrowser += [
 ]
 
 EXTRA_JS_MODULES.brandbrowser.agent += [
+    "agent/BrandAgentActivityService.sys.mjs",
     "agent/BrandAgentArtifactsAndMedia.sys.mjs",
     "agent/BrandAgentCommon.sys.mjs",
     "agent/BrandAgentCookiePersistence.sys.mjs",
     "agent/BrandAgentDialogsAndAuth.sys.mjs",
     "agent/BrandAgentHandoffService.sys.mjs",
+    "agent/BrandAgentLeaseController.sys.mjs",
     "agent/BrandAgentNavigationAndWait.sys.mjs",
     "agent/BrandAgentNetworkObserver.sys.mjs",
     "agent/BrandAgentPolicyEnforcer.sys.mjs",
@@ -37,6 +40,7 @@ EXTRA_JS_MODULES.brandbrowser.agent += [
     "agent/BrandAgentSessionService.sys.mjs",
     "agent/BrandAgentStorageIO.sys.mjs",
     "agent/BrandAgentTabController.sys.mjs",
+    "agent/BrandCredentialService.sys.mjs",
 ]
 
 EXTRA_JS_MODULES.brandbrowser.core += [

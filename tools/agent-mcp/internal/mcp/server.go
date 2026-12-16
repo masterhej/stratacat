@@ -23,6 +23,7 @@ type Options struct {
 	Target  client.Target
 	Session browser.SessionHandle
 	Toolset string
+	Brand   string
 }
 
 type request struct {
@@ -88,15 +89,14 @@ func summarizeToolOutput(toolName string, payload []byte) string {
 		if md := strVal("markdown"); md != "" {
 			return md
 		}
-		if txt := strVal("text"); txt != "" {
-			return txt
-		}
 		var parts []string
 		parts = append(parts, "extract")
 		if u := strVal("url"); u != "" {
 			parts = append(parts, u)
 		}
-		if strVal("forms_compact") != "" {
+		if strVal("text") != "" {
+			parts = append(parts, "text")
+		} else if strVal("forms_compact") != "" {
 			parts = append(parts, "compact")
 		} else {
 			for _, k := range []string{"forms", "links", "tables"} {
@@ -182,8 +182,18 @@ func summarizeToolOutput(toolName string, payload []byte) string {
 			parts = append(parts, "kind="+k)
 		}
 	}
-	if n, ok := obj["completed"].(float64); ok {
-		parts = append(parts, fmt.Sprintf("completed=%d", int(n)))
+	if n, ok := obj["completed_steps"].(float64); ok {
+		if total, okT := obj["total_steps"].(float64); okT && total > 0 {
+			parts = append(parts, fmt.Sprintf("completed=%d/%d", int(n), int(total)))
+		} else {
+			parts = append(parts, fmt.Sprintf("completed=%d", int(n)))
+		}
+	} else if n, ok := obj["completed"].(float64); ok {
+		if total, okT := obj["total_steps"].(float64); okT && total > 0 {
+			parts = append(parts, fmt.Sprintf("completed=%d/%d", int(n), int(total)))
+		} else {
+			parts = append(parts, fmt.Sprintf("completed=%d", int(n)))
+		}
 	}
 	if n, ok := obj["filled"].(float64); ok {
 		parts = append(parts, fmt.Sprintf("filled=%d", int(n)))
@@ -202,6 +212,28 @@ func summarizeToolOutput(toolName string, payload []byte) string {
 	return strings.Join(parts, " ")
 }
 
+func stripDuplicateFields(payload []byte, fields ...string) any {
+	var obj map[string]any
+	if err := json.Unmarshal(payload, &obj); err != nil || obj == nil {
+		return structuredJSONObject(payload)
+	}
+	changed := false
+	for _, f := range fields {
+		if _, exists := obj[f]; exists {
+			delete(obj, f)
+			changed = true
+		}
+	}
+	if !changed {
+		return structuredJSONObject(payload)
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return structuredJSONObject(payload)
+	}
+	return json.RawMessage(out)
+}
+
 func structuredTextResult(toolName string, payload []byte, protoVersion string) toolResult {
 	// Pre-2025-06-18 MCP clients do not read structuredContent, so return JSON
 	// in content text without structuredContent (zero duplication).
@@ -217,8 +249,19 @@ func structuredTextResult(toolName string, payload []byte, protoVersion string) 
 			StructuredContent: sc,
 		}
 	}
+	summary := summarizeToolOutput(toolName, payload)
+	// When extract(mode="markdown") puts the prose directly in content text,
+	// omit the duplicate markdown field from structuredContent (metadata stays).
+	if toolName == "extract" {
+		var probe struct {
+			Markdown string `json:"markdown"`
+		}
+		if json.Unmarshal(payload, &probe) == nil && probe.Markdown != "" {
+			sc = stripDuplicateFields(payload, "markdown")
+		}
+	}
 	return toolResult{
-		Content:           []content{{Type: "text", Text: summarizeToolOutput(toolName, payload)}},
+		Content:           []content{{Type: "text", Text: summary}},
 		StructuredContent: sc,
 	}
 }
@@ -234,6 +277,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err 
 		active:          opts.Session,
 		protocolVersion: latestVersion,
 		toolset:         opts.Toolset,
+		defaultBrand:    strings.TrimSpace(opts.Brand),
 		onNotify: func(method string, params json.RawMessage) {
 			tokens := s.knownTokens()
 			cleaned := browser.ScrubSensitiveJSON(browser.RedactTokenFieldsJSON(params), tokens...)
@@ -439,6 +483,9 @@ func callTool(ctx context.Context, s *session, req request) response {
 	if !ok {
 		return failure(req.ID, -32602, "Unknown tool")
 	}
+	if s != nil && !browser.IsToolAllowedInToolset(s.getToolset(), params.Name) {
+		return failure(req.ID, -32602, "Tool is not enabled in the active toolset")
+	}
 	for _, key := range tool.InputSchema.Required {
 		value := bytes.TrimSpace(params.Args[key])
 		if len(value) == 0 || bytes.Equal(value, []byte("null")) {
@@ -475,9 +522,15 @@ func callTool(ctx context.Context, s *session, req request) response {
 				Content: []content{{Type: "image", Data: image.Base64, MIMEType: image.MIMEType}},
 			})
 		}
+		sc := structuredJSONObject(scrubbed)
+		if os.Getenv("STRATACAT_MCP_DUPLICATE_TEXT_JSON") != "1" {
+			// Avoid duplicating the base64 image payload in structuredContent when it is
+			// already delivered natively via Content[0].Data.
+			sc = stripDuplicateFields(scrubbed, "data_base64")
+		}
 		return success(req.ID, toolResult{
 			Content:           []content{{Type: "image", Data: image.Base64, MIMEType: image.MIMEType}},
-			StructuredContent: structuredJSONObject(scrubbed),
+			StructuredContent: sc,
 		})
 	}
 	return success(req.ID, structuredTextResult(tool.Name, scrubbed, protoVersion))

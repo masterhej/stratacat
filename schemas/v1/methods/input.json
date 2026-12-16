@@ -18,7 +18,9 @@
         "click_count": { "type": "integer", "default": 1, "minimum": 1, "description": "Number of consecutive clicks (e.g. 2 for double-click)." },
         "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during click." },
         "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-action settling mode: observe brief page effects automatically or return immediately." },
-        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." }
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-action change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384)." }
       },
       "required": ["tab_id"],
       "outputSchema": {
@@ -30,7 +32,8 @@
           "dialog": { "type": "object" },
           "new_tabs": { "type": "array", "items": { "type": "object" } },
           "challenge": { "type": "object" },
-          "effects": { "type": "object" }
+          "effects": { "type": "object" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -48,7 +51,9 @@
         "x": { "type": "number", "description": "Viewport X coordinate in CSS pixels." },
         "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels." },
         "steps": { "type": "integer", "default": 1, "minimum": 1, "description": "Optional intermediate pointer move steps." },
-        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during hover." }
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during hover." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-action change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384)." }
       },
       "required": ["tab_id"],
       "outputSchema": {
@@ -56,7 +61,8 @@
         "properties": {
           "outcome": { "type": "string" },
           "x": { "type": "number" },
-          "y": { "type": "number" }
+          "y": { "type": "number" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -78,13 +84,16 @@
         "to_y": { "type": "number", "description": "Destination viewport Y coordinate." },
         "steps": { "type": "integer", "default": 8, "minimum": 1, "description": "Intermediate pointer move steps." },
         "button": { "type": "string", "enum": ["left", "middle", "right", "back", "forward"], "default": "left", "description": "Mouse button held during drag." },
-        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during drag." }
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during drag." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-action change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384)." }
       },
       "required": ["tab_id"],
       "outputSchema": {
         "type": "object",
         "properties": {
-          "outcome": { "type": "string" }
+          "outcome": { "type": "string" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -103,7 +112,9 @@
         "y": { "type": "number", "description": "Optional viewport Y coordinate for wheel scroll." },
         "delta_x": { "type": "number", "default": 0, "description": "Horizontal scroll delta in pixels." },
         "delta_y": { "type": "number", "default": 400, "description": "Vertical scroll delta in pixels." },
-        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during scroll." }
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keyboard modifier keys held during scroll." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-action change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384)." }
       },
       "required": ["tab_id"],
       "outputSchema": {
@@ -111,7 +122,8 @@
         "properties": {
           "outcome": { "type": "string" },
           "scroll_x": { "type": "number" },
-          "scroll_y": { "type": "number" }
+          "scroll_y": { "type": "number" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -131,7 +143,9 @@
         "clear": { "type": "boolean", "default": true, "description": "Clear existing content before entering text." },
         "mode": { "type": "string", "enum": ["auto", "composition", "type", "setter"], "default": "auto", "description": "Input dispatch strategy: 'type' emits per-key keydown/keyup events; 'setter' handles date/time/color/range." },
         "delay_ms": { "type": "integer", "default": 0, "minimum": 0, "maximum": 500, "description": "Delay between keystrokes in milliseconds when mode='type'." },
-        "press_sequentially": { "type": "boolean", "default": false, "description": "Alias enabling per-keystroke typing events." }
+        "press_sequentially": { "type": "boolean", "default": false, "description": "Alias enabling per-keystroke typing events." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-action change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384)." }
       },
       "required": ["tab_id", "ref", "text"],
       "outputSchema": {
@@ -140,7 +154,8 @@
           "outcome": { "type": "string" },
           "mode": { "type": "string" },
           "length": { "type": "integer" },
-          "key_events": { "type": "integer" }
+          "key_events": { "type": "integer" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -156,14 +171,17 @@
       "properties": {
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "ref": { "type": "string", "description": "Optional target element ref." },
-        "text": { "type": "string", "description": "Text to insert." }
+        "text": { "type": "string", "description": "Text to insert." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-action change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384)." }
       },
       "required": ["tab_id", "text"],
       "outputSchema": {
         "type": "object",
         "properties": {
           "outcome": { "type": "string" },
-          "length": { "type": "integer" }
+          "length": { "type": "integer" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -181,7 +199,9 @@
         "key": { "type": "string", "description": "Key name or combo string (e.g. 'Enter', 'ArrowDown', 'Control+A').", "examples": ["Enter", "Control+A"] },
         "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Optional modifier keys held during press." },
         "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-action settling mode: observe brief page effects automatically or return immediately." },
-        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." }
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-action change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384)." }
       },
       "required": ["tab_id", "key"],
       "outputSchema": {
@@ -191,7 +211,8 @@
           "key": { "type": "string" },
           "dialog": { "type": "object" },
           "new_tabs": { "type": "array", "items": { "type": "object" } },
-          "effects": { "type": "object" }
+          "effects": { "type": "object" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -211,7 +232,9 @@
         "index": { "type": "integer", "minimum": 0, "description": "Zero-based option index to select." },
         "values": { "type": "array", "items": { "type": "string" }, "description": "Multiple option values for multi-select elements." },
         "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-action settling mode: observe brief page effects automatically or return immediately." },
-        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." }
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-action settling time in milliseconds (0 to 5000)." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-action change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-action observation data (256 to 16384)." }
       },
       "required": ["tab_id", "ref"],
       "outputSchema": {
@@ -219,7 +242,8 @@
         "properties": {
           "outcome": { "type": "string" },
           "selected": { "type": "array", "items": { "type": "string" } },
-          "effects": { "type": "object" }
+          "effects": { "type": "object" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -242,7 +266,7 @@
             "type": "object",
             "required": ["action"],
             "properties": {
-              "action": { "type": "string", "enum": ["click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "set", "upload_file", "wait_for"], "description": "Action verb to execute in this step." },
+              "action": { "type": "string", "enum": ["click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "set", "upload_file", "wait_for", "fill_secret", "fill_credential", "generate_password"], "description": "Action verb to execute in this step." },
               "ref": { "type": "string", "description": "Target element ref." },
               "x": { "type": "number", "description": "Viewport X coordinate." },
               "y": { "type": "number", "description": "Viewport Y coordinate." },
@@ -287,7 +311,41 @@
               "download": { "type": "boolean", "description": "Wait for agent download." },
               "network_idle_ms": { "type": "integer", "minimum": 1, "description": "Network idle wait duration in ms." },
               "any_of": { "type": "array", "items": { "type": "object" }, "description": "Disjunctive wait_for criteria." },
-              "timeout_ms": { "type": "integer", "minimum": 1, "description": "Step timeout in milliseconds." }
+              "timeout_ms": { "type": "integer", "minimum": 1, "description": "Step timeout in milliseconds." },
+              "refs": { "type": "array", "items": { "type": "string" }, "description": "Multiple target input refs for a fill_secret step." },
+              "secret_ref": { "type": "string", "description": "Secret alias from secrets.json for a fill_secret step." },
+              "secret": {
+                "type": "object",
+                "description": "Inline local secret source descriptor for a fill_secret step.",
+                "properties": {
+                  "source": { "type": "string", "enum": ["generate", "env", "file", "keepassxc", "totp", "command"], "description": "Local secret backend." },
+                  "name": { "type": "string", "description": "Credential or env var name." },
+                  "length": { "type": "integer", "minimum": 12, "maximum": 128, "description": "Generated password length." },
+                  "rotate": { "type": "boolean", "description": "Force generating a fresh password." },
+                  "username": { "type": "string", "description": "Optional username metadata." },
+                  "path": { "type": "string", "description": "Secret file path." },
+                  "field": { "type": "string", "enum": ["password", "username", "totp"], "description": "Secret field." },
+                  "entry": { "type": "string", "description": "KeePassXC entry path." },
+                  "database": { "type": "string", "description": "KeePassXC database path." },
+                  "keyfile": { "type": "string", "description": "KeePassXC keyfile path." },
+                  "keyfile_env": { "type": "string", "description": "Env var for KeePassXC keyfile." },
+                  "password_env": { "type": "string", "description": "Env var for KeePassXC password." },
+                  "seed_env": { "type": "string", "description": "Env var for TOTP seed." },
+                  "argv": { "type": "array", "items": { "type": "string" }, "description": "Argv for command secret." },
+                  "origins": { "type": "array", "items": { "type": "string" }, "description": "Allowed target origins." }
+                },
+                "required": ["source"]
+              },
+              "field": { "type": "string", "enum": ["password", "username", "totp"], "description": "Secret field for a fill_secret step." },
+              "submit": { "type": "boolean", "description": "Submit form after filling a credential or secret." },
+              "cred": { "type": "string", "description": "Opaque brand credential handle for a fill_credential step." },
+              "username_ref": { "type": "string", "description": "Optional username input ref for fill_credential or generate_password." },
+              "username": { "type": "string", "description": "Optional explicit username/email for generate_password." },
+              "password_ref": { "type": "string", "description": "Password input ref for fill_credential or generate_password." },
+              "confirm_ref": { "type": "string", "description": "Optional confirm-password input ref for generate_password." },
+              "request_id": { "type": "string", "description": "Idempotency key for generate_password." },
+              "length": { "type": "integer", "minimum": 12, "maximum": 128, "description": "Generated password length for generate_password." },
+              "slot": { "type": "string", "internal": true, "description": "Internal batch-local slot ID for resumable external secret continuation." }
             }
           }
         },
@@ -296,6 +354,21 @@
         "interactive_only": { "type": "boolean", "default": true, "description": "Filter post-batch snapshot to interactive controls." },
         "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-batch settling mode: observe brief page effects automatically or return immediately." },
         "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-batch settling time in milliseconds (0 to 5000)." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-batch change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-batch observation data (256 to 16384)." },
+        "until": {
+          "type": "object",
+          "description": "Optional bounded postcondition evaluated after the final step completes.",
+          "properties": {
+            "url": { "type": "string", "description": "URL glob pattern to await." },
+            "ref": { "type": "string", "description": "Element ref state to await." },
+            "validation_error": { "type": "boolean", "description": "Stop early if a form validation error appears." },
+            "download": { "type": "boolean", "description": "Await an agent download." },
+            "challenge": { "type": "boolean", "description": "Stop early if a human challenge appears." },
+            "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 30000, "description": "Maximum milliseconds to wait for the postcondition." }
+          }
+        },
+        "verbose": { "type": "boolean", "default": false, "description": "Include full per-step result payloads even when every step succeeds." },
         "timeout_ms": { "type": "integer", "default": 60000, "minimum": 1, "maximum": 120000, "description": "Overall batch deadline in milliseconds (max 120000)." },
         "deadline_ms": { "type": "integer", "internal": true, "minimum": 1, "description": "Internal absolute epoch deadline computed by Go client." }
       },
@@ -305,10 +378,47 @@
         "properties": {
           "outcome": { "type": "string" },
           "completed": { "type": "integer" },
+          "completed_steps": { "type": "integer" },
+          "total_steps": { "type": "integer" },
           "results": { "type": "array", "items": { "type": "object" } },
           "snapshot": { "type": "object" },
           "new_tabs": { "type": "array", "items": { "type": "object" } },
-          "effects": { "type": "object" }
+          "effects": { "type": "object" },
+          "after": { "type": "object" },
+          "continuation": { "type": "object" }
+        }
+      }
+    },
+    {
+      "method": "input.batch_continue",
+      "mcp_tool": null,
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "sensitive_fields": ["secret_value"],
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Internal continuation for resumable external fill_secret steps inside input.batch.",
+      "properties": {
+        "tab_id": { "type": "string", "description": "Target tab identifier." },
+        "batch_id": { "type": "string", "description": "Pending batch identifier." },
+        "step_index": { "type": "integer", "minimum": 0, "description": "Zero-based step index being continued." },
+        "slot": { "type": "string", "description": "Batch-local secret slot identifier." },
+        "target_nonce": { "type": "string", "description": "Single-use target binding nonce from the batch continuation." },
+        "expected_origin": { "type": "string", "description": "Verified origin asserted by the Go broker before secret resolution." },
+        "secret_value": { "type": "string", "internal": true, "sensitive": true, "description": "Internal broker-resolved secret value (redacted everywhere)." },
+        "cancel": { "type": "boolean", "default": false, "description": "Abort and clear the pending batch continuation." }
+      },
+      "required": ["tab_id", "batch_id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outcome": { "type": "string" },
+          "completed": { "type": "integer" },
+          "completed_steps": { "type": "integer" },
+          "total_steps": { "type": "integer" },
+          "results": { "type": "array", "items": { "type": "object" } },
+          "after": { "type": "object" },
+          "continuation": { "type": "object" }
         }
       }
     },
@@ -376,7 +486,7 @@
         "submit": { "type": "boolean", "default": false, "description": "Press Enter after filling the secret." },
         "target_nonce": { "type": "string", "internal": true, "description": "Internal one-shot nonce verified by Gecko before filling." },
         "expected_origin": { "type": "string", "internal": true, "description": "Internal origin assertion verified atomically before filling." },
-        "secret_value": { "type": "string", "internal": true, "description": "Internal resolved credential value supplied only by the local secret broker (redacted everywhere)." }
+        "secret_value": { "type": "string", "internal": true, "sensitive": true, "description": "Internal resolved credential value supplied only by the local secret broker (redacted everywhere)." }
       },
       "required": ["tab_id"],
       "outputSchema": {
@@ -421,8 +531,8 @@
           "required": ["source"]
         },
         "expected_origin": { "type": "string", "internal": true, "description": "Internal origin assertion verified before submitting broker-resolved HTTP auth credentials." },
-        "username": { "type": "string", "internal": true, "description": "Internal broker-resolved username (redacted)." },
-        "password": { "type": "string", "internal": true, "description": "Internal broker-resolved password (redacted)." },
+        "username": { "type": "string", "internal": true, "sensitive": true, "description": "Internal broker-resolved username (redacted)." },
+        "password": { "type": "string", "internal": true, "sensitive": true, "description": "Internal broker-resolved password (redacted)." },
         "cancel": { "type": "boolean", "default": false, "description": "Cancel the HTTP auth prompt instead of submitting credentials." }
       },
       "required": ["tab_id"],

@@ -200,6 +200,8 @@ function summarizeBrand(brand) {
       allow_session_origins: brand.allowSessionOrigins === true,
       allow_eval: brand.allowEval === true,
       allow_sensitive_reads: brand.allowSensitiveReads === true,
+      allow_profile_passwords: brand.allowProfilePasswords === true,
+      input_profile: brand.inputProfile === "natural" ? "natural" : "instant",
       permissions,
       max_sessions: maxSessions,
       max_sessions_per_brand: maxSessions,
@@ -1002,6 +1004,8 @@ async function applyBrandExtras(brandUuid, spec, { notifyLiveSessions = null } =
     const origins = validateAgentOrigins(a);
     const maxSessions = a.max_sessions_per_brand ?? a.max_sessions ?? a.maxSessions;
     const allowSensitiveReads = a.allow_sensitive_reads ?? a.allowSensitiveReads;
+    const allowProfilePasswords = a.allow_profile_passwords ?? a.allowProfilePasswords;
+    const inputProfile = a.input_profile ?? a.inputProfile;
     await BrandCatalog.setBrandAgentPolicy(brandUuid, {
       agentAllowed: a.enabled ?? a.agentAllowed,
       navigate_allow: origins.navigate_allow ?? origins.allowedOrigins,
@@ -1013,6 +1017,18 @@ async function applyBrandExtras(brandUuid, spec, { notifyLiveSessions = null } =
         ? {
             allow_sensitive_reads: Boolean(allowSensitiveReads),
             allowSensitiveReads: Boolean(allowSensitiveReads),
+          }
+        : {}),
+      ...(allowProfilePasswords !== undefined
+        ? {
+            allow_profile_passwords: Boolean(allowProfilePasswords),
+            allowProfilePasswords: Boolean(allowProfilePasswords),
+          }
+        : {}),
+      ...(inputProfile !== undefined
+        ? {
+            input_profile: String(inputProfile),
+            inputProfile: String(inputProfile),
           }
         : {}),
       ...(validatedPermissions !== undefined

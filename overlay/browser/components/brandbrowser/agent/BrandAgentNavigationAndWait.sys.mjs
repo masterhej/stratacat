@@ -29,16 +29,102 @@ import {
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 
 const WAIT_POLL_MS = 50;
+const WAIT_DOM_SAFETY_MS = 250;
 const EFFECT_POLL_MS = 40;
 const EFFECT_PROBE_TIMEOUT_MS = 250;
 const CHALLENGE_SCAN_TIMEOUT_MS = 250;
 const SECRET_NONCE_TTL_MS = 5000;
 const MAX_SECRET_NONCES = 64;
+const OBS_CACHE_MAX_REVS = 2;
+const OBS_CACHE_MAX_BYTES = 65536;
 
 const textEncoder = new TextEncoder();
 
 function byteLength(value) {
   return textEncoder.encode(JSON.stringify(value)).byteLength;
+}
+
+function fnv1aHex(str) {
+  let h = 0x811c9dc5;
+  const s = String(str ?? "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+function keyItems(items, section) {
+  const map = new Map();
+  if (!Array.isArray(items)) return map;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item || typeof item !== "object") continue;
+    const key = item.ref ? `${section}:${item.ref}` : `${section}:${item.kind ?? ""}:${item.text ?? item.name ?? i}`;
+    map.set(key, item);
+  }
+  return map;
+}
+
+function computeObservationDelta(prevObs, nextObs) {
+  const added = [];
+  const updated = [];
+  const removed = [];
+  for (const section of ["actions", "forms", "blockers", "messages"]) {
+    const prevMap = keyItems(prevObs?.[section], section);
+    const nextMap = keyItems(nextObs?.[section], section);
+    for (const [k, v] of nextMap.entries()) {
+      if (!prevMap.has(k)) {
+        added.push({ section, ...v });
+      } else if (JSON.stringify(prevMap.get(k)) !== JSON.stringify(v)) {
+        updated.push({ section, ...v });
+      }
+    }
+    for (const k of prevMap.keys()) {
+      if (!nextMap.has(k)) {
+        removed.push(k);
+      }
+    }
+  }
+  const changedFields = {};
+  for (const field of ["title", "ready_state", "kind", "needs_human", "human_reason", "challenge", "pending_dialogs"]) {
+    if (JSON.stringify(prevObs?.[field]) !== JSON.stringify(nextObs?.[field])) {
+      if (nextObs?.[field] !== undefined) {
+        changedFields[field] = nextObs[field];
+      }
+    }
+  }
+  return { added, updated, removed, changedFields };
+}
+
+function compactObservationObject(obs) {
+  const out = { ...obs };
+  for (const key of ["blockers", "forms", "messages", "pending_dialogs", "images"]) {
+    if (Array.isArray(out[key]) && out[key].length === 0) {
+      delete out[key];
+    }
+  }
+  if (Array.isArray(out.kinds) && out.kinds.length <= 1) {
+    delete out.kinds;
+  }
+  if (out.frames && out.frames.ok === 1 && (!out.frames.blocked || out.frames.blocked.length === 0)) {
+    delete out.frames;
+  }
+  return out;
+}
+
+function compactBatchStepResult(res) {
+  if (!res || typeof res !== "object") return res;
+  if (res.outcome !== "done" && res.outcome !== "matched" && res.outcome !== "filled") {
+    return res;
+  }
+  const compact = { outcome: res.outcome };
+  for (const key of ["ref", "selected", "filled", "cred", "created", "files", "matched_index", "dialog", "new_tabs"]) {
+    if (res[key] !== undefined) {
+      compact[key] = res[key];
+    }
+  }
+  return compact;
 }
 
 function documentSignals(record) {
@@ -108,6 +194,7 @@ export class BrandAgentNavigationAndWait {
     assertSessionMutable = null,
     onTabMutated = null,
     uploadFiles = null,
+    credentialService = null,
     now = () => Date.now(),
     setTimer = (fn, ms) => setTimeout(fn, ms),
     clearTimer = id => clearTimeout(id),
@@ -141,11 +228,17 @@ export class BrandAgentNavigationAndWait {
       : () => {};
     this._onTabMutated = typeof onTabMutated === "function" ? onTabMutated : () => {};
     this._uploadFiles = uploadFiles ?? (() => ({ outcome: "unsupported", detail: "File uploads are unavailable" }));
+    this._credentialService = credentialService ?? null;
     this._now = now;
     this._setTimer = setTimer;
     this._clearTimer = clearTimer;
     this._secretNonces = new Map();
     this._activeTimers = new Set();
+    this._obsRevSeq = 0;
+  }
+
+  setCredentialService(service) {
+    this._credentialService = service ?? null;
   }
 
   _trackTimer(fn, ms) {
@@ -290,6 +383,8 @@ export class BrandAgentNavigationAndWait {
     timeout_ms = 30000,
     beforeunload = null,
     bypass_cache = false,
+    after = "none",
+    after_max_bytes = 2048,
   } = {}) {
     const record = this._tab(session, tab_id);
     const browser = record.browser;
@@ -419,7 +514,8 @@ export class BrandAgentNavigationAndWait {
         ...navResult,
       };
       await this._onTabMutated(session, record);
-      return await this.annotateChallenge(session, record, result, { forceScan: true });
+      const annotated = await this.annotateChallenge(session, record, result, { forceScan: true });
+      return await this.attachAfterPayload(session, record, annotated, { after, after_max_bytes });
     } finally {
       if (effectiveWaitUntil === "none" && beforeunload != null) {
         const expectedOverride = record.beforeUnloadOverride;
@@ -576,7 +672,7 @@ export class BrandAgentNavigationAndWait {
       .filter(text => typeof text === "string" && text)
       .slice(0, 10)
       .map(text => ({ kind: errors.has(text) ? "error" : "notice", text }));
-    return budgetObservation({
+    const rawObs = {
       url: raw.url ?? "", title: raw.title ?? "", ready_state: raw.ready_state ?? "",
       snapshot_gen: context.snapshotGen, kind, kinds, needs_human,
       ...(needs_human && human_reason ? { human_reason } : {}),
@@ -586,7 +682,139 @@ export class BrandAgentNavigationAndWait {
       actions: raw.actions ?? [], messages,
       ...(params.include_images !== false ? { images: raw.images ?? [] } : {}),
       pending_dialogs: pendingDialogs,
-    }, Math.max(256, params.max_bytes ?? 8192));
+    };
+
+    const currentInner = pageIdentity(record).innerWindowId;
+    const currentEpoch = numberOrZero(record.leaseEpoch ?? session.leaseEpoch);
+    const hashInput = JSON.stringify({
+      url: rawObs.url, title: rawObs.title, kind: rawObs.kind,
+      needs_human: rawObs.needs_human, human_reason: rawObs.human_reason ?? "",
+      actions: rawObs.actions, forms: rawObs.forms, blockers: rawObs.blockers,
+      messages: rawObs.messages, pending_dialogs: rawObs.pending_dialogs,
+    });
+    const hash = fnv1aHex(hashInput);
+    const rev = `r${++this._obsRevSeq}-${hash}`;
+    const maxBytes = Math.max(256, params.max_bytes ?? 8192);
+    const formatted = params.format === "compact" ? compactObservationObject(rawObs) : rawObs;
+    const fullObs = budgetObservation({ rev, ...formatted }, maxBytes);
+
+    if (!(record.observationCache instanceof Map)) {
+      record.observationCache = new Map();
+    }
+    const prevEntry = params.since_rev ? record.observationCache.get(String(params.since_rev)) ?? null : null;
+    if (byteLength(rawObs) <= OBS_CACHE_MAX_BYTES) {
+      record.observationCache.set(rev, {
+        rev,
+        hash,
+        url: rawObs.url,
+        innerWindowId: currentInner,
+        leaseEpoch: currentEpoch,
+        obs: rawObs,
+      });
+      while (record.observationCache.size > OBS_CACHE_MAX_REVS) {
+        const oldest = record.observationCache.keys().next().value;
+        record.observationCache.delete(oldest);
+      }
+    }
+
+    if (params.since_rev) {
+      const sameDoc = Boolean(
+        prevEntry &&
+        prevEntry.url === rawObs.url &&
+        prevEntry.innerWindowId === currentInner &&
+        prevEntry.leaseEpoch === currentEpoch,
+      );
+      if (!sameDoc) {
+        return budgetObservation({ ...fullObs, full: true, reset: true }, maxBytes);
+      }
+      if (prevEntry.hash === hash) {
+        return {
+          rev,
+          base_rev: String(params.since_rev),
+          unchanged: true,
+          snapshot_gen: context.snapshotGen,
+        };
+      }
+      const { added, updated, removed, changedFields } = computeObservationDelta(prevEntry.obs, rawObs);
+      const deltaPayload = {
+        rev,
+        base_rev: String(params.since_rev),
+        unchanged: false,
+        snapshot_gen: context.snapshotGen,
+        ...changedFields,
+        ...(added.length ? { added } : {}),
+        ...(updated.length ? { updated } : {}),
+        ...(removed.length ? { removed } : {}),
+      };
+      if (byteLength(deltaPayload) <= Math.min(maxBytes, byteLength(fullObs))) {
+        return deltaPayload;
+      }
+      return budgetObservation({ ...fullObs, full: true }, maxBytes);
+    }
+
+    return fullObs;
+  }
+
+  async attachAfterPayload(session, record, result, { after = "none", after_max_bytes = 2048 } = {}) {
+    if (!after || after === "none" || !result || typeof result !== "object") {
+      return result;
+    }
+    if (["lease_revoked", "batch_continue", "dialog_opened", "prompt_blocked"].includes(result.outcome)) {
+      return result;
+    }
+    if (!session || !record || !session.tabs?.has?.(record.id)) {
+      return result;
+    }
+    if (record.state === "handoff" || record.state === "suspended" || record.ownership === "human") {
+      return result;
+    }
+    const budget = Math.max(256, Math.min(16384, Number(after_max_bytes) || 2048));
+    try {
+      if (after === "observe") {
+        result.after = await this.observePage(session, {
+          tab_id: record.id,
+          max_bytes: budget,
+          format: "compact",
+          include_images: false,
+        });
+      } else if (after === "changes") {
+        let lastRev = null;
+        if (record.observationCache instanceof Map && record.observationCache.size > 0) {
+          for (const key of record.observationCache.keys()) {
+            lastRev = key;
+          }
+        }
+        if (lastRev) {
+          result.after = await this.observePage(session, {
+            tab_id: record.id,
+            since_rev: lastRev,
+            max_bytes: budget,
+            format: "compact",
+            include_images: false,
+          });
+        } else if (result.effects && typeof result.effects === "object") {
+          result.after = {
+            verdict: result.effects.verdict,
+            url: result.effects.url,
+            title: result.effects.title,
+            kind: result.effects.kind,
+            needs_human: result.effects.needs_human,
+            ...(result.effects.errors?.length ? { errors: result.effects.errors } : {}),
+            ...(result.effects.notices?.length ? { notices: result.effects.notices } : {}),
+            ...(result.effects.invalid?.length ? { invalid: result.effects.invalid } : {}),
+            ...(result.effects.opened?.length ? { opened: result.effects.opened } : {}),
+          };
+        } else {
+          result.after = await this.observePage(session, {
+            tab_id: record.id,
+            max_bytes: budget,
+            format: "compact",
+            include_images: false,
+          });
+        }
+      }
+    } catch {}
+    return result;
   }
 
   async findElements(session, params) {
@@ -679,47 +907,97 @@ export class BrandAgentNavigationAndWait {
       let idleSince = start;
       let dom = {};
       let navigated = false;
+      const pushDriven = armed?.push === true;
+      let wakeResolve = null;
+      let dirty = true;
+      const triggerWake = () => {
+        dirty = true;
+        if (wakeResolve) {
+          const fn = wakeResolve;
+          wakeResolve = null;
+          fn();
+        }
+      };
+      const onDomActivity = () => triggerWake();
+      const onDialogWake = () => triggerWake();
+      const onCancelWake = () => triggerWake();
+      record.domActivityWaiters?.add?.(onDomActivity);
+      record.dialogWaiters?.add?.(onDialogWake);
+      record.activeObservers?.add?.(onCancelWake);
+      const unsubNet = record.network?.onActivityChange?.(triggerWake) ?? (() => {});
       const scan = () => this.detectPageChallenge(session, record, {
         forceScan: true,
         scanTimeoutMs: dialogs().length ? 0 : Math.min(CHALLENGE_SCAN_TIMEOUT_MS, end - this._now()),
       });
       let challengeScan;
-      while (this._now() < end) {
-        if (!leased()) return { outcome: "lease_revoked" };
-        if (dialogs().length) break;
-        const current = pageIdentity(record);
-        const justNavigated = !navigated && (current.innerWindowId !== baseline.innerWindowId || current.url !== baseline.url);
-        if (justNavigated) {
-          navigated = true;
-          dom = {};
+      try {
+        while (this._now() < end) {
+          if (!leased()) return { outcome: "lease_revoked" };
+          if (dialogs().length) break;
+          const current = pageIdentity(record);
+          const justNavigated = !navigated && (current.innerWindowId !== baseline.innerWindowId || current.url !== baseline.url);
+          if (justNavigated) {
+            navigated = true;
+            dom = {};
+            dirty = true;
+          }
+          if (!pushDriven || dirty) {
+            dirty = false;
+            const signals = await this._boundedProbe(() => navigated
+              ? this._actorForTab(record)?.pageState?.({}, context)
+              : actor?.collectEffects?.({ ref }, context), end - this._now());
+            if (!leased() || signals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
+            if (navigated) {
+              if (["interactive", "complete"].includes(signals?.ready_state)) break;
+            } else if (signals?.outcome === "navigated") {
+              navigated = true;
+              dom = {};
+            } else if (signals) {
+              dom = signals;
+            }
+          }
+          if (dialogs().length) break;
+          const now = this._now();
+          const pending = inFlight();
+          if (pending) idleSince = null;
+          else idleSince ??= now;
+          if (!navigated && !pending) {
+            if (!dom.dom_changed && now - start >= 100 &&
+                (record.network?.completionSeq ?? 0) === baseline.netCompletionSeq) break;
+            if (now - (dom.lastMutationAt || start) >= 100 && now - idleSince >= 150) break;
+          }
+          if (now >= end) break;
+          let sleepMs;
+          if (pushDriven) {
+            if (navigated || pending) {
+              sleepMs = end - now;
+            } else if (!dom.dom_changed && (record.network?.completionSeq ?? 0) === baseline.netCompletionSeq) {
+              sleepMs = Math.min(end - now, Math.max(1, (start + 100) - now));
+            } else {
+              const targetAt = Math.max((dom.lastMutationAt || start) + 100, (idleSince ?? now) + 150);
+              sleepMs = Math.min(end - now, Math.max(1, targetAt - now));
+            }
+          } else {
+            sleepMs = Math.min(EFFECT_POLL_MS, end - now);
+          }
+          if (end - now <= EFFECT_POLL_MS) challengeScan = scan();
+          await new Promise(resolve => {
+            const timer = this._trackTimer(() => {
+              wakeResolve = null;
+              resolve();
+            }, sleepMs);
+            wakeResolve = () => {
+              this._untrackTimer(timer);
+              wakeResolve = null;
+              resolve();
+            };
+          });
         }
-        const signals = await this._boundedProbe(() => navigated
-          ? this._actorForTab(record)?.pageState?.({}, context)
-          : actor?.collectEffects?.({ ref }, context), end - this._now());
-        if (!leased() || signals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
-        if (navigated) {
-          if (["interactive", "complete"].includes(signals?.ready_state)) break;
-        } else if (signals?.outcome === "navigated") {
-          navigated = true;
-          dom = {};
-        } else if (signals) {
-          dom = signals;
-        }
-        if (dialogs().length) break;
-        const now = this._now();
-        const pending = inFlight();
-        if (pending) idleSince = null;
-        else idleSince ??= now;
-        if (!navigated && !pending) {
-          if (!dom.dom_changed && now - start >= 100 &&
-              (record.network?.completionSeq ?? 0) === baseline.netCompletionSeq) break;
-          if (now - (dom.lastMutationAt || start) >= 100 && now - idleSince >= 150) break;
-        }
-        if (now >= end) break;
-        // Use the final poll interval for the challenge scan even if a
-        // long-running request keeps the network busy for the entire window.
-        if (end - now <= EFFECT_POLL_MS) challengeScan = scan();
-        await new Promise(resolve => this._trackTimer(resolve, Math.min(EFFECT_POLL_MS, end - now)));
+      } finally {
+        record.domActivityWaiters?.delete?.(onDomActivity);
+        record.dialogWaiters?.delete?.(onDialogWake);
+        record.activeObservers?.delete?.(onCancelWake);
+        unsubNet();
       }
 
       if (!leased()) return { outcome: "lease_revoked" };
@@ -813,82 +1091,184 @@ export class BrandAgentNavigationAndWait {
       record,
       () => actor.performInput(action, params, {
         chooserGrant,
+        inputProfile: session.inputProfile ?? "instant",
         ...this.actorContext(session, record),
         snapshotGen: record.snapshotGen,
       }),
       { allowSuspended: true },
     ));
-    if (result?.effects || result?.outcome === "lease_revoked") return result;
+    if (result?.outcome === "lease_revoked") return result;
+    if (result?.effects) {
+      return this.attachAfterPayload(session, record, result, params);
+    }
     if (result?.outcome === "done") attachDelta(result, before, pageIdentity(record));
     const out = result ?? { outcome: "input_failed", detail: "no actor response" };
-    return this.annotateChallenge(session, record, out, { forceScan: Boolean(out.delta) });
+    const annotated = await this.annotateChallenge(session, record, out, { forceScan: Boolean(out.delta) });
+    return this.attachAfterPayload(session, record, annotated, params);
   }
 
   async uploadFiles(session, params) {
     const record = this._tab(session, params.tab_id);
-    return this._withActionEffects(session, record, {
+    const res = await this._withActionEffects(session, record, {
       settle: params.settle, settle_ms: params.settle_ms, defaultSettleMs: 1500, ref: params.ref,
     }, () => this._uploadFiles(session, params));
+    return this.attachAfterPayload(session, record, res, params);
   }
 
-  async inputBatch(session, params) {
-    const record = this._tab(session, params.tab_id);
-    const deadline = params.deadline_ms ?? (this._now() + (params.timeout_ms ?? 60000));
-    const lastTarget = params.steps.findLast(step => step.ref || step.params?.ref);
-    let interrupted = false;
-    const response = await this._withActionEffects(session, record, {
-      settle: params.settle, settle_ms: params.settle_ms, defaultSettleMs: 1500,
-      ref: lastTarget?.ref ?? lastTarget?.params?.ref, deadlineMs: deadline,
-    }, async () => {
-      const results = [];
-      let failure;
-      let completed = 0;
-      let dialog, prompt;
-      for (const { action, ...fields } of params.steps) {
-        const remaining = deadline - this._now();
-        if (remaining <= 0) {
-          failure ??= "timeout";
-          break;
-        }
-        if (failure && (fields.if_ok ?? fields.params?.if_ok) === true) {
-          results.push({ outcome: "skipped", reason: "prior_step_failed" });
-          continue;
-        }
-        this._assertSessionMutable(session, this._tab(session, params.tab_id));
-        const args = Object.fromEntries(Object.entries(fields.params ?? fields)
-          .filter(([key, value]) => key !== "if_ok" && value != null));
-        args.tab_id = params.tab_id;
-        args.settle = "none";
-        let result;
-        if (action === "wait_for") {
-          args.timeout_ms = Math.min(remaining, Number(args.timeout_ms) || 10000);
-          result = await this.waitFor(session, args);
-        } else if (action === "upload_file") {
-          result = await this._uploadFiles(session, args);
-        } else {
-          result = await this.performInput(session, action, args);
-        }
-        results.push(result);
-        if (result.outcome === "done" || result.outcome === "matched") {
-          completed++;
-          continue;
-        }
-        failure ??= result.outcome;
-        if (["dialog_opened", "prompt_blocked", "lease_revoked", "human_required"].includes(result.outcome)) {
-          interrupted = true;
-          dialog = result.dialog;
-          prompt = result.prompt;
-          break;
-        }
-        if (!params.continue_on_error) break;
+  async _executeBatchFrom(session, record, state) {
+    const { params, deadline, results } = state;
+    let { stepIndex, failure, completed, dialog, prompt, interrupted } = state;
+    for (; stepIndex < params.steps.length; stepIndex++) {
+      const { action, ...fields } = params.steps[stepIndex];
+      const remaining = deadline - this._now();
+      if (remaining <= 0) {
+        failure ??= "timeout";
+        break;
       }
-      return {
-        outcome: failure ?? "done", completed_steps: completed, total_steps: params.steps.length, results,
-        ...(dialog ? { dialog } : {}), ...(prompt ? { prompt } : {}),
-        ...(failure && completed && !interrupted ? { _allowEffectsOnPartial: true } : {}),
-      };
-    });
+      if (failure && (fields.if_ok ?? fields.params?.if_ok) === true) {
+        results.push({ outcome: "skipped", reason: "prior_step_failed" });
+        continue;
+      }
+      this._assertSessionMutable(session, this._tab(session, params.tab_id), { allowBatchPending: true });
+      const args = Object.fromEntries(Object.entries(fields.params ?? fields)
+        .filter(([key, value]) => key !== "if_ok" && value != null));
+      args.tab_id = params.tab_id;
+      args.settle = "none";
+
+      if (action === "fill_secret") {
+        const targets = [];
+        if (typeof args.ref === "string" && args.ref.trim()) targets.push(args.ref.trim());
+        if (Array.isArray(args.refs)) {
+          for (const r of args.refs) {
+            if (typeof r === "string" && r.trim()) targets.push(r.trim());
+          }
+        }
+        if (!targets.length || !args.slot) {
+          const errRes = { outcome: "invalid_params", detail: "fill_secret batch step requires slot and ref(s)" };
+          results.push(errRes);
+          failure ??= errRes.outcome;
+          if (!params.continue_on_error) break;
+          continue;
+        }
+        const inspected = await this.inspectSecretTarget(session, { tab_id: params.tab_id, ref: targets[0] });
+        const batchId = `batch-${randomHexToken(8)}`;
+        const contState = {
+          batchId,
+          sessionId: session.id,
+          tabId: record.id,
+          leaseEpoch: numberOrZero(record.leaseEpoch ?? session.leaseEpoch),
+          stepIndex,
+          refIndex: 0,
+          targets,
+          slot: String(args.slot),
+          field: String(args.field ?? "password"),
+          submit: Boolean(args.submit),
+          params,
+          deadline,
+          results,
+          failure,
+          completed,
+          dialog,
+          prompt,
+          interrupted,
+          expiresAt: Math.min(deadline, this._now() + SECRET_NONCE_TTL_MS),
+          cancel: () => {
+            if (record.batchContinuation === contState) {
+              record.batchContinuation = null;
+            }
+          },
+        };
+        record.batchContinuation = contState;
+        return {
+          outcome: "batch_continue",
+          continuation: {
+            batch_id: batchId,
+            step_index: stepIndex,
+            slot: contState.slot,
+            origin: inspected.origin,
+            input_type: inspected.input_type,
+            is_sensitive: inspected.is_sensitive,
+            target_nonce: inspected.target_nonce,
+          },
+        };
+      }
+
+      let result;
+      if (action === "wait_for") {
+        args.timeout_ms = Math.min(remaining, Number(args.timeout_ms) || 10000);
+        result = await this.waitFor(session, args);
+      } else if (action === "upload_file") {
+        result = await this._uploadFiles(session, args);
+      } else if (action === "fill_credential") {
+        if (!this._credentialService?.fillCredential) {
+          throw agentError("profile_passwords_disabled", "Profile credential service is unavailable");
+        }
+        result = await this._credentialService.fillCredential(session, args);
+      } else if (action === "generate_password") {
+        if (!this._credentialService?.generatePassword) {
+          throw agentError("profile_passwords_disabled", "Profile credential service is unavailable");
+        }
+        result = await this._credentialService.generatePassword(session, args);
+      } else {
+        result = await this.performInput(session, action, args);
+      }
+      results.push(result);
+      if (result.outcome === "done" || result.outcome === "matched" || result.outcome === "filled") {
+        completed++;
+        continue;
+      }
+      failure ??= result.outcome;
+      if (["dialog_opened", "prompt_blocked", "lease_revoked", "human_required"].includes(result.outcome)) {
+        interrupted = true;
+        dialog = result.dialog;
+        prompt = result.prompt;
+        break;
+      }
+      if (!params.continue_on_error) break;
+    }
+
+    const outOutcome = failure ?? "done";
+    const finalResults = outOutcome === "done" && !params.verbose
+      ? results.map(compactBatchStepResult)
+      : results;
+    return {
+      outcome: outOutcome,
+      completed,
+      completed_steps: completed,
+      total_steps: params.steps.length,
+      results: finalResults,
+      ...(dialog ? { dialog } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(interrupted ? { _interrupted: true } : {}),
+      ...(failure && completed && !interrupted ? { _allowEffectsOnPartial: true } : {}),
+    };
+  }
+
+  async _finalizeBatchResponse(session, record, params, deadline, response) {
+    if (response?.outcome === "batch_continue") {
+      return response;
+    }
+    const interrupted = Boolean(response._interrupted);
+    delete response._interrupted;
     delete response._allowEffectsOnPartial;
+
+    if (params.until && typeof params.until === "object" && !interrupted && response.outcome !== "lease_revoked") {
+      const rem = Math.min(Number(params.until.timeout_ms) || 5000, Math.max(0, deadline - this._now()));
+      if (rem > 0) {
+        const untilCriteria = [];
+        if (params.until.url) untilCriteria.push({ url: params.until.url });
+        if (params.until.ref) untilCriteria.push({ ref: params.until.ref, state: "visible" });
+        if (params.until.download) untilCriteria.push({ download: true });
+        if (untilCriteria.length) {
+          response.until = await this.waitFor(session, {
+            tab_id: params.tab_id,
+            any_of: untilCriteria,
+            timeout_ms: rem,
+          });
+        }
+      }
+    }
+
     if (params.snapshot_after && !interrupted && response.outcome !== "lease_revoked") {
       if (this._now() >= deadline) {
         if (response.outcome === "done") response.outcome = "timeout";
@@ -900,9 +1280,105 @@ export class BrandAgentNavigationAndWait {
         });
       }
     }
-    if (response.effects || response.outcome === "lease_revoked") return response;
-    const lastRecord = session.tabs?.get?.(String(params.tab_id)) ?? null;
-    return this.annotateChallenge(session, lastRecord, response);
+    if (response.outcome === "lease_revoked") return response;
+    if (!response.effects) {
+      const lastRecord = session.tabs?.get?.(String(params.tab_id)) ?? null;
+      await this.annotateChallenge(session, lastRecord, response);
+    }
+    return this.attachAfterPayload(session, record, response, params);
+  }
+
+  async inputBatch(session, params) {
+    const record = this._tab(session, params.tab_id);
+    const deadline = params.deadline_ms ?? (this._now() + (params.timeout_ms ?? 60000));
+    const lastTarget = params.steps.findLast(step => step.ref || step.params?.ref);
+    const response = await this._withActionEffects(session, record, {
+      settle: params.settle, settle_ms: params.settle_ms, defaultSettleMs: 1500,
+      ref: lastTarget?.ref ?? lastTarget?.params?.ref, deadlineMs: deadline,
+    }, () => this._executeBatchFrom(session, record, {
+      params,
+      deadline,
+      stepIndex: 0,
+      results: [],
+      failure: undefined,
+      completed: 0,
+      dialog: undefined,
+      prompt: undefined,
+      interrupted: false,
+    }));
+    return this._finalizeBatchResponse(session, record, params, deadline, response);
+  }
+
+  async inputBatchContinue(session, params) {
+    const record = this._tab(session, params.tab_id);
+    const cont = record.batchContinuation;
+    if (params.cancel) {
+      if (cont && (!params.batch_id || cont.batchId === params.batch_id)) {
+        record.batchContinuation = null;
+      }
+      return { outcome: "cancelled" };
+    }
+    if (!cont || cont.batchId !== String(params.batch_id ?? "")) {
+      throw agentError("secret_target_invalid", "Missing or expired batch continuation");
+    }
+    if (cont.sessionId !== session.id || cont.tabId !== record.id ||
+        cont.leaseEpoch !== numberOrZero(record.leaseEpoch ?? session.leaseEpoch) ||
+        cont.stepIndex !== Number(params.step_index) ||
+        cont.slot !== String(params.slot ?? "") ||
+        cont.expiresAt <= this._now()) {
+      record.batchContinuation = null;
+      throw agentError("secret_target_invalid", "Batch continuation binding mismatch or expired");
+    }
+    const targetRef = cont.targets[cont.refIndex];
+    const isLastRef = cont.refIndex === cont.targets.length - 1;
+    // Clear continuation while executing; re-set if another ref in targets remains.
+    record.batchContinuation = null;
+    const fillRes = await this.fillSecret(session, {
+      tab_id: params.tab_id,
+      ref: targetRef,
+      field: cont.field,
+      submit: cont.submit && isLastRef,
+      target_nonce: params.target_nonce,
+      expected_origin: params.expected_origin,
+      secret_value: params.secret_value,
+    });
+    if (!isLastRef) {
+      const nextRefIndex = cont.refIndex + 1;
+      const inspected = await this.inspectSecretTarget(session, {
+        tab_id: params.tab_id,
+        ref: cont.targets[nextRefIndex],
+      });
+      cont.refIndex = nextRefIndex;
+      cont.expiresAt = Math.min(cont.deadline, this._now() + SECRET_NONCE_TTL_MS);
+      record.batchContinuation = cont;
+      return {
+        outcome: "batch_continue",
+        continuation: {
+          batch_id: cont.batchId,
+          step_index: cont.stepIndex,
+          slot: cont.slot,
+          origin: inspected.origin,
+          input_type: inspected.input_type,
+          is_sensitive: inspected.is_sensitive,
+          target_nonce: inspected.target_nonce,
+        },
+      };
+    }
+
+    cont.results.push({
+      outcome: fillRes.outcome,
+      ...(cont.targets.length > 1 ? { filled: cont.targets.length } : {}),
+    });
+    cont.completed += 1;
+    const lastTarget = cont.params.steps.findLast(step => step.ref || step.params?.ref);
+    const response = await this._withActionEffects(session, record, {
+      settle: cont.params.settle, settle_ms: cont.params.settle_ms, defaultSettleMs: 1500,
+      ref: lastTarget?.ref ?? lastTarget?.params?.ref, deadlineMs: cont.deadline,
+    }, () => this._executeBatchFrom(session, record, {
+      ...cont,
+      stepIndex: cont.stepIndex + 1,
+    }));
+    return this._finalizeBatchResponse(session, record, cont.params, cont.deadline, response);
   }
 
   _pruneExpiredSecretNonces(now = this._now()) {
@@ -1115,6 +1591,11 @@ export class BrandAgentNavigationAndWait {
         }];
     const expectsDialog = criteria.some(c => c && c.dialog === true);
     const expectsIdle = criteria.some(c => c && c.network_idle_ms != null);
+    const hasDomCriteria = criteria.some(c => c && (
+      c.selector != null || c.text != null || c.ref != null || c.value != null ||
+      c.state != null || c.load != null
+    ));
+    const hasValueCriteria = criteria.some(c => c && c.value != null);
 
     if (!expectsDialog) {
       const existingDialogs = this.dialogsAndAuth.pendingDialogsForTab(session, initialRecord.id);
@@ -1154,8 +1635,25 @@ export class BrandAgentNavigationAndWait {
     initialRecord.activeObservers?.add?.(cancelObserver);
     initialRecord.dialogWaiters?.add?.(onDialog);
     initialRecord.promptBlockedWaiters?.add?.(onPromptBlocked);
+    initialRecord.domActivityWaiters?.add?.(wakeNow);
     const unsubNet = initialRecord.network ? initialRecord.network.onActivityChange(wakeNow) : () => {};
     const unsubEvents = session.events ? session.events.addListener(wakeNow) : () => {};
+
+    const watchId = hasDomCriteria ? `w-${randomHexToken(6)}` : null;
+    let waitWatchArmed = false;
+    let armedActor = null;
+    if (hasDomCriteria) {
+      try {
+        const initActor = this._actorForTab(initialRecord);
+        if (typeof initActor?.armWaitWatch === "function") {
+          const armed = await initActor.armWaitWatch({ watchId }, this.actorContext(session, initialRecord));
+          if (armed?.armed === true) {
+            waitWatchArmed = true;
+            armedActor = initActor;
+          }
+        }
+      } catch {}
+    }
 
     let lastState = null;
     let nextIdleAt;
@@ -1441,7 +1939,10 @@ export class BrandAgentNavigationAndWait {
           }
           break;
         }
-        const sleepMs = Math.max(1, Math.min(WAIT_POLL_MS, deadline - now, nextIdleAt - now));
+        const pollCap = !hasDomCriteria
+          ? (deadline - now)
+          : (waitWatchArmed ? (hasValueCriteria ? WAIT_DOM_SAFETY_MS : (deadline - now)) : WAIT_POLL_MS);
+        const sleepMs = Math.max(1, Math.min(pollCap, deadline - now, nextIdleAt - now));
         await new Promise(resolve => {
           const timer = this._trackTimer(() => {
             wakeSleep = null;
@@ -1467,9 +1968,13 @@ export class BrandAgentNavigationAndWait {
         forceScan: true,
       });
     } finally {
+      if (waitWatchArmed && armedActor?.disarmWaitWatch) {
+        armedActor.disarmWaitWatch({ watchId }).catch(() => {});
+      }
       initialRecord.activeObservers?.delete?.(cancelObserver);
       initialRecord.dialogWaiters?.delete?.(onDialog);
       initialRecord.promptBlockedWaiters?.delete?.(onPromptBlocked);
+      initialRecord.domActivityWaiters?.delete?.(wakeNow);
       unsubNet();
       unsubEvents();
     }

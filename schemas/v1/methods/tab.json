@@ -22,7 +22,9 @@
         },
         "block_media": { "type": "boolean", "default": false, "description": "Block images and media loads on this tab to save bandwidth." },
         "wait_until": { "type": "string", "enum": ["none", "commit", "domcontentloaded", "load", "networkidle"], "default": "load", "description": "Load lifecycle state to await before returning." },
-        "timeout_ms": { "type": "integer", "default": 30000, "minimum": 1, "description": "Maximum milliseconds to wait for wait_until." }
+        "timeout_ms": { "type": "integer", "default": 30000, "minimum": 1, "description": "Maximum milliseconds to wait for wait_until." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-navigation change summary or page observation in the same round-trip." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-navigation observation data (256 to 16384)." }
       },
       "required": ["url"],
       "outputSchema": {
@@ -36,7 +38,8 @@
           "http_status": { "type": "integer" },
           "redirects": { "type": "array", "items": { "type": "string" } },
           "blocked": { "type": "object" },
-          "net_error": { "type": "string" }
+          "net_error": { "type": "string" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -136,7 +139,9 @@
         "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"], "default": "goto", "description": "Navigation operation to execute." },
         "wait_until": { "type": "string", "enum": ["none", "commit", "domcontentloaded", "load", "networkidle"], "default": "load", "description": "Load lifecycle state to wait for before returning." },
         "timeout_ms": { "type": "integer", "default": 30000, "minimum": 1, "description": "Maximum milliseconds to wait for navigation completion." },
-        "beforeunload": { "type": "string", "enum": ["accept", "report"], "description": "Override beforeunload dialog handling for this navigation." }
+        "beforeunload": { "type": "string", "enum": ["accept", "report"], "description": "Override beforeunload dialog handling for this navigation." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-navigation change summary or page observation in the same round-trip." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-navigation observation data (256 to 16384)." }
       },
       "required": ["tab_id"],
       "outputSchema": {
@@ -151,7 +156,8 @@
           "redirects": { "type": "array", "items": { "type": "string" } },
           "blocked": { "type": "object" },
           "net_error": { "type": "string" },
-          "dialog": { "type": "object" }
+          "dialog": { "type": "object" },
+          "after": { "type": "object" }
         }
       }
     },

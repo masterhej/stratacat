@@ -9,6 +9,7 @@ import {
 import { BrandAgentRegistry } from "resource:///modules/brandbrowser/agent/BrandAgentRegistry.sys.mjs";
 import { BrandAgentPolicyEnforcer } from "resource:///modules/brandbrowser/agent/BrandAgentPolicyEnforcer.sys.mjs";
 import { BrandAgentTabController } from "resource:///modules/brandbrowser/agent/BrandAgentTabController.sys.mjs";
+import { BrandAgentLeaseController } from "resource:///modules/brandbrowser/agent/BrandAgentLeaseController.sys.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import { BrandAgentFileBroker } from "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs";
 import {
@@ -32,6 +33,7 @@ export const VALID_HANDOFF_REASONS = Object.freeze([
   "2fa_sms",
   "2fa_app",
   "passkey",
+  "primary_password",
   "login",
   "payment",
   "review",
@@ -47,6 +49,7 @@ export class BrandAgentHandoffService {
     registry = null,
     policyEnforcer = null,
     tabController = null,
+    leaseController = null,
     catalog = null,
     fileBroker = null,
     stopSession = null,
@@ -111,6 +114,21 @@ export class BrandAgentHandoffService {
     this._webhookTimers = new Set();
     this._webhookControllers = new Set();
     this._drainTimers = new Set();
+    this._softYieldTimers = new Map();
+    this.leaseController = leaseController ?? new BrandAgentLeaseController({
+      registry: this.registry,
+      policyEnforcer: this.policyEnforcer,
+      tabController: this.tabController,
+      fileBroker: this.fileBroker,
+      resolveDialog: this._resolveDialog,
+      clearSecretNonces: this._clearSecretNonces,
+      cancelSessionWork: this._cancelSessionWork,
+      persistSessionRegistry: this._persistSessionRegistry,
+      notifyStatus: () => this._notifyStatus(),
+      now: this._now,
+      setTimer: this._setTimer,
+      clearTimer: this._clearTimer,
+    });
   }
 
   _notifyStatus() {
@@ -444,39 +462,32 @@ export class BrandAgentHandoffService {
     const session = this.registry.getSession(handoff.sessionId);
     if (session && !this.registry.isTerminalSession(session)) {
       const record = session.tabs?.get?.(handoff.tabId) ?? null;
+      let nextEpoch = null;
       if (record) {
         if (record.handoffId === handoff.id) {
           record.handoffId = null;
         }
-        if (record.state === "handoff") {
-          record.state = "active";
-          record.tab?.removeAttribute?.(AGENT_HANDOFF_ATTR);
-          try {
-            if (record.browser?.browsingContext && record.browser.isConnected !== false) {
-              record.browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
-              record.browser._brandAgentJobOwnerId = session.jobOwnerId;
-              this.tabController.applyTabOverrides(session, record.browser);
-              if (!record.sharedByUser && record.viewport) {
-                this.tabController.applyViewport(record.browser, record.viewport);
-              }
-            }
-          } catch {}
-          try {
-            const win = tabWindow(record.tab) ?? record.window;
-            const controller = lazy.BrandWindowController?.forWindow?.(win);
-            if (controller && record.tab?.isConnected) {
-              controller.filterTab?.(record.tab);
-              if (record.tab === win?.gBrowser?.selectedTab && !controller.isVisibleInBrand?.(record.tab)) {
-                controller.ensureSelectedTab?.();
-              }
-            }
-          } catch {}
-          record.snapshotGen = (record.snapshotGen ?? 0) + 1;
-          record.lastChallenge = null;
+        if (outcome === "returned") {
+          // Only explicit human return restores agent ownership.
+          nextEpoch = this.leaseController.restoreLease(session, record, {
+            reason: "returned",
+            notifyBrand: false,
+          });
+        } else {
+          // Timeout, cancellation, or superseding handoff fails closed into human/suspended.
+          const revoked = this.leaseController.revoke(session, {
+            tabs: record,
+            cause: outcome,
+            destination: { ownership: "human", phase: "suspended", state: "suspended" },
+            skipQueueDrain: true,
+            releaseInput: false,
+          });
+          nextEpoch = revoked.epochs[0] ?? this._bumpHandoffEpoch(session, record);
         }
+      } else {
+        nextEpoch = this._bumpHandoffEpoch(session, null);
       }
-      const nextEpoch = this._bumpHandoffEpoch(session, record);
-      handoff.leaseEpoch = nextEpoch;
+      handoff.leaseEpoch = nextEpoch ?? numberOrZero(record?.leaseEpoch ?? session.leaseEpoch);
       this.syncSessionHandoffSummary(session);
       if (outcome === "returned") {
         this._touchSession(session);
@@ -486,7 +497,8 @@ export class BrandAgentHandoffService {
         handoff_id: handoff.id,
         tab_id: handoff.tabId,
         status: outcome,
-        lease_epoch: nextEpoch,
+        tab_state: record?.state ?? null,
+        lease_epoch: handoff.leaseEpoch,
       });
     }
 
@@ -531,28 +543,25 @@ export class BrandAgentHandoffService {
         this.resolveHandoffRecord(existing, "cancelled", { notifyBrand: false });
       }
     }
-    record.cancelFetch?.();
-    this.tabController.cancelTabObservers(record, "handoff");
-    await this.tabController.releaseTabInput(session, record).catch(() => {});
-    this.fileBroker?.cancelChooserGrants?.(session.jobOwnerId, record.leaseEpoch ?? session.leaseEpoch);
-    const startEpoch = this._bumpHandoffEpoch(session, record);
-    try {
-      if (record.browser?.browsingContext) {
-        record.browser.browsingContext.agentJobOwnerId = 0;
-      }
-    } catch {}
-    this.tabController.clearTabOverrides(record.browser);
-    if (!record.sharedByUser) {
-      this.tabController.restoreViewport(record.browser);
-    }
+    // Atomically revoke agent lease (0 awaits before revocation, skipQueueDrain to avoid self-deadlock inside actionQueue).
+    const revoked = this.leaseController.revoke(session, {
+      tabs: record,
+      cause: "handoff",
+      destination: { ownership: "human", phase: "handoff", state: "handoff" },
+      skipQueueDrain: true,
+    });
+    const startEpoch = revoked.epochs[0] ?? this._bumpHandoffEpoch(session, record);
+    await revoked.cleanup;
 
     const effectiveTimeoutMs = timeout_s != null
       ? clampInt(timeout_s, 300, 1, 3600) * 1000
       : clampInt(timeout_ms ?? 300000, 300000, 1000, 3600000);
     const now = this._now();
     const handoffId = `ho-${randomHexToken(8)}`;
-    // Set handoff state and DOM attribute BEFORE surfacing so filterTab reveals the tab.
+    // Keep handoff state and DOM attribute set BEFORE surfacing so filterTab reveals the tab.
     record.state = "handoff";
+    record.phase = "handoff";
+    record.ownership = "human";
     record.handoffId = handoffId;
     record.tab?.setAttribute?.(AGENT_HANDOFF_ATTR, "1");
     const surface = this._surfaceHandoff(record);
@@ -761,16 +770,130 @@ export class BrandAgentHandoffService {
     return { ok: false, reason: "no_pending_handoff" };
   }
 
+  returnTab(brandUuidOrHandoffId, tabId = null, outcome = "returned") {
+    const res = this.returnBrandAgentHandoff(brandUuidOrHandoffId, tabId, outcome);
+    if (res?.ok) {
+      return res;
+    }
+    // Also allow explicit human Return of a suspended/yielded tab by brand UUID or session ID.
+    const key = String(brandUuidOrHandoffId ?? "");
+    const directSession = this.registry.getSession(key);
+    const sessions = directSession ? [directSession] : this.registry.sessionsForBrand(key);
+    for (const session of sessions) {
+      for (const record of session.tabs?.values?.() ?? []) {
+        if (tabId && record.id !== String(tabId)) continue;
+        if (record.state === "suspended" || record.phase === "suspended" || record.phase === "yielded") {
+          const nextEpoch = this.leaseController.restoreLease(session, record, { reason: "returned" });
+          this.syncSessionHandoffSummary(session);
+          session.events?.emit?.("tab_resumed", {
+            tab_id: record.id,
+            lease_epoch: nextEpoch,
+            rev_invalidated: true,
+          });
+          return { ok: true, tab_id: record.id, status: "returned", lease_epoch: nextEpoch };
+        }
+      }
+    }
+    return res;
+  }
+
+  noteHumanInput(browsingContext, { type = "input" } = {}) {
+    const found = this.registry.findTabByBrowsingContext(browsingContext);
+    if (!found?.session || !found.record) {
+      return { yielded: false };
+    }
+    const { session, record } = found;
+    if (this.registry.isTerminalSession(session) || (session.softYield ?? "hold") === "off") {
+      return { yielded: false };
+    }
+    const existingTimer = this._softYieldTimers.get(record.id);
+    if (existingTimer != null) {
+      this._clearTimer(existingTimer);
+      this._softYieldTimers.delete(record.id);
+    }
+    const mode = session.softYield ?? "hold";
+    if (!this.leaseController.isTabAgentOwned(record)) {
+      // If already in auto-yield mode and human keeps interacting, push back quiet timer.
+      if (mode === "auto" && record.phase === "yielded") {
+        this._scheduleSoftYieldResume(session, record);
+      }
+      return { yielded: false };
+    }
+    if (mode === "auto") {
+      this.leaseController.revoke(session, {
+        tabs: [record],
+        cause: `human_${type}`,
+        destination: { ownership: "human", phase: "yielded", state: "suspended" },
+        skipQueueDrain: true,
+        clearOverrides: false,
+      });
+      session.events?.emit?.("tab_yielded", {
+        tab_id: record.id,
+        input_type: String(type || "input"),
+        mode: "auto",
+      });
+      this._scheduleSoftYieldResume(session, record);
+      return { yielded: true, mode: "auto", tab_id: record.id };
+    }
+    // Default ("hold"): yield to human/handoff until explicit Return to Bot.
+    this.leaseController.revoke(session, {
+      tabs: [record],
+      cause: `human_${type}`,
+      destination: { ownership: "human", phase: "handoff", state: "handoff" },
+      skipQueueDrain: true,
+      clearOverrides: false,
+    });
+    session.events?.emit?.("tab_yielded", {
+      tab_id: record.id,
+      input_type: String(type || "input"),
+      mode: "hold",
+    });
+    this._notifyStatus();
+    return { yielded: true, mode: "hold", tab_id: record.id };
+  }
+
+  _scheduleSoftYieldResume(session, record) {
+    const existing = this._softYieldTimers.get(record.id);
+    if (existing != null) {
+      this._clearTimer(existing);
+    }
+    const expectedEpoch = numberOrZero(record.leaseEpoch);
+    const timer = this._setTimer(() => {
+      this._softYieldTimers.delete(record.id);
+      if (this.registry.isTerminalSession(session) || session.paused) return;
+      if (record.phase !== "yielded" || numberOrZero(record.leaseEpoch) !== expectedEpoch) return;
+      const nextEpoch = this.leaseController.restoreLease(session, record, { reason: "soft_yield_auto_resume" });
+      session.events?.emit?.("tab_resumed", {
+        tab_id: record.id,
+        lease_epoch: nextEpoch,
+        reason: "soft_yield_quiet",
+        rev_invalidated: true,
+      });
+    }, 3000);
+    this._softYieldTimers.set(record.id, timer);
+  }
+
   pauseSessionById(sessionId, reason = "operator-pause") {
     const session = this.registry.getSession(sessionId);
     if (!session || this.registry.isTerminalSession(session)) {
       return { ok: false };
     }
-    this.fileBroker?.cancelChooserGrants?.(session.jobOwnerId);
     session.paused = true;
     session.pauseReason = String(reason ?? "");
     if (session.status !== "handoff") {
       session.status = "paused";
+    }
+    // Atomically revoke currently agent-owned tabs so in-flight mutations abort immediately.
+    const activeTabs = Array.from(session.tabs?.values?.() ?? []).filter(r => this.leaseController.isTabAgentOwned(r));
+    if (activeTabs.length) {
+      this.leaseController.revoke(session, {
+        tabs: activeTabs,
+        cause: session.pauseReason || "operator-pause",
+        destination: { ownership: "human", phase: "suspended", state: "suspended" },
+        recordPauseOrigin: true,
+      });
+    } else {
+      this.fileBroker?.cancelChooserGrants?.(session.jobOwnerId);
     }
     this._notifyStatus();
     return { ok: true, session_id: session.id, status: session.status };
@@ -783,6 +906,12 @@ export class BrandAgentHandoffService {
     }
     session.paused = false;
     session.pauseReason = "";
+    // Restore ONLY tabs paused from agent ownership; never auto-return human handoffs.
+    for (const record of session.tabs?.values?.() ?? []) {
+      if (record.pausedFromAgent && (record.state === "suspended" || record.phase === "suspended")) {
+        this.leaseController.restoreLease(session, record, { reason: "resumed", notifyBrand: false });
+      }
+    }
     this.syncSessionHandoffSummary(session);
     if (session.status === "paused") {
       session.status = "active";
@@ -805,15 +934,7 @@ export class BrandAgentHandoffService {
   pauseBrandAgent(uuid, reason = "operator-request") {
     const sessions = this.registry.sessionsForBrand(uuid);
     for (const session of sessions) {
-      this.fileBroker?.cancelChooserGrants?.(session.jobOwnerId);
-      session.paused = true;
-      session.pauseReason = String(reason ?? "");
-      if (session.status !== "handoff") {
-        session.status = "paused";
-      }
-    }
-    if (sessions.length) {
-      this._notifyStatus();
+      this.pauseSessionById(session.id, reason);
     }
     return this._getBrandSnapshot ? this._getBrandSnapshot(uuid) : { ok: true, agent: sessions.length ? "paused" : "idle" };
   }
@@ -821,48 +942,7 @@ export class BrandAgentHandoffService {
   resumeBrandAgent(uuid) {
     const sessions = this.registry.sessionsForBrand(uuid);
     for (const session of sessions) {
-      session.paused = false;
-      session.pauseReason = "";
-      for (const record of session.tabs.values()) {
-        if (record.state === "handoff" && record.handoffId) {
-          const handoff = this.registry.handoffs.get(record.handoffId);
-          if (handoff && handoff.status === "pending") {
-            this.resolveHandoffRecord(handoff, "returned", { notifyBrand: false });
-            continue;
-          }
-        }
-        if (record.state === "handoff") {
-          record.state = "active";
-          record.tab?.removeAttribute?.(AGENT_HANDOFF_ATTR);
-          try {
-            if (record.browser?.browsingContext && record.browser.isConnected !== false) {
-              record.browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
-              record.browser._brandAgentJobOwnerId = session.jobOwnerId;
-              this.tabController.applyTabOverrides(session, record.browser);
-              if (!record.sharedByUser && record.viewport) {
-                this.tabController.applyViewport(record.browser, record.viewport);
-              }
-            }
-          } catch {}
-          try {
-            const win = tabWindow(record.tab) ?? record.window;
-            const controller = lazy.BrandWindowController?.forWindow?.(win);
-            if (controller && record.tab?.isConnected) {
-              controller.filterTab?.(record.tab);
-              if (record.tab === win?.gBrowser?.selectedTab && !controller.isVisibleInBrand?.(record.tab)) {
-                controller.ensureSelectedTab?.();
-              }
-            }
-          } catch {}
-          record.snapshotGen = (record.snapshotGen ?? 0) + 1;
-          record.lastChallenge = null;
-          this._bumpHandoffEpoch(session, record);
-        }
-      }
-      this.syncSessionHandoffSummary(session);
-      if (session.status === "paused") {
-        session.status = "active";
-      }
+      this.resumeSessionById(session.id);
     }
     if (sessions.length) {
       this.policyEnforcer.publishContentPolicies();
@@ -929,29 +1009,16 @@ export class BrandAgentHandoffService {
       if (!selected.tab?.isConnected || !preWin?.gBrowser || !preController?.switchBrand) {
         throw agentError("handoff_failed", "Could not reveal the selected agent tab");
       }
-      const startEpoch = this._bumpHandoffEpoch(session, selected);
-      this.fileBroker?.cancelChooserGrants?.(session.jobOwnerId, selected.leaseEpoch ?? session.leaseEpoch);
-      for (const dialog of Array.from(session.pendingDialogs?.values?.() ?? [])) {
-        if (dialog.tabId === selected.id) {
-          this._resolveDialog
-            ? this._resolveDialog(dialog, { accept: false, promptText: "" })
-            : this.tabController.cancelDialogsForTab(session, selected);
-        }
-      }
-      selected.cancelFetch?.();
-      this.tabController.cancelTabObservers(selected, "human-takeover");
-      await this._drainBounded(Promise.allSettled([selected.actionQueue?.drain?.() ?? Promise.resolve()]));
-      await this.tabController.releaseTabInput(session, selected).catch(console.error);
-      try {
-        if (selected.browser?.browsingContext) {
-          selected.browser.browsingContext.agentJobOwnerId = 0;
-        }
-      } catch {}
-      this.tabController.clearTabOverrides(selected.browser);
-      if (!selected.sharedByUser) {
-        this.tabController.restoreViewport(selected.browser);
-      }
+      const revoked = this.leaseController.revoke(session, {
+        tabs: selected,
+        cause: "human-takeover",
+        destination: { ownership: "human", phase: "handoff", state: "handoff" },
+      });
+      const startEpoch = revoked.epochs[0] ?? this._bumpHandoffEpoch(session, selected);
+      await revoked.cleanup;
       selected.state = "handoff";
+      selected.phase = "handoff";
+      selected.ownership = "human";
       selected.tab?.setAttribute?.(AGENT_HANDOFF_ATTR, "1");
       let handoff = selected.handoffId ? this.registry.handoffs.get(selected.handoffId) : null;
       const createdHandoff = !handoff || handoff.status !== "pending";
@@ -1133,6 +1200,10 @@ export class BrandAgentHandoffService {
       this._clearTimer(timer);
       this._drainTimers.delete(timer);
     }
+    for (const timer of this._softYieldTimers.values()) {
+      this._clearTimer(timer);
+    }
+    this._softYieldTimers.clear();
     for (const timer of Array.from(this._webhookTimers)) {
       this._clearTimer(timer);
       this._webhookTimers.delete(timer);

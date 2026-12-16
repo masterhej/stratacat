@@ -1373,17 +1373,19 @@ test("Phase R1b (#4, #47): savePagePdf %PDF/nonzero validation, handoff element-
       assert.equal(tallShot.truncated, true);
       assert.equal(tallShot.height, 16384);
 
-      // 3. Element-crop screenshot (ref) works during handoff without mutating human scroll
+      // 3. Screenshot reads are blocked during human handoff (v1.4 G2 isolation invariant)
       record.state = "handoff";
       session.status = "handoff";
       mockGlobal.browsingContext.agentJobOwnerId = 0;
-      const cropDuringHandoff = await BrandAgentManager.dispatch("page.screenshot", {
-        session_id: session.id, tab_id: "t1", ref: "@e1",
-      });
-      assert.equal(cropDuringHandoff.width, 120);
-      assert.equal(cropDuringHandoff.height, 40);
-      assert.equal(inspectScrollArg, false, "element-crop during handoff must not scroll human viewport");
+      await assert.rejects(
+        BrandAgentManager.dispatch("page.screenshot", {
+          session_id: session.id, tab_id: "t1", ref: "@e1",
+        }),
+        err => err.agentCode === "read_blocked_handoff",
+      );
       record.state = "active";
+      record.phase = "active";
+      record.ownership = "agent";
       session.status = "active";
       mockGlobal.browsingContext.agentJobOwnerId = session.jobOwnerId;
 

@@ -39,7 +39,9 @@
         "asset_ids": { "type": "array", "items": { "type": "string" }, "description": "Pre-staged asset IDs from file.stage." },
         "drop": { "type": "boolean", "default": false, "description": "Synthesize a DataTransfer drag-and-drop sequence on non-input dropzones." },
         "settle": { "type": "string", "enum": ["auto", "none"], "default": "auto", "description": "Post-upload settling mode: observe brief page effects automatically or return immediately." },
-        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-upload settling time in milliseconds (0 to 5000)." }
+        "settle_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum post-upload settling time in milliseconds (0 to 5000)." },
+        "after": { "type": "string", "enum": ["none", "changes", "observe"], "default": "none", "description": "Optionally attach a compact post-upload change summary or page observation." },
+        "after_max_bytes": { "type": "integer", "default": 2048, "minimum": 256, "maximum": 16384, "description": "Maximum UTF-8 byte budget for attached post-upload observation data (256 to 16384)." }
       },
       "required": ["tab_id", "ref"],
       "outputSchema": {
@@ -47,7 +49,8 @@
         "properties": {
           "outcome": { "type": "string" },
           "files": { "type": "array", "items": { "type": "object" } },
-          "effects": { "type": "object" }
+          "effects": { "type": "object" },
+          "after": { "type": "object" }
         }
       }
     },
@@ -95,6 +98,27 @@
           "truncated": { "type": "boolean" },
           "bytes": { "type": "integer" },
           "total_bytes": { "type": "integer" },
+          "next_cursor": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "downloads.history",
+      "mcp_tool": "downloads_history",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "List recent brand-scoped download metadata from the brand activity store (read-only metadata; use downloads_read for confined session download bytes).",
+      "properties": {
+        "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200, "description": "Maximum number of download records to return (1 to 200)." },
+        "cursor": { "type": "integer", "default": 0, "minimum": 0, "description": "Offset cursor for paging download history." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "downloads": { "type": "array", "items": { "type": "object" } },
           "next_cursor": { "type": "integer" }
         }
       }

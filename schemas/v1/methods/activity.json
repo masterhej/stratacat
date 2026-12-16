@@ -1,0 +1,90 @@
+{
+  "domain": "activity",
+  "methods": [
+    {
+      "method": "bookmarks.list",
+      "mcp_tool": "bookmarks_list",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "List bookmarks belonging strictly to the session's brand profile.",
+      "properties": {
+        "query": { "type": "string", "description": "Optional case-insensitive substring filter across title and URL." },
+        "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200, "description": "Maximum number of bookmarks to return (1 to 200)." },
+        "cursor": { "type": "integer", "default": 0, "minimum": 0, "description": "Offset cursor for paging bookmarks." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "bookmarks": { "type": "array", "items": { "type": "object" } },
+          "next_cursor": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "method": "bookmarks.add",
+      "mcp_tool": "bookmarks_add",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+      "description": "Add a bookmark inside the session's brand bookmark folder.",
+      "properties": {
+        "url": { "type": "string", "description": "HTTP(S) URL to bookmark." },
+        "title": { "type": "string", "description": "Optional bookmark title." }
+      },
+      "required": ["url"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "bookmark": { "type": "object" }
+        }
+      }
+    },
+    {
+      "method": "bookmarks.remove",
+      "mcp_tool": "bookmarks_remove",
+      "lane": "mutation",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true },
+      "description": "Remove a bookmark by GUID after verifying it belongs strictly to the session's brand folder.",
+      "properties": {
+        "id": { "type": "string", "description": "Bookmark GUID from bookmarks_list." }
+      },
+      "required": ["id"],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "removed": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "method": "history.search",
+      "mcp_tool": "history_search",
+      "lane": "observer",
+      "auth_tier": "session",
+      "session": true,
+      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
+      "description": "Search sanitized browsing history scoped strictly to the session's brand profile.",
+      "properties": {
+        "query": { "type": "string", "description": "Optional case-insensitive substring filter across title and URL." },
+        "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200, "description": "Maximum number of history entries to return (1 to 200)." },
+        "cursor": { "type": "integer", "default": 0, "minimum": 0, "description": "Offset cursor for paging history results." }
+      },
+      "required": [],
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "history": { "type": "array", "items": { "type": "object" } },
+          "next_cursor": { "type": "integer" }
+        }
+      }
+    }
+  ]
+}

@@ -13,7 +13,7 @@
         "tab_id": { "type": "string", "description": "Target tab identifier." },
         "reason": {
           "type": "string",
-          "enum": ["captcha", "2fa_sms", "2fa_app", "passkey", "login", "payment", "review", "other"],
+          "enum": ["captcha", "2fa_sms", "2fa_app", "passkey", "login", "payment", "primary_password", "review", "other"],
           "default": "other",
           "description": "Intervention reason category.",
           "examples": ["captcha", "2fa_sms", "login"]

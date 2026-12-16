@@ -506,6 +506,15 @@ export class BrandAgentParent extends JSWindowActorParent {
     }
     if (name === "BrandAgent:DOMContentLoaded" && BrandAgentManager.isWindowAuthorized(this.manager)) {
       BrandAgentManager.noteDomContentLoaded?.(this.browsingContext, data);
+      return;
+    }
+    if ((name === "BrandAgent:EffectsChanged" || name === "BrandAgent:WaitChanged") &&
+        BrandAgentManager.isWindowAuthorized(this.manager)) {
+      BrandAgentManager.noteTabDomActivity?.(this.browsingContext, { kind: name, ...(data ?? {}) });
+      return;
+    }
+    if (name === "BrandAgent:HumanInput" && BrandAgentManager.isWindowAuthorized(this.manager)) {
+      BrandAgentManager.noteHumanInput?.(this.browsingContext, data ?? {});
     }
   }
 
@@ -1055,6 +1064,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       ...params,
       expectedSnapshotGen: context.snapshotGen ?? 0,
       leaseEpoch: context.leaseEpoch ?? 0,
+      ...(context.inputProfile ? { inputProfile: context.inputProfile } : {}),
     };
     if (action === "scroll" && params.ref == null && params.x == null && params.y == null) {
       localParams.useViewportCenter = true;
@@ -1236,20 +1246,57 @@ export class BrandAgentParent extends JSWindowActorParent {
       ...(includeImages ? { images: [] } : {}),
       frames: { ok: frames.length, blocked }, blocked_frames: blocked,
     };
-    for (const frame of frames) {
-      const local = await frame.actor._query("CollectObserveSignals", {
+    const locals = new Array(frames.length);
+    if (frames.length >= 1) {
+      const topLocal = await frames[0].actor._query("CollectObserveSignals", {
         ...(params.scope_ref ? { scope_ref: params.scope_ref } : {}),
-        max_actions: maxActions - merged.actions.length,
+        max_actions: maxActions,
         include_images: includeImages,
-        frameIndex: frame.frameIndex,
+        frameIndex: frames[0].frameIndex,
         expectedSnapshotGen: snapshotGen,
         leaseEpoch,
       });
+      if (topLocal?.outcome && topLocal.outcome !== "done") {
+        return topLocal;
+      }
+      locals[0] = topLocal;
+    }
+    if (frames.length > 1) {
+      // Pre-allocate disjoint element-index ranges synchronously in deterministic DOM
+      // order so bounded parallel subframe queries (concurrency 4) never collide on refs.
+      const remainingForChildren = Math.max(0, maxActions - (locals[0]?.actions?.length ?? 0));
+      const FRAME_INDEX_STRIDE = 256;
+      const counters = this._refCounters();
+      const baseStart = counters.nextElementIndex;
+      counters.nextElementIndex = baseStart + (frames.length - 1) * FRAME_INDEX_STRIDE;
+      let cursor = 1;
+      const concurrency = Math.min(4, frames.length - 1);
+      const worker = async () => {
+        while (cursor < frames.length) {
+          const idx = cursor++;
+          const frame = frames[idx];
+          locals[idx] = await frame.actor._query("CollectObserveSignals", {
+            ...(params.scope_ref ? { scope_ref: params.scope_ref } : {}),
+            max_actions: remainingForChildren,
+            include_images: includeImages,
+            frameIndex: frame.frameIndex,
+            expectedSnapshotGen: snapshotGen,
+            leaseEpoch,
+            firstElementIndex: baseStart + (idx - 1) * FRAME_INDEX_STRIDE,
+          });
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    }
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i];
+      const local = locals[i];
+      if (!local) continue;
       if (local.outcome && local.outcome !== "done") {
-        if (frame === frames[0] || local.outcome === "lease_revoked") return local;
+        if (i === 0 || local.outcome === "lease_revoked") return local;
         continue;
       }
-      if (frame === frames[0]) {
+      if (i === 0) {
         merged.url = local.url ?? "";
         merged.title = local.title ?? "";
         merged.ready_state = local.ready_state ?? "";
@@ -1669,6 +1716,29 @@ export class BrandAgentParent extends JSWindowActorParent {
     return this._routeEffects("DisarmEffects", params, context);
   }
 
+  async armWaitWatch(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch {
+      return { outcome: "lease_revoked" };
+    }
+    return this._query("ArmWaitWatch", {
+      watchId: String(params.watchId ?? "default"),
+      leaseEpoch: context.leaseEpoch ?? 0,
+    });
+  }
+
+  async disarmWaitWatch(params = {}, _context = {}) {
+    try {
+      return await this.sendQuery("BrandAgent:DisarmWaitWatch", {
+        watchId: params.watchId ?? null,
+        jobOwnerId: this.agentJobOwnerId,
+      });
+    } catch {
+      return { outcome: "done" };
+    }
+  }
+
   async _routeEffects(command, params, context) {
     try {
       this._assertAgentContext(context);
@@ -1746,7 +1816,10 @@ export class BrandAgentParent extends JSWindowActorParent {
     for (const actor of actors) {
       try {
         actor._assertAgentContext?.(context);
-        results.push(await actor._query("ReleaseInput", {}));
+        results.push(await actor._query("ReleaseInput", {
+          onlyAgentHeld: Boolean(context?.onlyAgentHeld),
+          noSyntheticClick: Boolean(context?.onlyAgentHeld),
+        }));
       } catch (ex) {
         results.push({ outcome: "input_failed", detail: ex?.message ?? String(ex) });
       }

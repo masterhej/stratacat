@@ -966,12 +966,33 @@ export class AgentDomSnapshotAndExtract {
         doc, frameIndex, expectedSnapshotGen, leaseEpoch: leaseEpoch || this._leaseEpoch,
         roots: new Set(), popups: new Set(), messages: new Map(), invalid: new Map(),
         count: 0, lastMutationAt: Date.now(), secrets: new Set(),
+        pushScheduled: false,
       };
       this._effects = state;
       effectSecrets(doc, state.secrets);
-      state.onInvalid = event => noteInvalid(state, event.target);
+      const notifyParent = () => {
+        if (state.pushScheduled || this._effects !== state) return;
+        state.pushScheduled = true;
+        Promise.resolve().then(() => {
+          state.pushScheduled = false;
+          if (this._effects !== state) return;
+          try {
+            this.actor?.sendAsyncMessage?.("BrandAgent:EffectsChanged", {
+              lastMutationAt: state.lastMutationAt,
+              count: state.count,
+            });
+          } catch {}
+        });
+      };
+      state.onInvalid = event => {
+        noteInvalid(state, event.target);
+        notifyParent();
+      };
       const Observer = win.MutationObserver ?? globalThis.MutationObserver;
-      state.observer = new Observer(records => recordEffects(state, records));
+      state.observer = new Observer(records => {
+        recordEffects(state, records);
+        if (records?.length) notifyParent();
+      });
       state.observer.observe(doc.documentElement, {
         childList: true, subtree: true, attributes: true, attributeFilter: EFFECT_ATTRIBUTES,
       });
@@ -979,7 +1000,7 @@ export class AgentDomSnapshotAndExtract {
     } catch (error) {
       return this._effectsFailure(error);
     }
-    return { outcome: "done" };
+    return { outcome: "done", push: true };
   }
 
   collectEffects({
@@ -1051,6 +1072,62 @@ export class AgentDomSnapshotAndExtract {
         if (state.onInvalid) state.doc.removeEventListener("invalid", state.onInvalid, true);
       } catch {}
       state.secrets.clear();
+    }
+    return { outcome: "done" };
+  }
+
+  armWaitWatch({ watchId = "", leaseEpoch = 0 } = {}) {
+    this.disarmWaitWatch(watchId);
+    this.ensureRefState(leaseEpoch);
+    try {
+      const win = this.win;
+      const doc = win?.document;
+      if (!doc?.documentElement) return { outcome: "navigated" };
+      const key = String(watchId || "default");
+      this._waitWatches ??= new Map();
+      const Observer = win.MutationObserver ?? globalThis.MutationObserver;
+      let scheduled = false;
+      const push = () => {
+        if (scheduled || !this._waitWatches?.has(key)) return;
+        scheduled = true;
+        Promise.resolve().then(() => {
+          scheduled = false;
+          if (!this._waitWatches?.has(key)) return;
+          try {
+            this.actor?.sendAsyncMessage?.("BrandAgent:WaitChanged", { watchId: key });
+          } catch {}
+        });
+      };
+      const observer = new Observer(records => {
+        if (records?.length) push();
+      });
+      observer.observe(doc.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+      this._waitWatches.set(key, { observer, doc });
+      return { outcome: "done", armed: true };
+    } catch {
+      return { outcome: "done", armed: false };
+    }
+  }
+
+  disarmWaitWatch(watchId = null) {
+    if (!this._waitWatches) return { outcome: "done" };
+    if (watchId == null) {
+      for (const entry of this._waitWatches.values()) {
+        try { entry.observer?.disconnect(); } catch {}
+      }
+      this._waitWatches.clear();
+      return { outcome: "done" };
+    }
+    const key = String(watchId || "default");
+    const entry = this._waitWatches.get(key);
+    if (entry) {
+      this._waitWatches.delete(key);
+      try { entry.observer?.disconnect(); } catch {}
     }
     return { outcome: "done" };
   }
@@ -2365,6 +2442,7 @@ export class AgentDomSnapshotAndExtract {
 
   dispose() {
     this.disarmEffects();
+    this.disarmWaitWatch();
     this.abortAllFetches();
   }
 }

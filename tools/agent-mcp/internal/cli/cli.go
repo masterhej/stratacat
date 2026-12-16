@@ -200,10 +200,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	}
 	if name == "session" {
 		if len(args) == 0 {
-			return invalidParamsError(errors.New("usage: stratacat-agent session start|attach|status|heartbeat|renew|stop|force-stop|list|forget"))
+			return invalidParamsError(errors.New("usage: stratacat-agent session start|attach|detach|status|heartbeat|renew|stop|force-stop|list|forget"))
 		}
 		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
-			fmt.Fprintln(out, "Usage: stratacat-agent session start|attach|status|heartbeat|renew|stop|force-stop|list|forget [flags]")
+			fmt.Fprintln(out, "Usage: stratacat-agent session start|attach|detach|status|heartbeat|renew|stop|force-stop|list|forget [flags]")
 			return flag.ErrHelp
 		}
 		name, args = name+" "+args[0], args[1:]
@@ -218,10 +218,37 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		name, args = name+" "+args[0], args[1:]
 	} else if name == "downloads" {
 		if len(args) == 0 {
-			return invalidParamsError(errors.New("usage: stratacat-agent downloads list|read"))
+			return invalidParamsError(errors.New("usage: stratacat-agent downloads list|read|history"))
 		}
 		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
-			fmt.Fprintln(out, "Usage: stratacat-agent downloads list|read [flags]")
+			fmt.Fprintln(out, "Usage: stratacat-agent downloads list|read|history [flags]")
+			return flag.ErrHelp
+		}
+		name, args = name+" "+args[0], args[1:]
+	} else if name == "credential" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent credential status|list|fill|generate-password"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent credential status|list|fill|generate-password [flags]")
+			return flag.ErrHelp
+		}
+		name, args = name+" "+args[0], args[1:]
+	} else if name == "bookmarks" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent bookmarks list|add|remove"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent bookmarks list|add|remove [flags]")
+			return flag.ErrHelp
+		}
+		name, args = name+" "+args[0], args[1:]
+	} else if name == "history" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent history search"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent history search [flags]")
 			return flag.ErrHelp
 		}
 		name, args = name+" "+args[0], args[1:]
@@ -381,7 +408,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	case "mcp", "discover":
 		var toolset string
 		if name == "mcp" {
-			fs.StringVar(&toolset, "toolset", "all", "MCP toolset to advertise: all (51 tools) or core (20 core browsing tools)")
+			fs.StringVar(&toolset, "toolset", "all", "MCP toolset to advertise: all, core (20 tools), or browse (12 compact browsing tools)")
 		}
 		if err := parseFlags(fs, args); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -393,10 +420,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return invalidParamsError(fmt.Errorf("%s takes no positional arguments", name))
 		}
 		if name == "mcp" {
-			if toolset != "all" && toolset != "core" {
-				return invalidParamsError(fmt.Errorf("invalid --toolset %q (expected all or core)", toolset))
+			if toolset != "all" && toolset != "core" && toolset != "browse" {
+				return invalidParamsError(fmt.Errorf("invalid --toolset %q (expected all, core, or browse)", toolset))
 			}
-			return mcp.Serve(ctx, in, out, mcp.Options{Target: o.target, Session: o.session, Toolset: toolset})
+			return mcp.Serve(ctx, in, out, mcp.Options{Target: o.target, Session: o.session, Toolset: toolset, Brand: o.brand})
 		}
 		if o.target.Socket != "" || o.target.Profile != "" || o.target.Instance != "" || client.AgentSocketEnv() != "" {
 			found, err := o.target.Resolve()
@@ -745,43 +772,53 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 	defer conn.Close()
 
 	var result json.RawMessage
+	cliRPCCall := func(c context.Context, method string, p map[string]json.RawMessage) (json.RawMessage, error) {
+		var out json.RawMessage
+		if e := conn.Call(c, method, p, &out); e != nil {
+			return nil, e
+		}
+		return out, nil
+	}
+	cliRecordSecret := func(sec string) {
+		if seenTokens != nil && sec != "" {
+			*seenTokens = append(*seenTokens, sec)
+		}
+	}
+	cliSecretBroker := func() *secrets.Broker {
+		brands := make([]string, 0, 3)
+		for _, cand := range []string{o.session.BrandName, o.session.BrandUUID, o.brand} {
+			if trimmed := strings.TrimSpace(cand); trimmed != "" {
+				brands = append(brands, trimmed)
+			}
+		}
+		if len(brands) == 0 && o.session.ID != "" {
+			var st struct {
+				BrandName string `json:"brand_name"`
+				BrandUUID string `json:"brand_uuid"`
+			}
+			statusParams := map[string]any{"session_id": o.session.ID}
+			if conn.Call(ctx, "session.status", statusParams, &st) == nil {
+				if st.BrandName != "" {
+					brands = append(brands, st.BrandName)
+				}
+				if st.BrandUUID != "" {
+					brands = append(brands, st.BrandUUID)
+				}
+			}
+		}
+		return secrets.BrandScopedBroker(brands...)
+	}
 	switch tool.Method {
 	case "input.fill_secret":
-		result, err = secrets.ExecuteFillSecret(
-			ctx,
-			secrets.DefaultBroker(),
-			func(c context.Context, method string, p map[string]json.RawMessage) (json.RawMessage, error) {
-				var out json.RawMessage
-				if e := conn.Call(c, method, p, &out); e != nil {
-					return nil, e
-				}
-				return out, nil
-			},
-			func(sec string) {
-				if seenTokens != nil && sec != "" {
-					*seenTokens = append(*seenTokens, sec)
-				}
-			},
-			params,
-		)
+		result, err = secrets.ExecuteFillSecret(ctx, cliSecretBroker(), cliRPCCall, cliRecordSecret, params)
 	case "input.fill_http_auth":
-		result, err = secrets.ExecuteFillHTTPAuth(
-			ctx,
-			secrets.DefaultBroker(),
-			func(c context.Context, method string, p map[string]json.RawMessage) (json.RawMessage, error) {
-				var out json.RawMessage
-				if e := conn.Call(c, method, p, &out); e != nil {
-					return nil, e
-				}
-				return out, nil
-			},
-			func(sec string) {
-				if seenTokens != nil && sec != "" {
-					*seenTokens = append(*seenTokens, sec)
-				}
-			},
-			params,
-		)
+		result, err = secrets.ExecuteFillHTTPAuth(ctx, cliSecretBroker(), cliRPCCall, cliRecordSecret, params)
+	case "input.batch":
+		if secrets.BatchHasFillSecret(params) {
+			result, err = secrets.ExecuteBatchActions(ctx, cliSecretBroker(), cliRPCCall, cliRecordSecret, params)
+		} else {
+			err = conn.Call(ctx, tool.Method, params, &result)
+		}
 	default:
 		err = conn.Call(ctx, tool.Method, params, &result)
 	}
