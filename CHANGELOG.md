@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-16
+
 ### Fixed
 - **Stable iframe refs in `snapshot --diff-from-gen` (N1):** Persisted stable `(browsingContextId, innerWindowId) -> frameIndex` assignments per top browsing context in `BrandAgentParent.sys.mjs` across both `_collectSnapshotFrame` and `discoverChildFrames`, eliminating spurious `@f1`/`@f2` -> `@f3`/`@f4` renumbering on unchanged pages with iframes (`unchanged: true`, ~165-char diff) while still minting fresh monotonic indices when an iframe navigates.
 - **Actionable MCP `content` text & protocol version negotiation (N2, K1, K2):** Echoed supported MCP protocol versions (`2024-11-05`, `2025-06-18`, `2025-11-25`) on `initialize`, replaced one-line stub summaries with compact LLM-native readable text (including `# <title>` / URL headers, `@e` element refs, forms, actions, snapshots, diffs, tables with headers, and returned handoff observations) alongside `structuredContent` without JSON duplication (`BUG11b`), prepended missing page titles in `extract(mode="markdown")` (`K1`), kept `extract(mode="forms", format="compact")` strictly smaller than default JSON (`BUG04`), and made `stripDuplicateFields` lossless with `map[string]json.RawMessage`.
