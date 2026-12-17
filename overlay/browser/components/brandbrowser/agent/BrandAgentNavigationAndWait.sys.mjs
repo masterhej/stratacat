@@ -35,6 +35,10 @@ const EFFECT_PROBE_TIMEOUT_MS = 250;
 const REDIRECT_HANDOFF_MS = 250;
 // A successful stop of the redirecting document can precede the GET by over 300 ms.
 const NAVIGATION_REDIRECT_HANDOFF_MS = 350;
+// Default settle budget for input actions is 1500 ms; when a top-level document
+// navigation is actively in flight and no explicit settle_ms was requested, extend
+// the commit wait so slow form POST/303/GET round-trips complete cleanly.
+const NAV_COMMIT_EXTEND_MS = 8000;
 const CHALLENGE_SCAN_TIMEOUT_MS = 250;
 const SECRET_NONCE_TTL_MS = 5000;
 const MAX_SECRET_NONCES = 64;
@@ -903,6 +907,7 @@ export class BrandAgentNavigationAndWait {
       eventSeq: session.events?.seq ?? 0,
       downloadsGen: session.downloadsGen ?? 0,
     };
+    const baselineChallenge = record.lastChallenge ?? null;
     const leased = () => record.state !== "handoff" &&
       (record.leaseEpoch ?? session.leaseEpoch) === context.leaseEpoch &&
       this.registry.isLeaseCurrent?.(context.jobOwnerId, context.leaseEpoch, record.id) !== false;
@@ -910,13 +915,19 @@ export class BrandAgentNavigationAndWait {
     const inFlight = () => record.network?.countInFlight?.({
       excludeBackground: true, startedAfterGen: baseline.netGen, now: this._now(),
     }) ?? 0;
+    const documentInFlight = () => (record.network?.countInFlight?.({
+      excludeBackground: true, startedAfterGen: baseline.netGen, types: ["document"], now: this._now(),
+    }) ?? 0) > 0;
     let latestDocumentGen = baseline.netGen;
     let redirectUntil = 0;
     let redirectSourceStart = null;
     const awaitingCommit = () => record.navInProgress ||
       (record.navStartSeq > baseline.navStartSeq && record.navStartSeq > (record.navEndSeq ?? 0)) ||
       this._now() < redirectUntil;
-    let end = deadlineMs;
+    let navigated = false;
+    let baseEnd = deadlineMs;
+    let navEnd = deadlineMs;
+    const currentEnd = () => (navigated || awaitingCommit() || documentInFlight() ? navEnd : baseEnd);
     let activitySeq = 0;
     let wakeResolve = null;
     let idleSince;
@@ -959,10 +970,12 @@ export class BrandAgentNavigationAndWait {
       if (!result || (result.outcome !== "done" && !result._allowEffectsOnPartial)) return result;
 
       const start = this._now();
-      end = Math.min(start + budgetMs, deadlineMs);
+      baseEnd = Math.min(start + budgetMs, deadlineMs);
+      navEnd = settle_ms == null && defaultSettleMs > 0
+        ? Math.min(start + Math.max(budgetMs, NAV_COMMIT_EXTEND_MS), deadlineMs)
+        : baseEnd;
       idleSince = start;
       let dom = {};
-      let navigated = false;
       const pushDriven = armed?.push === true;
       let sampledSeq = -1;
       let scanPage;
@@ -974,11 +987,11 @@ export class BrandAgentNavigationAndWait {
         scanPage = page;
         challengeScan = this.detectPageChallenge(session, record, {
           forceScan: true,
-          scanTimeoutMs: dialogs().length ? 0 : Math.min(CHALLENGE_SCAN_TIMEOUT_MS, end - this._now()),
+          scanTimeoutMs: dialogs().length ? 0 : Math.min(CHALLENGE_SCAN_TIMEOUT_MS, Math.max(0, currentEnd() - this._now())),
         });
         return challengeScan;
       };
-      while (this._now() < end) {
+      while (this._now() < currentEnd()) {
         if (!leased()) return { outcome: "lease_revoked" };
         if (dialogs().length) break;
         const seqBeforeProbe = activitySeq;
@@ -989,7 +1002,7 @@ export class BrandAgentNavigationAndWait {
           const signals = await this._boundedProbe(() => navigated
             ? this._actorForTab(record)?.pageState?.({}, context)
             : actor?.collectEffects?.({ ref }, context),
-            Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now()));
+            Math.min(EFFECT_PROBE_TIMEOUT_MS, Math.max(0, currentEnd() - this._now())));
           if (!leased() || signals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
           if (activitySeq !== seqBeforeProbe || pageChanged(current, pageIdentity(record))) continue;
           if (navigated) {
@@ -1019,8 +1032,9 @@ export class BrandAgentNavigationAndWait {
           challengeScan = null;
           continue;
         }
-        if (now >= end) break;
-        const remaining = end - now;
+        const loopEnd = currentEnd();
+        if (now >= loopEnd) break;
+        const remaining = loopEnd - now;
         // Leave room for a final challenge query even on a push-only timeout.
         if (remaining <= EFFECT_POLL_MS) scan();
         const sleepMs = Math.min(
@@ -1049,10 +1063,10 @@ export class BrandAgentNavigationAndWait {
       navigated ||= pageChanged(baseline, effectsPage);
       if (navigated) {
         dom = {};
-        if (!dialogs().length && this._now() < end) {
+        if (!dialogs().length && this._now() < currentEnd()) {
           const navSignals = await this._boundedProbe(
             () => this._actorForTab(record)?.collectNavigationEffects?.({}, context),
-            Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now()),
+            Math.min(EFFECT_PROBE_TIMEOUT_MS, Math.max(0, currentEnd() - this._now())),
           );
           if (!leased() || navSignals?.outcome === "lease_revoked") return { outcome: "lease_revoked" };
           if (navSignals && (!navSignals.outcome || navSignals.outcome === "done")) dom = navSignals;
@@ -1094,10 +1108,18 @@ export class BrandAgentNavigationAndWait {
         .map(item => item.error ? `${item.error} ${item.path}` : `HTTP ${item.status} ${item.path}`);
       const urlChanged = baseline.url !== after.url;
       const serverValidationError = didNavigate && Boolean(dom.invalid?.length || dom.errors?.length);
+      const navStillPending = !didNavigate && (awaitingCommit() || documentInFlight());
+      const unchangedPreActionChallenge = navStillPending && Boolean(
+        challenge && baselineChallenge &&
+        challenge.type === baselineChallenge.type &&
+        challenge.indicator === baselineChallenge.indicator,
+      );
       const classified = classifyActionEffects({
-        ...dom, errors, challenge, pendingDialogs, newTabs, downloads, pendingRequests,
+        ...dom, errors,
+        challenge: unchangedPreActionChallenge ? null : challenge,
+        pendingDialogs, newTabs, downloads, pendingRequests,
         navigated: didNavigate,
-        pending: !didNavigate && awaitingCommit(),
+        pending: navStillPending,
         url_changed: urlChanged,
         server_validation_error: serverValidationError,
       });
@@ -1125,7 +1147,7 @@ export class BrandAgentNavigationAndWait {
       record.activeObservers?.delete?.(wake);
       unsubNet?.();
       await this._boundedProbe(() => actor?.disarmEffects?.({ ref }, context),
-        dialogs().length ? 0 : Math.min(EFFECT_PROBE_TIMEOUT_MS, end - this._now()));
+        dialogs().length ? 0 : Math.min(EFFECT_PROBE_TIMEOUT_MS, Math.max(0, currentEnd() - this._now())));
     }
   }
 

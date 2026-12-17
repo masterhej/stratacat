@@ -1745,6 +1745,27 @@ func TestWatchdogSanitizesSDNotifyStatusNewlines(t *testing.T) {
 	}
 }
 
+func TestStatusCommandCallsAgentHealth(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	socket := testserver.Start(t, runtimeDir, "status-test", "statustest", func(r testserver.Request) (any, *protocol.Error) {
+		if r.Method == "auth" {
+			return map[string]bool{"ok": true}, nil
+		}
+		if r.Method == "agent.health" {
+			return map[string]any{"ok": true, "version": "1.5.2", "sessions": 0, "tabs": 0}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected method: " + r.Method}
+	})
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"status", "--socket", socket, "--json"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("status exit=%d stderr=%q stdout=%q", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(out.String(), `"ok":true`) {
+		t.Fatalf("status output missing ok=true: %q", out.String())
+	}
+}
+
 func TestYAMLParserEdgeCases(t *testing.T) {
 	// 1. Leading blank lines preserve accurate line numbers and uniform indent.
 	_, err := parseYAMLDocument([]byte("\n\n  brands:\n    \tbad: true\n"))

@@ -935,7 +935,7 @@ func envOrLegacy(primary, legacy string) string {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage: stratacat-agent [options] command [arguments]
 Commands:
-  mcp, discover, doctor, watchdog, health, info, version, stage-file
+  mcp, discover, doctor, watchdog, health, status, info, version, stage-file
   brands, brand create|apply|update|clone|delete|export|import|policy|cookies|storage
   catalog backup|restore, audit query, trace view|replay
   session start|attach|status|heartbeat|renew|stop|force-stop|list|forget

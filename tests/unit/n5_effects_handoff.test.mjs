@@ -102,9 +102,7 @@ function fixture() {
   const handoff = new BrandAgentHandoffService({
     ...clock, registry, tabController: nav.tabController, policyEnforcer: {},
   });
-  const click = (action = () => {}) => run(nav._withActionEffects(session, record, {
-    settle_ms: 1500,
-  }, () => {
+  const click = (action = () => {}, opts = { settle_ms: 1500 }) => run(nav._withActionEffects(session, record, opts, () => {
     clicks++;
     action();
     return { outcome: "done" };
@@ -506,4 +504,62 @@ test("return rearms the surviving actor, respects shared tabs and ignores old hu
     assert.equal(record.state, "active");
     assert.equal(input(leaseEpoch).yielded, true);
   }
+});
+
+test("default settle extends past 1500ms while a top-level POST/303/GET document navigation is in flight", async () => {
+  const { actor, browser, record, clock, click, checkCleanup } = fixture();
+  const { listener } = browser;
+  const { network } = record;
+  record.lastChallenge = { type: "recaptcha", indicator: "recaptcha_widget", confidence: 0.95 };
+  actor.detectChallenge = () => ({ challenge: record.lastChallenge });
+  const destination = {
+    pageState: () => ({ ready_state: "complete" }),
+    detectChallenge: () => ({ challenge: null }),
+    collectNavigationEffects: () => ({ outcome: "done", title: "Thanks" }),
+  };
+  const { effects } = await click(() => {
+    listener.onStateChange(top, null, startDocument, 0);
+    network.recordRequestStart({ key: "post", method: "POST", url: form, type: "document" });
+    clock.setTimer(() => {
+      network.recordFinished({ key: "post", status: 303 });
+      network.recordRequestStart({ key: "get", method: "GET", url: thanks, type: "document" });
+    }, 20);
+    clock.setTimer(() => {
+      network.recordFinished({ key: "get", status: 200 });
+      browser.browsingContext.currentWindowGlobal = { innerWindowId: 11, getActor: () => destination };
+      browser.contentTitle = "Thanks";
+      listener.onLocationChange(top, null, { spec: thanks });
+    }, 2200);
+  }, { defaultSettleMs: 1500 });
+  assert.equal(effects.verdict, "navigated");
+  assert.equal(effects.url, thanks);
+  assert.equal(effects.elapsed_ms, 2200);
+  assert.equal(effects.challenge, undefined);
+  checkCleanup();
+});
+
+test("default settle still caps slow non-document fetch requests at 1500ms", async () => {
+  const { record: { network }, click, checkCleanup } = fixture();
+  const { effects } = await click(() => {
+    network.recordRequestStart({ key: "slow-xhr", method: "POST", url: form, type: "fetch" });
+  }, { defaultSettleMs: 1500 });
+  assert.equal(effects.verdict, "pending");
+  assert.equal(effects.elapsed_ms, 1500);
+  assert.equal(effects.pending_requests, 1);
+  checkCleanup();
+});
+
+test("explicit settle_ms deadline mid-navigation does not misreport an unchanged pre-action challenge as challenge_appeared", async () => {
+  const { actor, browser, record, click, checkCleanup } = fixture();
+  record.lastChallenge = { type: "recaptcha", indicator: "recaptcha_widget", confidence: 0.95 };
+  actor.detectChallenge = () => ({ challenge: record.lastChallenge });
+  const { effects } = await click(() => {
+    browser.listener.onStateChange(top, null, startDocument, 0);
+    record.network.recordRequestStart({ key: "post", method: "POST", url: form, type: "document" });
+  }, { settle_ms: 1500, defaultSettleMs: 1500 });
+  assert.equal(effects.verdict, "pending");
+  assert.equal(effects.elapsed_ms, 1500);
+  assert.equal(effects.pending_requests, 1);
+  assert.equal(effects.challenge, undefined);
+  checkCleanup();
 });

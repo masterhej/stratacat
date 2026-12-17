@@ -445,7 +445,7 @@ export class TabNetworkRing {
     return this._inFlight.size;
   }
 
-  countInFlight({ excludeBackground = true, startedAfterGen = 0, now = Date.now() } = {}) {
+  countInFlight({ excludeBackground = true, startedAfterGen = 0, types = null, now = Date.now() } = {}) {
     this.pruneStaleInFlight(now);
     const afterGen = Math.max(0, Number(startedAfterGen) || 0);
     let count = 0;
@@ -454,6 +454,9 @@ export class TabNetworkRing {
         continue;
       }
       if (Number(entry.gen) <= afterGen) {
+        continue;
+      }
+      if (types && !types.includes(entry.type)) {
         continue;
       }
       count++;

@@ -20,6 +20,7 @@ var commands = map[string]command{
 	"brands":             {"list_brands", nil},
 	"info":               {"agent_info", nil},
 	"health":             {"agent_health", nil},
+	"status":             {"agent_health", nil},
 	"session start":      {"session_start", []string{"brand"}},
 	"session attach":     {"session_attach", []string{"session_id", "session_token"}},
 	"session detach":     {"session_detach", nil},

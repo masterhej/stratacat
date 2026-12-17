@@ -6,10 +6,11 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: packaging/apt/publish-apt-repo.sh --deb-dir DIR --out-dir DIR [--gpg-key KEYID] [--suite stable]
+Usage: packaging/apt/publish-apt-repo.sh --deb-dir DIR --out-dir DIR [--gpg-key KEYID] [--suite stable] [--repo-url URL]
 
-Builds a Debian/Ubuntu APT repository layout (pool/main, dists/<suite>/main/binary-<arch>)
-and signs Release / InRelease with GPG when --gpg-key is provided.
+Builds a Debian/Ubuntu APT repository layout (pool/main, dists/<suite>/main/binary-<arch>),
+generates a landing page and .nojekyll for static hosting, and signs Release / InRelease
+with GPG when --gpg-key is provided.
 EOF
 }
 
@@ -17,17 +18,19 @@ deb_dir=""
 out_dir=""
 gpg_key=""
 suite="stable"
+repo_url="https://masterhej.github.io/stratacat"
 
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --deb-dir|--out-dir|--gpg-key|--suite)
+        --deb-dir|--out-dir|--gpg-key|--suite|--repo-url)
             [[ -n ${2:-} && $2 != --* ]] || { echo "$1 requires a value" >&2; exit 2; }
             case "$1" in
                 --deb-dir) deb_dir=$2 ;;
                 --out-dir) out_dir=$2 ;;
                 --gpg-key) gpg_key=$2 ;;
                 --suite) suite=$2 ;;
+                --repo-url) repo_url=${2%/} ;;
             esac
             shift 2
             ;;
@@ -94,3 +97,47 @@ if [[ -n $gpg_key ]]; then
 else
     echo "Unsigned APT repository ready at $out_dir (pass --gpg-key for production release signing)"
 fi
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+install_src="$script_dir/../install.sh"
+if [[ -f "$install_src" ]]; then
+    install -m644 -- "$install_src" "$out_dir/install.sh"
+fi
+
+touch "$out_dir/.nojekyll"
+cat > "$out_dir/index.html" <<EOF
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stratacat APT Repository</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #e6edf3; background: #0d1117; }
+    pre { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 14px; overflow-x: auto; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    a { color: #58a6ff; }
+  </style>
+</head>
+<body>
+  <h1>Stratacat APT Repository</h1>
+  <p>Official signed Debian and Ubuntu APT repository for <a href="https://github.com/masterhej/stratacat">Stratacat</a> (architectures: ${arches[*]}).</p>
+  <h2>Quick Install</h2>
+  <pre><code>curl -fsSL ${repo_url}/install.sh | sudo bash</code></pre>
+  <h2>Manual Setup</h2>
+  <pre><code>sudo install -d -m 755 /usr/share/keyrings /etc/apt/sources.list.d
+curl -fsSL ${repo_url}/stratacat-archive-keyring.gpg | sudo tee /usr/share/keyrings/stratacat-archive-keyring.gpg >/dev/null
+echo "deb [arch=\$(dpkg --print-architecture) signed-by=/usr/share/keyrings/stratacat-archive-keyring.gpg] ${repo_url} ${suite} main" | sudo tee /etc/apt/sources.list.d/stratacat.list >/dev/null
+sudo apt-get update
+sudo apt-get install -y stratacat</code></pre>
+  <h2>Repository Metadata</h2>
+  <ul>
+    <li><a href="dists/${suite}/Release">dists/${suite}/Release</a></li>
+    <li><a href="dists/${suite}/InRelease">dists/${suite}/InRelease</a></li>
+    <li><a href="stratacat-archive-keyring.asc">stratacat-archive-keyring.asc</a></li>
+    <li><a href="stratacat-archive-keyring.gpg">stratacat-archive-keyring.gpg</a></li>
+    <li><a href="install.sh">install.sh</a></li>
+  </ul>
+</body>
+</html>
+EOF

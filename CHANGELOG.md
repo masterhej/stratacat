@@ -12,6 +12,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-17
+
+### Added
+- **Signed APT repository on GitHub Pages (#39):** Published a GPG-signed Debian/Ubuntu APT repository at `https://masterhej.github.io/stratacat/` (`dists/stable/Release`, `InRelease`, `Release.gpg`, `stratacat-archive-keyring.gpg`, `install.sh`) via `.github/workflows/apt-repo.yml` and updated `packaging/install.sh` and `packaging/apt/publish-apt-repo.sh`.
+- **`stratacat-agent status` CLI command & systemd shutdown notification (#35):** Added `stratacat-agent status` as a top-level health/runtime status command and emitted `STOPPING=1` over `NOTIFY_SOCKET` during graceful watchdog shutdown, verified end-to-end under systemd (`systemctl --user start/status/stop stratacat-agentd.service`).
+
+### Fixed
+- **Post-handoff submit click navigation settling (N5):** Extended `_withActionEffects` default settle budget up to 8000ms specifically while a top-level document navigation (`navInProgress`, `awaitingCommit`, or post-baseline in-flight `type: "document"` channel) is actively in flight (keeping non-document actions at 1500ms and strictly honoring explicit `settle_ms`), and prevented an unchanged pre-action challenge on the departing page from overriding `verdict: "pending"` if an explicit deadline expires mid-navigation.
+
 ## [1.5.1] - 2026-12-16
 
 ### Fixed

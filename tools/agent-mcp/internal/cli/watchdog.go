@@ -157,6 +157,7 @@ func runWatchdog(ctx context.Context, target client.Target, cfg watchdogConfig) 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			_ = notify("STOPPING=1")
 			return nil
 		case <-timer.C:
 		}
