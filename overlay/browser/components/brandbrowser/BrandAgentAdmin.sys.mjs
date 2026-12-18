@@ -16,7 +16,8 @@ import {
   writeCookiesForContext,
 } from "resource:///modules/brandbrowser/agent/BrandAgentCookiePersistence.sys.mjs";
 import {
-  isBrandAllowedByAcl,
+  VALID_CLIENT_SCOPES,
+  parseClientAclDocument,
 } from "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs";
 import {
   checkVpnProvenanceForImport,
@@ -40,11 +41,15 @@ const lazy = {};
 if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.defineESModuleGetters === "function") {
   ChromeUtils.defineESModuleGetters(lazy, {
     Sqlite: "resource://gre/modules/Sqlite.sys.mjs",
+    BrandChromeImporter: "resource:///modules/brandbrowser/BrandChromeImporter.sys.mjs",
+    BrandAgentServer: "resource:///modules/brandbrowser/BrandAgentServer.sys.mjs",
   });
 }
 
 const MAX_IMPORT_BYTES = 50 * 1024 * 1024; // 50 MiB safety cap
 const SQLITE_HEADER_MAGIC = "SQLite format 3\0";
+const CLIENT_TOKENS_DIRNAME = "agent.tokens";
+const CLIENT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
 const STORAGE_DIR_BUCKETS = Object.freeze(["default", "permanent", "temporary"]);
 const STORAGE_DIR_TO_TYPE = Object.freeze({
   default: "default",
@@ -54,6 +59,27 @@ const STORAGE_DIR_TO_TYPE = Object.freeze({
 const textEncoder = new TextEncoder();
 
 let _cachedIndexedDB = null;
+const clientTokenLocks = new Map();
+
+async function withClientTokenLock(clientKey, fn) {
+  const key = String(clientKey ?? "").trim().toLowerCase();
+  const prev = clientTokenLocks.get(key) ?? Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => {
+    release = resolve;
+  });
+  const tail = prev.catch(() => {}).then(() => gate);
+  clientTokenLocks.set(key, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (clientTokenLocks.get(key) === tail) {
+      clientTokenLocks.delete(key);
+    }
+  }
+}
 
 function adminError(code, message, details = {}) {
   const err = new Error(message);
@@ -99,12 +125,127 @@ function resolveTemplateDirectory() {
   return PathUtils.join(home, ".config", "stratacat", "brand-templates");
 }
 
+function isStandaloneWildcardAcl(acl) {
+  return Boolean(
+    acl &&
+    Array.isArray(acl.brands) &&
+    acl.brands.length === 1 &&
+    acl.brands[0] === "*",
+  );
+}
+
+function isBrandAllowedByAclWithCatalog(acl, targetBrand, allBrands = []) {
+  if (!acl) {
+    return true;
+  }
+  if (isStandaloneWildcardAcl(acl)) {
+    return true;
+  }
+  if (!targetBrand || typeof targetBrand !== "object") {
+    return false;
+  }
+  const rawBrands = Array.isArray(acl.brands) ? acl.brands : [];
+  const catalogList = Array.isArray(allBrands) ? allBrands : [];
+  const targetUuid = String(targetBrand.uuid ?? "").trim().toLowerCase();
+  const targetName = String(targetBrand.name ?? "").trim().toLowerCase();
+  const targetSlug = String(targetBrand.slug ?? "").trim().toLowerCase();
+  const targetDerivedSlug = targetName ? normalizedBrandSlug(targetBrand.name) : "";
+
+  for (const rawAllowed of rawBrands) {
+    const allowed = String(rawAllowed ?? "").trim();
+    if (!allowed || allowed === "*") {
+      continue;
+    }
+    const allowedLower = allowed.toLowerCase();
+    const hasExactUuidOwner = catalogList.some(
+      b => String(b?.uuid ?? "").trim().toLowerCase() === allowedLower,
+    );
+    if (hasExactUuidOwner) {
+      if (targetUuid && targetUuid === allowedLower) {
+        return true;
+      }
+      continue;
+    }
+    if (
+      (targetUuid && targetUuid === allowedLower) ||
+      (targetSlug && targetSlug === allowedLower) ||
+      (targetName && targetName === allowedLower) ||
+      (targetDerivedSlug && targetDerivedSlug === allowedLower)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveLiveManagementAcl(metaOrHooks, actionName) {
+  const meta = metaOrHooks?.meta ?? metaOrHooks ?? null;
+  const isManagementActiveFn =
+    typeof metaOrHooks?.isManagementActive === "function"
+      ? metaOrHooks.isManagementActive
+      : typeof meta?.isManagementActive === "function"
+        ? meta.isManagementActive
+        : null;
+  if (isManagementActiveFn && !isManagementActiveFn()) {
+    throw adminError(
+      "unauthorized_scope",
+      `Management mode is disabled or no longer active before ${actionName}`,
+      { rpcCode: -32001 },
+    );
+  }
+  const isAuthActiveFn =
+    typeof metaOrHooks?.isAuthActive === "function"
+      ? metaOrHooks.isAuthActive
+      : typeof meta?.isAuthActive === "function"
+        ? meta.isAuthActive
+        : null;
+  if (isAuthActiveFn && !isAuthActiveFn()) {
+    throw adminError(
+      "invalid_token",
+      `Client authentication token was revoked or closed before ${actionName}`,
+      { rpcCode: -32001 },
+    );
+  }
+  const getClientAclFn =
+    typeof metaOrHooks?.getClientAcl === "function"
+      ? metaOrHooks.getClientAcl
+      : typeof meta?.getClientAcl === "function"
+        ? meta.getClientAcl
+        : null;
+  const hadClientAcl = Boolean(
+    meta?.authScope === "client_acl" ||
+    meta?.clientAcl ||
+    metaOrHooks?.clientAcl,
+  );
+  const acl = getClientAclFn
+    ? getClientAclFn()
+    : (metaOrHooks?.clientAcl ?? meta?.clientAcl ?? null);
+  if (hadClientAcl && !acl) {
+    throw adminError(
+      "invalid_token",
+      `Client ACL token was revoked or rotated before ${actionName}`,
+      { rpcCode: -32001 },
+    );
+  }
+  if (acl) {
+    const scopes = Array.isArray(acl.scopes) ? acl.scopes : [];
+    if (!scopes.includes("management")) {
+      throw adminError(
+        "unauthorized_scope",
+        `Client ${acl.client ?? "token"} does not hold management scope for ${actionName}`,
+        { rpcCode: -32001 },
+      );
+    }
+  }
+  return acl;
+}
+
 function assertGlobalManagementAcl(meta, actionName) {
-  const acl = meta?.clientAcl;
+  const acl = resolveLiveManagementAcl(meta, actionName);
   if (!acl) {
     return;
   }
-  if (!Array.isArray(acl.brands) || !acl.brands.includes("*")) {
+  if (!isStandaloneWildcardAcl(acl)) {
     throw adminError(
       "unauthorized_scope",
       `Brand-scoped client ${acl.client ?? "token"} is not permitted to invoke global management action ${actionName}`,
@@ -113,12 +254,56 @@ function assertGlobalManagementAcl(meta, actionName) {
   }
 }
 
-function assertBrandManagementAcl(meta, brand, actionName) {
-  const acl = meta?.clientAcl;
+function assertClientTokenMutationAuthorized(hooksOrMeta, targetBrands, actionName, catalogBrands = []) {
+  const acl = resolveLiveManagementAcl(hooksOrMeta, actionName);
   if (!acl) {
     return;
   }
-  if (!isBrandAllowedByAcl(acl, brand)) {
+  if (!isStandaloneWildcardAcl(acl)) {
+    throw adminError(
+      "unauthorized_scope",
+      `Brand-scoped client ${acl.client ?? "token"} is not permitted to invoke global management action ${actionName}`,
+      { rpcCode: -32001 },
+    );
+  }
+  for (const target of targetBrands ?? []) {
+    const clean = String(target ?? "").trim();
+    if (!clean) {
+      continue;
+    }
+    if (clean === "*") {
+      if (!isStandaloneWildcardAcl(acl)) {
+        throw adminError(
+          "unauthorized_scope",
+          `Client ${acl.client ?? "token"} is not authorized for wildcard '*' in ${actionName}`,
+          { rpcCode: -32001 },
+        );
+      }
+      continue;
+    }
+    const cleanLower = clean.toLowerCase();
+    const matchedBrand =
+      catalogBrands.find(b => String(b?.uuid ?? "").trim().toLowerCase() === cleanLower) ??
+      { uuid: clean, name: clean, slug: clean };
+    if (!isBrandAllowedByAclWithCatalog(acl, matchedBrand, catalogBrands)) {
+      throw adminError(
+        "unauthorized_scope",
+        `Client ${acl.client ?? "token"} is not authorized for brand ${clean} in ${actionName}`,
+        { rpcCode: -32001 },
+      );
+    }
+  }
+}
+
+function assertBrandManagementAcl(meta, brand, actionName, allBrands = null) {
+  const acl = resolveLiveManagementAcl(meta, actionName);
+  if (!acl) {
+    return;
+  }
+  const catalogBrands = Array.isArray(allBrands)
+    ? allBrands
+    : (BrandCatalog?.getCachedBrands?.() ?? []);
+  if (!isBrandAllowedByAclWithCatalog(acl, brand, catalogBrands)) {
     throw adminError(
       "unauthorized_scope",
       `Client ${acl.client ?? "token"} is not authorized to ${actionName} brand ${brand?.name ?? brand?.uuid ?? ""}`,
@@ -136,39 +321,98 @@ async function writePrivateText(targetPath, text, { maxBytes = null } = {}) {
   return bytes.byteLength;
 }
 
-async function resolveBrandRef(identifier) {
-  await BrandCatalog.init();
+function findBrandInList(brands, identifier) {
   const key = String(identifier ?? "").trim();
   if (!key) {
-    throw adminError("brand_not_found", "Brand identifier is required");
+    return null;
   }
-  const brands = await BrandCatalog.listBrands();
-  const byUuid = brands.find(b => b.uuid === key);
+  const inputLower = key.toLowerCase();
+  const byUuid = brands.find(b => String(b.uuid ?? "").trim().toLowerCase() === inputLower);
   if (byUuid) {
     return byUuid;
   }
-  const lower = key.toLowerCase();
-  const byName = brands.find(b => String(b.name ?? "").toLowerCase() === lower);
+  const byName = brands.find(b => String(b.name ?? "").trim().toLowerCase() === inputLower);
   if (byName) {
     return byName;
   }
   const byExplicitSlug = brands.find(b => {
     const slug = String(b.slug ?? "").trim().toLowerCase();
-    return Boolean(slug && slug === lower);
+    return Boolean(slug && slug === inputLower);
   });
   if (byExplicitSlug) {
     return byExplicitSlug;
   }
   const byDerivedSlug = brands.find(b => {
-    const explicitSlug = String(b.slug ?? "").trim().toLowerCase();
-    if (explicitSlug && explicitSlug !== String(b.uuid ?? "").toLowerCase()) {
-      return false;
-    }
     const derived = normalizedBrandSlug(b.name);
-    return Boolean(derived && derived === lower);
+    return Boolean(derived && derived === inputLower);
   });
-  if (byDerivedSlug) {
-    return byDerivedSlug;
+  return byDerivedSlug ?? null;
+}
+
+function isNotFoundError(err) {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  if (err.name === "NotFoundError" || err.code === "ENOENT") {
+    return true;
+  }
+  const nsNotFound =
+    (typeof Cr !== "undefined" ? Cr?.NS_ERROR_FILE_NOT_FOUND : undefined) ??
+    (typeof Components !== "undefined" ? Components?.results?.NS_ERROR_FILE_NOT_FOUND : undefined);
+  return nsNotFound !== undefined && err.result === nsNotFound;
+}
+
+async function assertSafeClientTokensDir(tokensDir) {
+  assertNotSymlink(tokensDir, "client tokens directory", { checkParents: true });
+  let dirStat = null;
+  try {
+    dirStat = await IOUtils.stat(tokensDir);
+  } catch (ex) {
+    if (isNotFoundError(ex)) {
+      return null;
+    }
+    throw ex;
+  }
+  if (dirStat && (dirStat.type === "symlink" || dirStat.isSymlink === true)) {
+    throw adminError("symlink_rejected", `Refusing symlink client tokens directory: ${tokensDir}`);
+  }
+  if (dirStat && dirStat.type !== "directory") {
+    throw adminError("invalid_params", `Client tokens path exists and is not a directory: ${tokensDir}`, {
+      rpcCode: -32602,
+    });
+  }
+  return dirStat;
+}
+
+async function assertSafeClientTokenFile(filePath) {
+  assertNotSymlink(filePath, "client token file", { checkParents: false });
+  try {
+    const st = await IOUtils.stat(filePath);
+    if (st && (st.type === "symlink" || st.isSymlink === true)) {
+      throw adminError("symlink_rejected", `Refusing symlink client token file: ${filePath}`);
+    }
+    return st;
+  } catch (ex) {
+    if (ex?.agentCode === "symlink_rejected") {
+      throw ex;
+    }
+    if (isNotFoundError(ex)) {
+      return null;
+    }
+    throw ex;
+  }
+}
+
+async function resolveBrandRefWithCatalog(identifier) {
+  await BrandCatalog.init();
+  const key = String(identifier ?? "").trim();
+  if (!key) {
+    throw adminError("brand_not_found", "Brand identifier is required");
+  }
+  const brands = (await BrandCatalog.listBrands()) ?? [];
+  const matched = findBrandInList(brands, key);
+  if (matched) {
+    return { brand: matched, brands };
   }
   throw adminError("brand_not_found", `Unknown brand: ${key}`);
 }
@@ -339,7 +583,7 @@ async function readLocalStorageForBrand(brand, origins = []) {
   return out;
 }
 
-function writeLocalStorageToBrand(brand, storageByOrigin, { overwrite = false } = {}) {
+export function writeLocalStorageToBrand(brand, storageByOrigin, { overwrite = false } = {}) {
   const uci = Number(brand.userContextId);
   let importedKeys = 0;
   let skippedKeys = 0;
@@ -912,7 +1156,7 @@ async function importSingleIndexedDB(idb, principal, dbSpec, { overwrite = false
   }
 }
 
-async function writeIndexedDBToBrand(brand, idbByOrigin, { overwrite = false } = {}) {
+export async function writeIndexedDBToBrand(brand, idbByOrigin, { overwrite = false } = {}) {
   const uci = Number(brand.userContextId);
   let importedDatabases = 0;
   let importedRecords = 0;
@@ -1116,6 +1360,8 @@ async function applyBrandExtras(brandUuid, spec, { notifyLiveSessions = null } =
 export const BrandAgentAdmin = {
   _indexedDBFactory: null,
   _sqlite: null,
+  _chromeImporter: null,
+  _server: null,
   _maxExportBytes: MAX_IMPORT_BYTES,
 
   async loadBrandTemplate(templateName) {
@@ -1193,8 +1439,8 @@ export const BrandAgentAdmin = {
   },
 
   async updateBrand(params, hooks = {}) {
-    const brand = await resolveBrandRef(params.brand);
-    assertBrandManagementAcl(hooks.meta, brand, "update");
+    const { brand, brands } = await resolveBrandRefWithCatalog(params.brand);
+    assertBrandManagementAcl(hooks.meta, brand, "update", brands);
     const patch = params.patch ?? {};
     // Reject invalid policy changes before writing any part of the patch.
     validateAgentOrigins(patch.agent);
@@ -1247,13 +1493,13 @@ export const BrandAgentAdmin = {
   },
 
   async cloneBrand(params, hooks = {}) {
-    const source = await resolveBrandRef(params.from);
-    assertBrandManagementAcl(hooks.meta, source, "clone");
+    const { brand: source, brands } = await resolveBrandRefWithCatalog(params.from);
+    assertBrandManagementAcl(hooks.meta, source, "clone", brands);
     const cloneName = String(params.name ?? "").trim();
     if (!cloneName) {
       throw adminError("invalid_params", "brand.clone requires a non-empty name", { rpcCode: -32602 });
     }
-    assertBrandManagementAcl(hooks.meta, { name: cloneName, uuid: "" }, "create cloned");
+    assertBrandManagementAcl(hooks.meta, { name: cloneName, uuid: "" }, "create cloned", brands);
     if (params.copy_cookies) {
       // Pre-validate VPN provenance BEFORE creating a brand row so a failed
       // provenance check never leaves an orphaned brand in SQLite. The clone is
@@ -1317,8 +1563,8 @@ export const BrandAgentAdmin = {
   },
 
   async deleteBrand(params, hooks = {}) {
-    const brand = await resolveBrandRef(params.brand);
-    assertBrandManagementAcl(hooks.meta, brand, "delete");
+    const { brand, brands } = await resolveBrandRefWithCatalog(params.brand);
+    assertBrandManagementAcl(hooks.meta, brand, "delete", brands);
     if (String(params.confirm ?? "") !== brand.name) {
       throw adminError("invalid_params", `brand.delete confirm must exactly match brand name "${brand.name}"`, { rpcCode: -32602 });
     }
@@ -1330,8 +1576,8 @@ export const BrandAgentAdmin = {
   },
 
   async exportCookies(params, hooks = {}) {
-    const brand = await resolveBrandRef(params.brand);
-    assertBrandManagementAcl(hooks.meta, brand, "export cookies for");
+    const { brand, brands } = await resolveBrandRefWithCatalog(params.brand);
+    assertBrandManagementAcl(hooks.meta, brand, "export cookies for", brands);
     const format = params.format ?? "json";
     const cookies = exportableCookiesForBrand(brand, params.domains ?? null);
     let payload;
@@ -1358,8 +1604,8 @@ export const BrandAgentAdmin = {
   },
 
   async importCookies(params, hooks = {}) {
-    const brand = await resolveBrandRef(params.brand);
-    assertBrandManagementAcl(hooks.meta, brand, "import cookies into");
+    const { brand, brands } = await resolveBrandRefWithCatalog(params.brand);
+    assertBrandManagementAcl(hooks.meta, brand, "import cookies into", brands);
     const format = params.format ?? "json";
     const text = await readSafeFileText(params.path, { maxBytes: MAX_IMPORT_BYTES });
     let sourceProvenance = null;
@@ -1404,8 +1650,8 @@ export const BrandAgentAdmin = {
   },
 
   async exportStorage(params, hooks = {}) {
-    const brand = await resolveBrandRef(params.brand);
-    assertBrandManagementAcl(hooks.meta, brand, "export storage for");
+    const { brand, brands } = await resolveBrandRefWithCatalog(params.brand);
+    assertBrandManagementAcl(hooks.meta, brand, "export storage for", brands);
     const kinds = normalizeStorageKinds(params.kinds);
     const includeLocal = kinds.includes("localStorage");
     const includeIdb = kinds.includes("indexedDB");
@@ -1466,8 +1712,8 @@ export const BrandAgentAdmin = {
   },
 
   async importStorage(params, hooks = {}) {
-    const brand = await resolveBrandRef(params.brand);
-    assertBrandManagementAcl(hooks.meta, brand, "import storage into");
+    const { brand, brands } = await resolveBrandRefWithCatalog(params.brand);
+    assertBrandManagementAcl(hooks.meta, brand, "import storage into", brands);
     const kinds = normalizeStorageKinds(params.kinds);
     const includeLocal = kinds.includes("localStorage");
     const includeIdb = kinds.includes("indexedDB");
@@ -1518,8 +1764,8 @@ export const BrandAgentAdmin = {
   },
 
   async exportBrand(params, hooks = {}) {
-    const brand = await resolveBrandRef(params.brand);
-    assertBrandManagementAcl(hooks.meta, brand, "export");
+    const { brand, brands } = await resolveBrandRefWithCatalog(params.brand);
+    assertBrandManagementAcl(hooks.meta, brand, "export", brands);
     const include = new Set(Array.isArray(params.include) && params.include.length ? params.include : ["config"]);
     const bundle = {
       schema_version: 1,
@@ -1876,5 +2122,419 @@ export const BrandAgentAdmin = {
       pre_restore_backup: safetyPath,
       brands_count: brands.length,
     };
+  },
+
+  async importChromeProfile(params = {}, hooks = {}) {
+    const brandName = String(params?.brand_name ?? "").trim();
+    if (!brandName) {
+      throw adminError("invalid_params", "brand.import_chrome requires a non-empty brand_name", {
+        rpcCode: -32602,
+      });
+    }
+    resolveLiveManagementAcl(hooks, "brand.import_chrome");
+    const catalog = hooks.brandCatalog ?? BrandCatalog;
+    if (typeof catalog.init === "function") {
+      await catalog.init();
+    }
+    const brands = (await catalog.listBrands()) ?? [];
+    const existing = findBrandInList(brands, brandName);
+    if (existing) {
+      assertBrandManagementAcl(
+        hooks,
+        { uuid: existing.uuid, name: existing.name, slug: existing.slug },
+        "import Chrome profile into",
+        brands,
+      );
+    } else {
+      assertGlobalManagementAcl(hooks, "brand.import_chrome");
+    }
+    const importer = hooks.chromeImporter ?? this._chromeImporter ?? lazy.BrandChromeImporter;
+    if (!importer || typeof importer.importChromeProfile !== "function") {
+      throw adminError("internal_error", "BrandChromeImporter is unavailable");
+    }
+    const getClientAcl =
+      typeof hooks.getClientAcl === "function"
+        ? hooks.getClientAcl
+        : typeof hooks.meta?.getClientAcl === "function"
+          ? hooks.meta.getClientAcl
+          : undefined;
+    const isAuthActive =
+      typeof hooks.isAuthActive === "function"
+        ? hooks.isAuthActive
+        : typeof hooks.meta?.isAuthActive === "function"
+          ? hooks.meta.isAuthActive
+          : undefined;
+    const isManagementActive =
+      typeof hooks.isManagementActive === "function"
+        ? hooks.isManagementActive
+        : typeof hooks.meta?.isManagementActive === "function"
+          ? hooks.meta.isManagementActive
+          : undefined;
+    return importer.importChromeProfile(params, {
+      ...hooks,
+      ...(getClientAcl ? { getClientAcl } : {}),
+      ...(isAuthActive ? { isAuthActive } : {}),
+      ...(isManagementActive ? { isManagementActive } : {}),
+      admin: hooks.admin ?? this,
+      expectedBrandUuid: existing ? existing.uuid : null,
+    });
+  },
+
+  async createClientToken(params = {}, hooks = {}) {
+    assertGlobalManagementAcl(hooks, "client.token.create");
+    const client = String(params?.client ?? "").trim();
+    if (!CLIENT_NAME_RE.test(client) || client.includes("..") || client.includes("/") || client.includes("\\")) {
+      throw adminError(
+        "invalid_params",
+        `Invalid client name "${client}": must match /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/ without ".." or path separators`,
+        { rpcCode: -32602 },
+      );
+    }
+    if (!Array.isArray(params?.brands) || params.brands.length === 0) {
+      throw adminError(
+        "invalid_params",
+        "client.token.create requires a non-empty brands array",
+        { rpcCode: -32602 },
+      );
+    }
+    const cleanedBrands = [];
+    for (const rawBrand of params.brands) {
+      if (typeof rawBrand !== "string") {
+        throw adminError(
+          "invalid_params",
+          "Every entry in client.token.create brands must be a non-empty string",
+          { rpcCode: -32602 },
+        );
+      }
+      const trimmed = rawBrand.trim();
+      if (!trimmed) {
+        throw adminError(
+          "invalid_params",
+          "Every entry in client.token.create brands must be a non-empty string",
+          { rpcCode: -32602 },
+        );
+      }
+      cleanedBrands.push(trimmed);
+    }
+    if (cleanedBrands.includes("*") && params.brands.length !== 1) {
+      throw adminError(
+        "invalid_params",
+        "Wildcard '*' in client.token.create brands must stand alone",
+        { rpcCode: -32602 },
+      );
+    }
+    const uniqueInputBrands = [...new Set(cleanedBrands)];
+
+    let scopes;
+    if (params?.scopes === undefined) {
+      scopes = ["session"];
+    } else {
+      if (!Array.isArray(params.scopes) || params.scopes.length === 0) {
+        throw adminError(
+          "invalid_params",
+          "client.token.create scopes must be a non-empty array",
+          { rpcCode: -32602 },
+        );
+      }
+      scopes = [];
+      for (const rawScope of params.scopes) {
+        const cleanScope = String(rawScope ?? "").trim().toLowerCase();
+        if (!VALID_CLIENT_SCOPES.includes(cleanScope)) {
+          throw adminError(
+            "invalid_params",
+            `Invalid client scope "${String(rawScope ?? "")}": expected one of ${VALID_CLIENT_SCOPES.join(", ")}`,
+            { rpcCode: -32602 },
+          );
+        }
+        if (!scopes.includes(cleanScope)) {
+          scopes.push(cleanScope);
+        }
+      }
+    }
+
+    return withClientTokenLock(client.toLowerCase(), async () => {
+      assertGlobalManagementAcl(hooks, "client.token.create");
+      let brands;
+      let resolvedCatalogBrands = [];
+      if (uniqueInputBrands.length === 1 && uniqueInputBrands[0] === "*") {
+        brands = ["*"];
+      } else {
+        const catalog = hooks.brandCatalog ?? BrandCatalog;
+        if (catalog && typeof catalog.listBrands === "function") {
+          if (typeof catalog.init === "function") {
+            await catalog.init();
+          }
+          const catalogBrands = (await catalog.listBrands()) ?? [];
+          resolvedCatalogBrands = catalogBrands;
+          const resolvedUuids = [];
+          for (const ident of uniqueInputBrands) {
+            const matched = findBrandInList(catalogBrands, ident);
+            if (!matched?.uuid) {
+              throw adminError("not_found", `Unknown brand identifier for client token: ${ident}`);
+            }
+            if (!resolvedUuids.includes(matched.uuid)) {
+              resolvedUuids.push(matched.uuid);
+            }
+          }
+          brands = resolvedUuids;
+        } else {
+          brands = uniqueInputBrands;
+        }
+      }
+
+      const tokenBytes = new Uint8Array(32);
+      crypto.getRandomValues(tokenBytes);
+      const token = Array.from(tokenBytes, byte => byte.toString(16).padStart(2, "0")).join("");
+      const createdAt = new Date().toISOString();
+
+      const tokensDir = PathUtils.join(PathUtils.profileDir, CLIENT_TOKENS_DIRNAME);
+      await assertSafeClientTokensDir(tokensDir);
+      await ensurePrivateDir0700(tokensDir);
+      await assertSafeClientTokensDir(tokensDir);
+      const tokenFile = PathUtils.join(tokensDir, `${client}.json`);
+      const legacyTokenFile = PathUtils.join(tokensDir, `${client}.token`);
+      await assertSafeClientTokenFile(tokenFile);
+      await assertSafeClientTokenFile(legacyTokenFile);
+
+      const doc = {
+        client,
+        token,
+        brands,
+        scopes,
+        created_at: createdAt,
+      };
+      const isWin = typeof Services !== "undefined" && Services?.appinfo?.OS === "WINNT";
+      const server = hooks.server ?? this._server ?? lazy.BrandAgentServer;
+      let diskMutated = false;
+      let reloadedAfterLastMutation = false;
+      let publishedTokenFile = false;
+
+      const reloadAclsTracked = async () => {
+        await server?.reloadClientAcls?.();
+        reloadedAfterLastMutation = true;
+      };
+
+      const rollbackPublishedTokenIfUnchanged = async () => {
+        if (!publishedTokenFile) {
+          return;
+        }
+        publishedTokenFile = false;
+        try {
+          const st = await assertSafeClientTokenFile(tokenFile);
+          if (!st || st.type !== "regular") {
+            return;
+          }
+          const currentDoc = await IOUtils.readJSON(tokenFile);
+          if (currentDoc && typeof currentDoc.token === "string" && currentDoc.token === token) {
+            await IOUtils.remove(tokenFile, { ignoreAbsent: true });
+            diskMutated = true;
+            reloadedAfterLastMutation = false;
+          }
+        } catch (rollbackErr) {
+          console.error("BrandAgentAdmin: failed to roll back unpublished client token", tokenFile, rollbackErr);
+        }
+      };
+
+      try {
+        const tmpPath = await IOUtils.createUniqueFile(tokensDir, `.${client}.json.`, 0o600);
+        try {
+          await IOUtils.writeUTF8(tmpPath, JSON.stringify(doc, null, 2) + "\n");
+          if (!isWin && typeof IOUtils.setPermissions === "function") {
+            await IOUtils.setPermissions(tmpPath, 0o600);
+          }
+          // Revalidate live caller authorization immediately before publishing the token file.
+          assertClientTokenMutationAuthorized(hooks, brands, "client.token.create", resolvedCatalogBrands);
+          await IOUtils.move(tmpPath, tokenFile);
+          publishedTokenFile = true;
+          diskMutated = true;
+          reloadedAfterLastMutation = false;
+          if (!isWin && typeof IOUtils.setPermissions === "function") {
+            await IOUtils.setPermissions(tokenFile, 0o600);
+          }
+        } finally {
+          await IOUtils.remove(tmpPath, { ignoreAbsent: true }).catch(() => {});
+        }
+
+        const legacyStat = await assertSafeClientTokenFile(legacyTokenFile);
+        if (legacyStat) {
+          assertClientTokenMutationAuthorized(hooks, brands, "client.token.create", resolvedCatalogBrands);
+          await IOUtils.remove(legacyTokenFile, { ignoreAbsent: true });
+          diskMutated = true;
+          reloadedAfterLastMutation = false;
+        }
+
+        await reloadAclsTracked();
+
+        // Revalidate live caller authorization after publish + reload and immediately
+        // before returning the newly minted secret token.
+        assertClientTokenMutationAuthorized(hooks, brands, "client.token.create", resolvedCatalogBrands);
+
+        return {
+          ok: true,
+          client,
+          brands,
+          scopes,
+          created_at: createdAt,
+          token,
+          token_file: tokenFile,
+        };
+      } catch (err) {
+        if (publishedTokenFile) {
+          await rollbackPublishedTokenIfUnchanged();
+        }
+        throw err;
+      } finally {
+        if (diskMutated && !reloadedAfterLastMutation) {
+          try {
+            await reloadAclsTracked();
+          } catch (reloadErr) {
+            console.error("BrandAgentAdmin: failed to reload client ACLs after token create mutation", reloadErr);
+          }
+        }
+      }
+    });
+  },
+
+  async listClientTokens(_params = {}, hooks = {}) {
+    assertGlobalManagementAcl(hooks, "client.token.list");
+    const tokensDir = PathUtils.join(PathUtils.profileDir, CLIENT_TOKENS_DIRNAME);
+    const dirStat = await assertSafeClientTokensDir(tokensDir);
+    if (!dirStat) {
+      return { ok: true, tokens: [] };
+    }
+    let children;
+    try {
+      children = await IOUtils.getChildren(tokensDir);
+    } catch {
+      return { ok: true, tokens: [] };
+    }
+
+    const tokens = [];
+    for (const filePath of (children ?? []).slice().sort()) {
+      const isJson = filePath.endsWith(".json");
+      const isToken = filePath.endsWith(".token");
+      if (!isJson && !isToken) {
+        continue;
+      }
+      try {
+        const st = await assertSafeClientTokenFile(filePath);
+        if (!st || st.type !== "regular" || st.size > 32768) {
+          continue;
+        }
+        const fallbackName = PathUtils.filename(filePath).replace(/\.(?:json|token)$/u, "");
+        let raw;
+        if (isJson) {
+          raw = await IOUtils.readJSON(filePath);
+        } else {
+          const text = (await IOUtils.readUTF8(filePath)).trim();
+          if (!text) {
+            continue;
+          }
+          raw = text.startsWith("{")
+            ? JSON.parse(text)
+            : { client: fallbackName, token: text, brands: ["*"], scopes: ["session"] };
+        }
+        const acl = parseClientAclDocument(raw, fallbackName);
+        if (!acl) {
+          continue;
+        }
+        // Never return raw token secrets in client.token.list responses.
+        tokens.push({
+          client: acl.client,
+          brands: [...acl.brands],
+          scopes: [...acl.scopes],
+          created_at: typeof raw?.created_at === "string" ? raw.created_at : null,
+        });
+      } catch {
+        continue;
+      }
+    }
+    assertGlobalManagementAcl(hooks, "client.token.list");
+    tokens.sort((a, b) => a.client.localeCompare(b.client));
+    return { ok: true, tokens };
+  },
+
+  async revokeClientToken(params = {}, hooks = {}) {
+    assertGlobalManagementAcl(hooks, "client.token.revoke");
+    const client = String(params?.client ?? "").trim();
+    if (!CLIENT_NAME_RE.test(client) || client.includes("..") || client.includes("/") || client.includes("\\")) {
+      throw adminError(
+        "invalid_params",
+        `Invalid client name "${client}": must match /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/ without ".." or path separators`,
+        { rpcCode: -32602 },
+      );
+    }
+    return withClientTokenLock(client.toLowerCase(), async () => {
+      assertGlobalManagementAcl(hooks, "client.token.revoke");
+      const tokensDir = PathUtils.join(PathUtils.profileDir, CLIENT_TOKENS_DIRNAME);
+      const dirStat = await assertSafeClientTokensDir(tokensDir);
+      if (!dirStat) {
+        throw adminError("not_found", `Client token not found: ${client}`);
+      }
+      const candidates = [
+        PathUtils.join(tokensDir, `${client}.json`),
+        PathUtils.join(tokensDir, `${client}.token`),
+      ];
+      const existingCandidates = [];
+      for (const candidate of candidates) {
+        const st = await assertSafeClientTokenFile(candidate);
+        if (st) {
+          existingCandidates.push(candidate);
+        }
+      }
+      if (!existingCandidates.length) {
+        throw adminError("not_found", `Client token not found: ${client}`);
+      }
+      const targetBrands = new Set();
+      for (const candidate of existingCandidates) {
+        try {
+          let raw;
+          if (candidate.endsWith(".json")) {
+            raw = await IOUtils.readJSON(candidate);
+          } else {
+            const text = (await IOUtils.readUTF8(candidate)).trim();
+            raw = text.startsWith("{")
+              ? JSON.parse(text)
+              : { client, token: text, brands: ["*"], scopes: ["session"] };
+          }
+          const parsed = parseClientAclDocument(raw, client);
+          if (parsed?.brands?.length) {
+            for (const b of parsed.brands) {
+              targetBrands.add(b);
+            }
+          } else {
+            targetBrands.add("*");
+          }
+        } catch {
+          targetBrands.add("*");
+        }
+      }
+      const revokeBrands = targetBrands.size ? Array.from(targetBrands) : ["*"];
+      const server = hooks.server ?? this._server ?? lazy.BrandAgentServer;
+      let diskMutated = false;
+      let reloadedAfterLastMutation = false;
+      try {
+        for (const candidate of existingCandidates) {
+          await assertSafeClientTokenFile(candidate);
+          // Revalidate live caller authorization immediately before removing each token file.
+          assertClientTokenMutationAuthorized(hooks, revokeBrands, "client.token.revoke");
+          await IOUtils.remove(candidate, { ignoreAbsent: true });
+          diskMutated = true;
+          reloadedAfterLastMutation = false;
+        }
+        await server?.reloadClientAcls?.();
+        reloadedAfterLastMutation = true;
+        return { ok: true, client, revoked: true };
+      } finally {
+        if (diskMutated && !reloadedAfterLastMutation) {
+          try {
+            await server?.reloadClientAcls?.();
+            reloadedAfterLastMutation = true;
+          } catch (reloadErr) {
+            console.error("BrandAgentAdmin: failed to reload client ACLs after token revoke mutation", reloadErr);
+          }
+        }
+      }
+    });
   },
 };

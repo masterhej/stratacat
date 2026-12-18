@@ -26,8 +26,10 @@ const ACTOR_NAME = "BrandAgent";
 const ADMIN_RPC_MAP = Object.freeze({
   "brand.create": "createBrand", "brand.update": "updateBrand", "brand.clone": "cloneBrand",
   "brand.delete": "deleteBrand", "brand.export": "exportBrand", "brand.import": "importBrand",
+  "brand.import_chrome": "importChromeProfile",
   "brand.cookies.export": "exportCookies", "brand.cookies.import": "importCookies",
   "brand.storage.export": "exportStorage", "brand.storage.import": "importStorage",
+  "client.token.create": "createClientToken", "client.token.list": "listClientTokens", "client.token.revoke": "revokeClientToken",
   "catalog.backup": "backupCatalog", "catalog.restore": "restoreCatalog",
 });
 const NETWORK_TOPICS = new Set(OBSERVER_TOPICS);

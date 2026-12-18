@@ -756,7 +756,7 @@ func testMCPProtocol(t *testing.T, version string) {
 	if err := json.Unmarshal(reply.Result, &data); err != nil || data.ProtocolVersion != version {
 		t.Fatalf("unexpected initialize result %s", reply.Result)
 	}
-	if data.ServerInfo.Version != browser.ServerVersion || !strings.HasPrefix(data.ServerInfo.Version, "1.5.") {
+	if data.ServerInfo.Version != browser.ServerVersion || data.ServerInfo.Version == "" {
 		t.Fatalf("serverInfo.version = %q, want %q", data.ServerInfo.Version, browser.ServerVersion)
 	}
 	for _, id := range []string{"ping", "list"} {
@@ -2197,5 +2197,206 @@ func TestMCPCompactFormsSmallerThanDefault(t *testing.T) {
 	}
 	if strings.Contains(cText, "offscreen") || strings.Contains(cText, "type=email") {
 		t.Fatalf("compact forms content kept verbose diagnostic tokens:\n%s", cText)
+	}
+}
+
+func TestMCPHardLockedBrandRejectsCrossBrandAndFiltersListBrands(t *testing.T) {
+	t.Setenv("STRATACAT_CLIENT_TOKEN", "")
+	t.Setenv("STRATACAT_CLIENT_TOKEN_FILE", "")
+	rt := testserver.Runtime(t)
+
+	var mu sync.Mutex
+	var browserMethods []string
+	var startBrands []string
+	socket := testserver.Start(t, rt, "15151515", "brandlock", func(r testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method != "auth" {
+			browserMethods = append(browserMethods, r.Method)
+		}
+		switch r.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "brands.list":
+			return map[string]any{
+				"brands": []map[string]any{
+					{"uuid": "uuid-acme", "name": "Acme Corp", "slug": "acme-corp"},
+					{"uuid": "uuid-rival", "name": "Rival Inc", "slug": "rival-inc"},
+				},
+			}, nil
+		case "session.start":
+			brand := r.String("brand")
+			startBrands = append(startBrands, brand)
+			return map[string]any{
+				"session_id":    "sess-acme",
+				"session_token": "tok-acme",
+				"brand_name":    "Acme Corp",
+				"brand_uuid":    "uuid-acme",
+			}, nil
+		case "session.attach":
+			if r.String("session_id") == "sess-rival" {
+				return map[string]any{
+					"session_id": "sess-rival",
+					"brand_name": "Rival Inc",
+					"brand_uuid": "uuid-rival",
+				}, nil
+			}
+			return map[string]any{
+				"session_id": "sess-acme-2",
+				"brand_name": "Acme Corp",
+				"brand_uuid": "uuid-acme",
+			}, nil
+		case "tab.open":
+			return map[string]any{"tab_id": "tab-acme-1"}, nil
+		case "session.stop":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	h := startMCP(t)
+	h.runWith(t, mcp.Options{
+		Target: client.Target{Socket: socket},
+		Brand:  "acme-corp",
+	})
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+
+	// 1. Cross-brand session_start is rejected BEFORE calling the browser.
+	h.send(t, "bad-start", "tools/call", tool("session_start", map[string]any{"brand": "rival-inc"}))
+	badStart := <-h.replies
+	if badStart.Error != nil || !strings.Contains(string(badStart.Result), "unauthorized_scope") || !strings.Contains(string(badStart.Result), "MCP server is locked to brand") {
+		t.Fatalf("cross-brand session_start = %+v (%s), want unauthorized_scope", badStart, badStart.Result)
+	}
+
+	// 2. Cross-brand tool call with brand param is rejected BEFORE calling the browser.
+	h.send(t, "bad-tab", "tools/call", tool("open_tab", map[string]any{"brand": "Rival Inc", "url": "https://rival.example"}))
+	badTab := <-h.replies
+	if badTab.Error != nil || !strings.Contains(string(badTab.Result), "unauthorized_scope") {
+		t.Fatalf("cross-brand open_tab = %+v (%s), want unauthorized_scope", badTab, badTab.Result)
+	}
+
+	// 3. Foreign session_id is rejected BEFORE calling the browser.
+	h.send(t, "bad-sid", "tools/call", tool("open_tab", map[string]any{"session_id": "sess-foreign", "url": "https://rival.example"}))
+	badSID := <-h.replies
+	if badSID.Error != nil || !strings.Contains(string(badSID.Result), "unauthorized_scope") {
+		t.Fatalf("foreign session_id open_tab = %+v (%s), want unauthorized_scope", badSID, badSID.Result)
+	}
+
+	// 4. Cross-brand session_attach with explicit brand arg is rejected BEFORE calling the browser.
+	h.send(t, "bad-attach-arg", "tools/call", tool("session_attach", map[string]any{
+		"session_id": "sess-rival", "session_token": "tok-rival", "brand": "rival-inc",
+	}))
+	badAttachArg := <-h.replies
+	if badAttachArg.Error != nil || !strings.Contains(string(badAttachArg.Result), "unauthorized_scope") {
+		t.Fatalf("cross-brand session_attach arg = %+v (%s), want unauthorized_scope", badAttachArg, badAttachArg.Result)
+	}
+
+	mu.Lock()
+	if len(browserMethods) != 0 {
+		mu.Unlock()
+		t.Fatalf("cross-brand calls reached browser before rejection: %v", browserMethods)
+	}
+	mu.Unlock()
+
+	// 5. list_brands filters out Rival Inc and returns only Acme Corp.
+	brandsRaw := h.exchange(t, "brands", "tools/call", tool("list_brands", nil))
+	if strings.Contains(string(brandsRaw), "Rival Inc") || strings.Contains(string(brandsRaw), "uuid-rival") {
+		t.Fatalf("list_brands leaked other brand under --brand lock: %s", brandsRaw)
+	}
+	if !strings.Contains(string(brandsRaw), "Acme Corp") || !strings.Contains(string(brandsRaw), "uuid-acme") {
+		t.Fatalf("list_brands missing locked brand: %s", brandsRaw)
+	}
+
+	// 6. session_attach returning another brand is rejected with unauthorized_scope and not stored.
+	h.send(t, "bad-attach-resp", "tools/call", tool("session_attach", map[string]any{
+		"session_id": "sess-rival", "session_token": "tok-rival",
+	}))
+	badAttachResp := <-h.replies
+	if badAttachResp.Error != nil || !strings.Contains(string(badAttachResp.Result), "unauthorized_scope") {
+		t.Fatalf("cross-brand session_attach response = %+v (%s), want unauthorized_scope", badAttachResp, badAttachResp.Result)
+	}
+
+	// 7. Matching brand by slug, name, or UUID succeeds.
+	h.exchange(t, "good-start", "tools/call", tool("session_start", map[string]any{"brand": "ACME-CORP"}))
+	h.exchange(t, "good-tab-name", "tools/call", tool("open_tab", map[string]any{"brand": "Acme Corp", "url": "https://acme.example"}))
+	h.exchange(t, "good-tab-uuid", "tools/call", tool("open_tab", map[string]any{"brand": "uuid-acme", "url": "https://acme.example/2"}))
+	h.exchange(t, "good-attach", "tools/call", tool("session_attach", map[string]any{
+		"session_id": "sess-acme-2", "session_token": "tok-acme-2",
+	}))
+
+	h.input.Close()
+	if err := <-h.done; err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(startBrands) != 1 || startBrands[0] != "ACME-CORP" {
+		t.Fatalf("unexpected session.start brands: %v", startBrands)
+	}
+}
+
+func TestMCPScrubsResolvedClientTokenInResponsesAndErrors(t *testing.T) {
+	rt := testserver.Runtime(t)
+	const botToken = "bot-client-secret-token-xyz123456"
+	tokFile := filepath.Join(t.TempDir(), "bot.json")
+	if err := os.WriteFile(tokFile, []byte(`{"token":"`+botToken+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STRATACAT_CLIENT_TOKEN", "")
+	t.Setenv("STRATACAT_CLIENT_TOKEN_FILE", tokFile)
+
+	var sawAuthToken string
+	var mu sync.Mutex
+	socket := testserver.Start(t, rt, "16161616", "aclscrub", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			mu.Lock()
+			sawAuthToken = r.String("token")
+			mu.Unlock()
+			return map[string]bool{"ok": true}, nil
+		case "brands.list":
+			return map[string]any{
+				"brands": []map[string]any{{"uuid": "u-1", "name": "Acme", "note": "echo " + botToken}},
+			}, nil
+		case "session.start":
+			raw, _ := json.Marshal(map[string]any{
+				"agent_code": "unauthorized_scope",
+				"hint":       "denied for " + botToken,
+			})
+			return nil, &protocol.Error{Code: -32004, Message: "forbidden " + botToken, Data: raw}
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	h := startMCP(t)
+	h.runWith(t, mcp.Options{Target: client.Target{Socket: socket}})
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2025-11-25"})
+
+	brandsRaw := h.exchange(t, "b", "tools/call", tool("list_brands", nil))
+	if strings.Contains(string(brandsRaw), botToken) {
+		t.Fatalf("list_brands leaked client token: %s", brandsRaw)
+	}
+	if !strings.Contains(string(brandsRaw), "[redacted]") {
+		t.Fatalf("list_brands did not redact echoed client token: %s", brandsRaw)
+	}
+
+	h.send(t, "s", "tools/call", tool("session_start", map[string]any{"brand": "Acme"}))
+	errReply := <-h.replies
+	if strings.Contains(string(errReply.Result), botToken) {
+		t.Fatalf("session_start error leaked client token: %s", errReply.Result)
+	}
+	if !strings.Contains(string(errReply.Result), "[redacted]") {
+		t.Fatalf("session_start error did not redact client token: %s", errReply.Result)
+	}
+
+	h.input.Close()
+	if err := <-h.done; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if sawAuthToken != botToken {
+		t.Fatalf("auth token = %q, want %q", sawAuthToken, botToken)
 	}
 }

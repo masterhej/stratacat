@@ -12,6 +12,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-18
+
+### Added
+- **Non-destructive Chrome profile import (`brand.import_chrome`, `stratacat-agent brand import-chrome`, Protocol `1.5`):** Direct browser-side import from single or batch (`--batch-dir`) Linux Chrome/Chromium `--user-data-dir` profiles without modifying or locking source folders. Decrypts Linux `v10` (`--password-store=basic`) AES-128-CBC cookies including Chromium DB v24 32-byte SHA-256 host prefixes, parses Snappy-compressed LevelDB `Local Storage` (UTF-8 and UTF-16LE) and `IndexedDB` (Blink/V8 SerializedScriptValue) via pure-JS `ChromeProfileCodec.mjs`, imports `Bookmarks`, `History`, and unlocked `Login Data`, filters tracker/include/exclude domains, enables agent automation + `persist_session_cookies`, and optionally mints per-bot client tokens and uniform MCP configs (`--emit-tokens-dir`, `--emit-bot-config`).
+- **Per-bot client ACL tokens, strict token mode, and hard-locked MCP `--brand`:** Added management RPCs `client.token.create`, `client.token.list`, and `client.token.revoke` (plus `stratacat-agent client-token create|list|revoke` and global `--client-token` / `STRATACAT_CLIENT_TOKEN_FILE` mode-`0600` support), `--agent-require-client-tokens` strict mode (omits wildcard bootstrap `auth_token` from sidecar discovery), live ACL revocation/narrowing across active connections and session event listeners, hard-locked `stratacat-agent mcp --brand <slug>` cross-brand rejection, and raised `MAX_CLIENTS` from 32 to 128 (socket listen backlog 64).
+- **Non-systemd daemon supervisor & compact memory profile (`stratacat-agent daemon`):** Added a self-contained container/tini-friendly supervisor with `DISPLAY`/`WAYLAND_DISPLAY` headful auto-detection vs `--headless`, crash and health-failure restart with exponential backoff, clean process-group `SIGTERM` forwarding, optional `NOTIFY_SOCKET` reporting, and `--memory-profile compact` (`STRATACAT_MEMORY_PROFILE=compact` / `stratacat.memory.profile=compact`) with low-RAM `user.js` defaults, 30s idle tab unloading, and idle detached agent pool tab reclamation with pre-discard session cookie flushing.
+- **Fleet session audit, batched human re-login sprint, and uniform bot onboarding (`brand check-sessions`, `brand login-sprint`, `brand onboard`):** Added bounded-concurrency per-brand session auditing (`PASS` / `NEEDS_LOGIN` / `CAPTCHA` / `ERROR` with zero screenshots and immediate teardown), guided sequential human re-login sprint opening only failing accounts via native handoff banners with post-handoff re-verification, and uniform per-bot MCP config generation. See `docs/agent/CHROME_MIGRATION.md`.
+
 ## [1.5.2] - 2026-12-17
 
 ### Added

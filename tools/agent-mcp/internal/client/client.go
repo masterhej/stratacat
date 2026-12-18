@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,21 +54,83 @@ type Client struct {
 	err        error
 }
 
+// HealthStatus represents the payload returned by the pre-auth agent.health RPC.
+type HealthStatus struct {
+	OK                bool   `json:"ok"`
+	Version           string `json:"version"`
+	BrowserVersion    string `json:"browser_version"`
+	Sessions          int    `json:"sessions"`
+	Tabs              int    `json:"tabs"`
+	LastError         string `json:"last_error"`
+	ContentProcesses  int    `json:"content_processes"`
+	AdditionalMessage string `json:"message"`
+}
+
 func Connect(ctx context.Context, target Target, sessionToken string) (*Client, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	var clientToken string
+	if sessionToken == "" {
+		var err error
+		clientToken, err = ResolveClientToken(target.ClientToken)
+		if err != nil {
+			return nil, err
+		}
+	}
 	d, err := target.Resolve()
 	if err != nil {
 		return nil, err
 	}
 	token := sessionToken
 	if token == "" {
+		token = clientToken
+	}
+	if token == "" && !d.RequireClientTokens {
 		token = d.AuthToken
 	}
 	if token == "" {
+		if d.RequireClientTokens {
+			return nil, ErrClientTokenRequired
+		}
 		return nil, errors.New("no agent auth token found; use discovery or --token")
 	}
 	return connectDiscovery(ctx, d, token)
+}
+
+// ProbeHealth queries agent.health without sending an auth RPC first, allowing
+// local supervisors to monitor instances started with --agent-require-client-tokens
+// while still enforcing discovery, socket permission, and peer credential checks.
+func ProbeHealth(ctx context.Context, target Target) (HealthStatus, error) {
+	d, err := target.Resolve()
+	if err != nil {
+		return HealthStatus{}, err
+	}
+	conn, err := d.dial(ctx)
+	if err != nil {
+		return HealthStatus{}, fmt.Errorf("connect to Stratacat agent: %w", err)
+	}
+	c := newClient(conn, d.EffectiveProfileDir())
+	defer c.Close()
+	var health HealthStatus
+	if err := c.Call(ctx, "agent.health", map[string]any{}, &health); err != nil {
+		return HealthStatus{}, err
+	}
+	return health, nil
+}
+
+func newClient(conn net.Conn, profileDir string) *Client {
+	c := &Client{
+		conn: conn, profileDir: profileDir,
+		writer: make(chan struct{}, 1), done: make(chan struct{}),
+		pending:                make(map[uint64]chan reply),
+		notifications:          make(chan notification, 64),
+		notificationsReadDone:  make(chan struct{}),
+		notificationsDrainDone: make(chan struct{}),
+		handlerReady:           make(chan struct{}),
+	}
+	go c.dispatchNotifications()
+	go c.read()
+	return c
 }
 
 func connectDiscovery(ctx context.Context, d Discovery, token string) (*Client, error) {
@@ -105,16 +168,7 @@ func (d Discovery) dial(ctx context.Context) (net.Conn, error) {
 }
 
 func authenticate(ctx context.Context, conn net.Conn, token string) (*Client, error) {
-	c := &Client{
-		conn: conn, writer: make(chan struct{}, 1), done: make(chan struct{}),
-		pending:                make(map[uint64]chan reply),
-		notifications:          make(chan notification, 64),
-		notificationsReadDone:  make(chan struct{}),
-		notificationsDrainDone: make(chan struct{}),
-		handlerReady:           make(chan struct{}),
-	}
-	go c.dispatchNotifications()
-	go c.read()
+	c := newClient(conn, "")
 	authParams := map[string]string{"token": token}
 	if name := os.Getenv("STRATACAT_CLIENT_NAME"); name != "" {
 		authParams["client_name"] = name
@@ -128,11 +182,89 @@ func authenticate(ctx context.Context, conn net.Conn, token string) (*Client, er
 	if err := c.Call(ctx, "auth", authParams, &auth); err != nil || !auth.OK {
 		c.Close()
 		if err != nil {
-			return nil, fmt.Errorf("agent authentication failed: %w", err)
+			return nil, scrubAuthError(err, token)
 		}
 		return nil, errors.New("agent authentication rejected")
 	}
 	return c, nil
+}
+
+func scrubAuthError(err error, token string) error {
+	if token == "" {
+		return fmt.Errorf("agent authentication failed: %w", err)
+	}
+	var rpc *protocol.Error
+	if errors.As(err, &rpc) {
+		msg := strings.ReplaceAll(rpc.Message, token, "[redacted]")
+		data, dataChanged := scrubAuthErrorData(rpc.Data, token)
+		if msg != rpc.Message || dataChanged {
+			scrubbed := *rpc
+			scrubbed.Message = msg
+			scrubbed.Data = data
+			return fmt.Errorf("agent authentication failed: %w", &scrubbed)
+		}
+		return fmt.Errorf("agent authentication failed: %w", err)
+	}
+	if strings.Contains(err.Error(), token) {
+		return errors.New("agent authentication failed: " + strings.ReplaceAll(err.Error(), token, "[redacted]"))
+	}
+	return fmt.Errorf("agent authentication failed: %w", err)
+}
+
+func scrubAuthErrorData(raw json.RawMessage, token string) (json.RawMessage, bool) {
+	if len(raw) == 0 || token == "" {
+		return raw, false
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return raw, false
+	}
+	scrubbed, changed := scrubAuthJSONValue(parsed, token)
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(scrubbed)
+	if err != nil {
+		return raw, false
+	}
+	return json.RawMessage(encoded), true
+}
+
+func scrubAuthJSONValue(v any, token string) (any, bool) {
+	switch x := v.(type) {
+	case string:
+		if !strings.Contains(x, token) {
+			return x, false
+		}
+		return strings.ReplaceAll(x, token, "[redacted]"), true
+	case []any:
+		changed := false
+		for i, item := range x {
+			next, itemChanged := scrubAuthJSONValue(item, token)
+			if itemChanged {
+				x[i] = next
+				changed = true
+			}
+		}
+		return x, changed
+	case map[string]any:
+		changed := false
+		for k, val := range x {
+			if k == "agent_code" || k == "code" {
+				continue
+			}
+			next, valChanged := scrubAuthJSONValue(val, token)
+			if valChanged {
+				x[k] = next
+				changed = true
+			}
+		}
+		return x, changed
+	default:
+		return v, false
+	}
 }
 
 // SetNotificationHandler registers a callback invoked on incoming browser

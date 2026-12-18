@@ -5016,7 +5016,7 @@ test("Agent server caps clients, expires unauthenticated clients, and cleans up 
     },
     console: { error: (...args) => errors.push(args) },
     Services: {
-      env: { get: () => "1" },
+      env: { get: key => (key === "STRATACAT_ENABLE_AGENT" ? "1" : "") },
       tm: { mainThread: {} },
     },
     BrandAgentManager: { sessionForToken: token => token === "session-token" ? { id: "test-session" } : null },
@@ -5048,26 +5048,28 @@ test("Agent server caps clients, expires unauthenticated clients, and cleans up 
 
   const socket = server._listening = {};
   server.authToken = "test-token";
-  for (let index = 0; index < 32; index++) {
+  const maxClients = server.MAX_CLIENTS ?? 128;
+  assert.equal(maxClients, 128);
+  for (let index = 0; index < maxClients; index++) {
     server.onSocketAccepted(socket, makeTransport());
   }
-  assert.equal(server._clients.size, 32);
-  assert.equal(timers.size, 32);
+  assert.equal(server._clients.size, maxClients);
+  assert.equal(timers.size, maxClients);
   const excess = makeTransport();
   server.onSocketAccepted(socket, excess);
   assert.equal(excess.closed, true);
-  assert.equal(server._clients.size, 32);
+  assert.equal(server._clients.size, maxClients);
 
   const [bootstrap, session, unauthenticated] = server._clients;
   assert.equal(bootstrap._authenticate({ token: "test-token" }).ok, true);
   assert.equal(session._authenticate({ token: "session-token" }).ok, true);
-  assert.equal(timers.size, 30);
+  assert.equal(timers.size, maxClients - 2);
   assert.throws(() => unauthenticated._authenticate({ token: "invalid" }), /Invalid agent authentication/);
   const expire = timers.get(unauthenticated.authTimer);
   expire();
   assert.equal(unauthenticated.closed, true);
-  assert.equal(server._clients.size, 31);
-  assert.equal(timers.size, 29);
+  assert.equal(server._clients.size, maxClients - 1);
+  assert.equal(timers.size, maxClients - 3);
 
   const broken = makeTransport(true);
   server.onSocketAccepted(socket, broken);
@@ -5075,8 +5077,8 @@ test("Agent server caps clients, expires unauthenticated clients, and cleans up 
   assert.equal(broken.input.closed, true);
   assert.equal(broken.output.closed, true);
   assert.equal(errors.length, 1);
-  assert.equal(server._clients.size, 31);
-  assert.equal(timers.size, 29);
+  assert.equal(server._clients.size, maxClients - 1);
+  assert.equal(timers.size, maxClients - 3);
 });
 
 test("rail switches active selection in place and rebuilds only on structural changes", async t => {

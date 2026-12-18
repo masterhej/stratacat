@@ -15,21 +15,22 @@ import (
 )
 
 type Discovery struct {
-	Version           int             `json:"version"`
-	Transport         string          `json:"transport,omitempty"`
-	Endpoint          string          `json:"endpoint,omitempty"`
-	PID               int             `json:"pid"`
-	ProfileHash       string          `json:"profile_hash"`
-	ProfileName       string          `json:"profile_name"`
-	ProfilePath       string          `json:"profile_path,omitempty"`
-	ProfileDir        string          `json:"profile_dir,omitempty"`
-	InstanceName      string          `json:"instance_name,omitempty"`
-	VersionString     string          `json:"version_string,omitempty"`
-	ProtocolVersion   string          `json:"protocol_version,omitempty"`
-	ManagementEnabled bool            `json:"management_enabled,omitempty"`
-	SocketPath        string          `json:"socket_path"`
-	AuthToken         string          `json:"-"`
-	StartedAt         json.RawMessage `json:"started_at"`
+	Version             int             `json:"version"`
+	Transport           string          `json:"transport,omitempty"`
+	Endpoint            string          `json:"endpoint,omitempty"`
+	PID                 int             `json:"pid"`
+	ProfileHash         string          `json:"profile_hash"`
+	ProfileName         string          `json:"profile_name"`
+	ProfilePath         string          `json:"profile_path,omitempty"`
+	ProfileDir          string          `json:"profile_dir,omitempty"`
+	InstanceName        string          `json:"instance_name,omitempty"`
+	VersionString       string          `json:"version_string,omitempty"`
+	ProtocolVersion     string          `json:"protocol_version,omitempty"`
+	ManagementEnabled   bool            `json:"management_enabled,omitempty"`
+	RequireClientTokens bool            `json:"require_client_tokens,omitempty"`
+	SocketPath          string          `json:"socket_path"`
+	AuthToken           string          `json:"-"`
+	StartedAt           json.RawMessage `json:"started_at"`
 }
 
 func (d Discovery) Address() string {
@@ -72,10 +73,161 @@ func IsLoopbackEndpoint(endpoint string) bool {
 }
 
 type Target struct {
-	Socket    string
-	Profile   string
-	Instance  string
-	SocketDir string
+	Socket      string
+	Profile     string
+	Instance    string
+	SocketDir   string
+	ClientToken string
+}
+
+type clientTokenError struct {
+	code string
+	msg  string
+}
+
+func (e *clientTokenError) Error() string     { return e.msg }
+func (e *clientTokenError) AgentCode() string { return e.code }
+
+// ErrClientTokenRequired is returned when a Stratacat instance requires
+// per-bot client token authentication and no client token was resolved.
+var ErrClientTokenRequired error = &clientTokenError{
+	code: "unauthorized_scope",
+	msg:  "this Stratacat instance requires a per-bot client token (set STRATACAT_CLIENT_TOKEN_FILE, STRATACAT_CLIENT_TOKEN, or --client-token)",
+}
+
+// ResolveClientToken resolves a per-bot client ACL token with precedence:
+// (1) explicit value, (2) STRATACAT_CLIENT_TOKEN_FILE (must be a non-symlink
+// regular file owned by the current user with mode 0600 on Unix; supports raw
+// token text or JSON {"token":"..."}), (3) STRATACAT_CLIENT_TOKEN.
+func ResolveClientToken(explicit string) (string, error) {
+	if tok := strings.TrimSpace(explicit); tok != "" {
+		return tok, nil
+	}
+	if tokFile := strings.TrimSpace(os.Getenv("STRATACAT_CLIENT_TOKEN_FILE")); tokFile != "" {
+		return readClientTokenFile(tokFile)
+	}
+	if tok := strings.TrimSpace(os.Getenv("STRATACAT_CLIENT_TOKEN")); tok != "" {
+		return tok, nil
+	}
+	return "", nil
+}
+
+func readClientTokenFile(path string) (string, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return "", &clientTokenError{
+			code: "not_found",
+			msg:  fmt.Sprintf("read STRATACAT_CLIENT_TOKEN_FILE: %v", err),
+		}
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return "", &clientTokenError{
+			code: "symlink_rejected",
+			msg:  fmt.Sprintf("refusing symlink client token file: %s", path),
+		}
+	}
+	if !linfo.Mode().IsRegular() {
+		return "", &clientTokenError{
+			code: "invalid_params",
+			msg:  fmt.Sprintf("client token file must be a regular file: %s", path),
+		}
+	}
+
+	f, err := openDiscovery(path)
+	if err != nil {
+		return "", &clientTokenError{
+			code: "not_found",
+			msg:  fmt.Sprintf("open STRATACAT_CLIENT_TOKEN_FILE: %v", err),
+		}
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", &clientTokenError{
+			code: "not_found",
+			msg:  fmt.Sprintf("stat STRATACAT_CLIENT_TOKEN_FILE: %v", err),
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", &clientTokenError{
+			code: "symlink_rejected",
+			msg:  fmt.Sprintf("refusing symlink client token file: %s", path),
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return "", &clientTokenError{
+			code: "invalid_params",
+			msg:  fmt.Sprintf("client token file must be a regular file: %s", path),
+		}
+	}
+	if !validDiscoveryFile(info) {
+		if runtime.GOOS != "windows" {
+			return "", &clientTokenError{
+				code: "unauthorized_scope",
+				msg:  fmt.Sprintf("client token file %s has insecure permissions %04o or wrong owner (must be owned by current user with mode 0600)", path, info.Mode().Perm()),
+			}
+		}
+		return "", &clientTokenError{
+			code: "symlink_rejected",
+			msg:  fmt.Sprintf("refusing symlink or reparse point client token file: %s", path),
+		}
+	}
+
+	const maxClientTokenFile = 64 << 10
+	if info.Size() > maxClientTokenFile {
+		return "", &clientTokenError{
+			code: "invalid_params",
+			msg:  fmt.Sprintf("client token file exceeds maximum size: %s", path),
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxClientTokenFile+1))
+	if err != nil {
+		return "", &clientTokenError{
+			code: "not_found",
+			msg:  fmt.Sprintf("read STRATACAT_CLIENT_TOKEN_FILE: %v", err),
+		}
+	}
+	if len(data) > maxClientTokenFile {
+		return "", &clientTokenError{
+			code: "invalid_params",
+			msg:  fmt.Sprintf("client token file exceeds maximum size: %s", path),
+		}
+	}
+
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return "", &clientTokenError{
+			code: "invalid_params",
+			msg:  fmt.Sprintf("client token file is empty: %s", path),
+		}
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var doc struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+			return "", &clientTokenError{
+				code: "invalid_params",
+				msg:  fmt.Sprintf("invalid JSON in client token file: %s", path),
+			}
+		}
+		tok := strings.TrimSpace(doc.Token)
+		if tok == "" {
+			return "", &clientTokenError{
+				code: "invalid_params",
+				msg:  fmt.Sprintf("client token JSON file missing non-empty token field: %s", path),
+			}
+		}
+		return tok, nil
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return "", &clientTokenError{
+			code: "invalid_params",
+			msg:  fmt.Sprintf("client token file must contain a single-line token or JSON object: %s", path),
+		}
+	}
+	return trimmed, nil
 }
 
 // AgentSocketEnv returns STRATACAT_AGENT_SOCK, or BRANDBROWSER_AGENT_SOCK when
@@ -292,7 +444,7 @@ func readDiscovery(path string) (Discovery, error) {
 	}
 	d := wire.Discovery
 	d.AuthToken = wire.Token
-	if d.Version != 1 || d.PID <= 0 || d.AuthToken == "" {
+	if d.Version != 1 || d.PID <= 0 || (d.AuthToken == "" && !d.RequireClientTokens) {
 		return Discovery{}, fmt.Errorf("invalid discovery record: %s", path)
 	}
 	switch d.Transport {

@@ -33,15 +33,32 @@ type options struct {
 	explicitToken               bool
 }
 
+// FlagSet captures String at registration time, including for inherited values.
+type secretFlagValue struct {
+	target   *string
+	explicit *bool
+}
+
+func (v secretFlagValue) String() string { return "" }
+
+func (v secretFlagValue) Set(value string) error {
+	*v.target = value
+	if v.explicit != nil {
+		*v.explicit = true
+	}
+	return nil
+}
+
 func (o *options) flags(fs *flag.FlagSet) {
 	fs.StringVar(&o.target.Socket, "socket", o.target.Socket, "Browser agent socket path")
 	fs.StringVar(&o.target.Profile, "profile", o.target.Profile, "Browser profile name or hash")
 	fs.StringVar(&o.target.Instance, "instance", o.target.Instance, "Browser instance name")
 	fs.StringVar(&o.target.SocketDir, "socket-dir", o.target.SocketDir, "Directory containing browser agent sockets")
+	fs.Var(secretFlagValue{target: &o.target.ClientToken}, "client-token", "Per-bot client ACL token")
 	fs.StringVar(&o.brand, "brand", o.brand, "Brand profile name or UUID (selects cached session)")
 	fs.StringVar(&o.cacheKey, "cache-key", o.cacheKey, "CLI session cache namespace key")
 	fs.StringVar(&o.session.ID, "session", o.session.ID, "Agent session ID")
-	fs.StringVar(&o.session.Token, "token", o.session.Token, "Agent session token")
+	fs.Var(secretFlagValue{target: &o.session.Token, explicit: &o.explicitToken}, "token", "Agent session token")
 	fs.BoolVar(&o.compact, "json", o.compact, "Print compact JSON")
 	fs.BoolVar(&o.noCache, "no-cache", o.noCache, "Skip the persistent CLI session handle")
 	fs.BoolVar(&o.showToken, "show-token", o.showToken, "Show the session token in session start output")
@@ -49,11 +66,8 @@ func (o *options) flags(fs *flag.FlagSet) {
 
 func applyOptionFlagVisits(fs *flag.FlagSet, o *options) {
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "session":
+		if f.Name == "session" {
 			o.envSession = false
-		case "token":
-			o.explicitToken = true
 		}
 	})
 }
@@ -185,6 +199,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	}
 	applyOptionFlagVisits(global, &o)
 	rememberToken(o.session.Token)
+	rememberToken(o.target.ClientToken)
+	if resolvedClientTok, err := client.ResolveClientToken(o.target.ClientToken); err == nil {
+		rememberToken(resolvedClientTok)
+	}
 	args = global.Args()
 	if len(args) == 0 {
 		if !o.compact {
@@ -254,10 +272,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		name, args = name+" "+args[0], args[1:]
 	} else if name == "brand" {
 		if len(args) == 0 {
-			return invalidParamsError(errors.New("usage: stratacat-agent brand create|apply|update|clone|delete|export|import|policy|cookies|storage"))
+			return invalidParamsError(errors.New("usage: stratacat-agent brand create|apply|update|clone|delete|export|import|import-chrome|check-sessions|login-sprint|onboard|policy|cookies|storage"))
 		}
 		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
-			fmt.Fprintln(out, "Usage: stratacat-agent brand create|apply|update|clone|delete|export|import|policy|cookies|storage [flags]")
+			fmt.Fprintln(out, "Usage: stratacat-agent brand create|apply|update|clone|delete|export|import|import-chrome|check-sessions|login-sprint|onboard|policy|cookies|storage [flags]")
 			return flag.ErrHelp
 		}
 		sub := args[0]
@@ -267,6 +285,15 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			rest = rest[1:]
 		}
 		return runBrandCommand(ctx, sub, rest, o, out, seenTokens)
+	} else if name == "client-token" {
+		if len(args) == 0 {
+			return invalidParamsError(errors.New("usage: stratacat-agent client-token create|list|revoke"))
+		}
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
+			fmt.Fprintln(out, "Usage: stratacat-agent client-token create|list|revoke [flags]")
+			return flag.ErrHelp
+		}
+		return runClientTokenCommand(ctx, args[0], args[1:], o, out, seenTokens)
 	} else if name == "catalog" {
 		if len(args) == 0 {
 			return invalidParamsError(errors.New("usage: stratacat-agent catalog backup|restore"))
@@ -352,6 +379,63 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return usageOrInvalidParams(err)
 		}
 		return runDoctor(ctx, o, out)
+
+	case "daemon":
+		dfs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+		dfs.SetOutput(io.Discard)
+		dfs.Usage = func() {}
+		defaultInstance := o.target.Instance
+		if defaultInstance == "" {
+			defaultInstance = "agentd"
+		}
+		stratacatBin := dfs.String("stratacat", "", "Path to Stratacat binary (defaults to STRATACAT_BIN or auto-detected stratacat)")
+		profileDir := dfs.String("profile-dir", "", "Dedicated Stratacat profile directory for the daemon")
+		instance := dfs.String("instance", defaultInstance, "Browser instance name")
+		socketDir := dfs.String("socket-dir", o.target.SocketDir, "Directory containing browser agent sockets")
+		headless := dfs.Bool("headless", false, "Force headless mode")
+		headful := dfs.Bool("headful", false, "Force headful mode")
+		management := dfs.Bool("management", false, "Enable management RPC tier (--agent-management)")
+		requireClientTokens := dfs.Bool("require-client-tokens", false, "Require per-bot client tokens (--agent-require-client-tokens)")
+		memoryProfile := dfs.String("memory-profile", "compact", "Memory profile: compact or standard")
+		healthInterval := dfs.Duration("health-interval", 5*time.Second, "Interval between agent.health probes")
+		probeTimeout := dfs.Duration("probe-timeout", 2*time.Second, "Maximum duration of one health probe")
+		startupTimeout := dfs.Duration("startup-timeout", 60*time.Second, "Maximum time to wait for initial readiness")
+		maxFailures := dfs.Int("max-failures", 6, "Consecutive health probe failures before restarting child")
+		backoffMin := dfs.Duration("backoff-min", 1*time.Second, "Minimum restart backoff duration")
+		backoffMax := dfs.Duration("backoff-max", 30*time.Second, "Maximum restart backoff duration")
+		pidFile := dfs.String("pid-file", "", "Optional supervisor PID file path (mode 0600)")
+		dfs.BoolVar(&o.compact, "json", o.compact, "Print compact JSON")
+		if err := parseFlags(dfs, args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				fmt.Fprintln(out, "Usage of daemon:")
+				dfs.SetOutput(out)
+				dfs.PrintDefaults()
+				dfs.SetOutput(io.Discard)
+			}
+			return usageOrInvalidParams(err)
+		}
+		cfg := daemonConfig{
+			jsonOutput:          o.compact,
+			scrubTokens:         snapshotSeenTokens(seenTokens, nil),
+			stratacatBin:        *stratacatBin,
+			profileDir:          *profileDir,
+			instanceName:        *instance,
+			socketDir:           *socketDir,
+			headless:            *headless,
+			headful:             *headful,
+			management:          *management,
+			requireClientTokens: *requireClientTokens,
+			memoryProfile:       *memoryProfile,
+			healthInterval:      *healthInterval,
+			probeTimeout:        *probeTimeout,
+			startupTimeout:      *startupTimeout,
+			maxFailures:         *maxFailures,
+			backoffMin:          *backoffMin,
+			backoffMax:          *backoffMax,
+			pidFile:             *pidFile,
+			extraArgs:           dfs.Args(),
+		}
+		return runDaemon(ctx, cfg, out, stderr)
 
 	case "watchdog":
 		interval := fs.Duration("interval", defaultWatchdogInterval(), "Interval between agent.health probes and WATCHDOG notifications")
@@ -471,6 +555,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		return usageOrInvalidParams(err)
 	}
 	applyOptionFlagVisits(fs, &o)
+	rememberToken(o.session.Token)
+	rememberToken(o.target.ClientToken)
 	return runCommand(ctx, o, tool, params, output, out, stderr, seenTokens)
 }
 
@@ -498,7 +584,7 @@ func discoverBrowserVersion(ctx context.Context, target client.Target) string {
 	if discovery.VersionString != "" {
 		fallback = discovery.VersionString
 	}
-	conn, err := client.Connect(probeCtx, client.Target{Socket: discovery.Address()}, "")
+	conn, err := client.Connect(probeCtx, client.Target{Socket: discovery.Address(), ClientToken: target.ClientToken}, "")
 	if err != nil {
 		return fallback
 	}
@@ -649,12 +735,12 @@ func runDoctor(ctx context.Context, o options, out io.Writer) error {
 	hasExplicitTarget := o.target.Socket != "" || o.target.Profile != "" || o.target.Instance != "" || client.AgentSocketEnv() != "" || client.AgentInstanceEnv() != ""
 	if hasExplicitTarget {
 		if resolved, err := o.target.Resolve(); err == nil {
-			probeTarget = client.Target{Socket: resolved.Address()}
+			probeTarget = client.Target{Socket: resolved.Address(), ClientToken: o.target.ClientToken}
 		} else {
 			warnings = append(warnings, "Target resolution failed: "+err.Error())
 		}
 	} else if len(instances) > 0 {
-		probeTarget = client.Target{Socket: instances[0].Address()}
+		probeTarget = client.Target{Socket: instances[0].Address(), ClientToken: o.target.ClientToken}
 	}
 	if probeTarget.Socket != "" {
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -713,6 +799,9 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 	if o.session.Token != "" && seenTokens != nil {
 		*seenTokens = append(*seenTokens, o.session.Token)
 	}
+	if o.target.ClientToken != "" && seenTokens != nil {
+		*seenTokens = append(*seenTokens, o.target.ClientToken)
+	}
 	if tool.Session {
 		if o.session.ID == "" {
 			return withErrorCode("session_not_found", errors.New("no active session; run session start or supply --session"))
@@ -767,6 +856,13 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 	}
 	conn, err := client.Connect(ctx, o.target, connectToken)
 	if err != nil {
+		if tool.Method == "agent.health" && errors.Is(err, client.ErrClientTokenRequired) {
+			health, probeErr := client.ProbeHealth(ctx, o.target)
+			if probeErr != nil {
+				return probeErr
+			}
+			return printJSON(out, health, o.compact)
+		}
 		return err
 	}
 	defer conn.Close()
@@ -935,16 +1031,16 @@ func envOrLegacy(primary, legacy string) string {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage: stratacat-agent [options] command [arguments]
 Commands:
-  mcp, discover, doctor, watchdog, health, status, info, version, stage-file
-  brands, brand create|apply|update|clone|delete|export|import|policy|cookies|storage
-  catalog backup|restore, audit query, trace view|replay
+  mcp, daemon, discover, doctor, watchdog, health, status, info, version, stage-file
+  brands, brand create|apply|update|clone|delete|export|import|import-chrome|check-sessions|login-sprint|onboard|policy|cookies|storage
+  client-token create|list|revoke, catalog backup|restore, audit query, trace view|replay
   session start|attach|status|heartbeat|renew|stop|force-stop|list|forget
   events, lock, tabs, open, claim, close, release, navigate
   snapshot, observe, find, extract, fetch, screenshot, save-pdf, eval, downloads list|read
   click, hover, drag, scroll, fill, fill-secret, fill-http-auth, insert, press, select, batch, upload
   wait, dialog, network log|capture|body, console, handoff
 
-Options: --socket PATH, --socket-dir DIR, --instance NAME, --profile NAME, --brand NAME, --cache-key KEY, --session ID, --token TOKEN, --json, --no-cache, --show-token
+Options: --socket PATH, --socket-dir DIR, --instance NAME, --profile NAME, --client-token TOKEN, --brand NAME, --cache-key KEY, --session ID, --token TOKEN, --json, --no-cache, --show-token
 Run a command with --help for its flags.
 `)
 }

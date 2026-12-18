@@ -17,20 +17,31 @@ import {
 import {
   authorizeRpcCall,
   constantTimeStringEqual,
-  isBrandAllowedByAcl,
   parseClientAclDocument,
 } from "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs";
+import {
+  normalizedBrandSlug,
+} from "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs";
 import { BrandAgentAudit } from "resource:///modules/brandbrowser/BrandAgentAudit.sys.mjs";
 import { BrandAgentManager } from "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs";
+
+const lazy = {};
+if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.defineESModuleGetters === "function") {
+  ChromeUtils.defineESModuleGetters(lazy, {
+    BrandCatalog: "resource:///modules/brandbrowser/BrandCatalog.sys.mjs",
+  });
+}
 
 const SHUTDOWN_TOPICS = ["quit-application-granted", "quit-application", "xpcom-shutdown"];
 const ENABLED_PREF = "stratacat.agent.enabled";
 const MANAGEMENT_PREF = "stratacat.agent.management.enabled";
+const REQUIRE_CLIENT_TOKENS_PREF = "stratacat.agent.requireClientTokens";
 const SOCKET_DIR_PREF = "stratacat.agent.socketDir";
 const INSTANCE_NAME_PREF = "stratacat.agent.instanceName";
 const ENABLE_ENV = "STRATACAT_ENABLE_AGENT";
 const LEGACY_ENABLE_ENV = "BRANDBROWSER_ENABLE_AGENT";
 const MANAGEMENT_ENV = "STRATACAT_AGENT_MANAGEMENT";
+const REQUIRE_CLIENT_TOKENS_ENV = "STRATACAT_AGENT_REQUIRE_CLIENT_TOKENS";
 const SOCKET_DIR_ENV = "STRATACAT_AGENT_SOCKET_DIR";
 const INSTANCE_ENV = "STRATACAT_INSTANCE_NAME";
 const MANAGEMENT_TOKEN_FILENAME = "agent-management.token";
@@ -38,10 +49,116 @@ const CLIENT_TOKENS_DIRNAME = "agent.tokens";
 const MAX_LINE_BYTES = 1024 * 1024;
 const MAX_OUTPUT_QUEUE_BYTES = 32 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
-const MAX_CLIENTS = 32;
+const MAX_CLIENTS = 128;
 const AUTH_DEADLINE_MS = 5000;
 
 const encoder = new TextEncoder();
+
+function safeNormalizedBrandSlug(name) {
+  if (typeof normalizedBrandSlug === "function") {
+    return normalizedBrandSlug(name);
+  }
+  return String(name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+}
+
+function aclHasSessionScope(acl) {
+  const scopes = Array.isArray(acl?.scopes) ? acl.scopes : [];
+  return scopes.includes("session") || scopes.includes("read");
+}
+
+function isStandaloneWildcardAcl(acl) {
+  return Boolean(
+    acl &&
+    Array.isArray(acl.brands) &&
+    acl.brands.length === 1 &&
+    acl.brands[0] === "*",
+  );
+}
+
+function isBrandAllowedByAclWithCatalog(acl, targetBrand, allBrands = []) {
+  if (!acl) {
+    return true;
+  }
+  if (isStandaloneWildcardAcl(acl)) {
+    return true;
+  }
+  if (!targetBrand || typeof targetBrand !== "object") {
+    return false;
+  }
+  const rawBrands = Array.isArray(acl.brands) ? acl.brands : [];
+  const catalogList = Array.isArray(allBrands) ? allBrands : [];
+  const targetUuid = String(targetBrand.uuid ?? "").trim().toLowerCase();
+  const targetName = String(targetBrand.name ?? "").trim().toLowerCase();
+  const targetSlug = String(targetBrand.slug ?? "").trim().toLowerCase();
+  const targetDerivedSlug = targetName ? safeNormalizedBrandSlug(targetBrand.name) : "";
+
+  for (const rawAllowed of rawBrands) {
+    const allowed = String(rawAllowed ?? "").trim();
+    if (!allowed || allowed === "*") {
+      continue;
+    }
+    const allowedLower = allowed.toLowerCase();
+    const hasExactUuidOwner = catalogList.some(
+      b => String(b?.uuid ?? "").trim().toLowerCase() === allowedLower,
+    );
+    if (hasExactUuidOwner) {
+      if (targetUuid && targetUuid === allowedLower) {
+        return true;
+      }
+      continue;
+    }
+    if (
+      (targetUuid && targetUuid === allowedLower) ||
+      (targetSlug && targetSlug === allowedLower) ||
+      (targetName && targetName === allowedLower) ||
+      (targetDerivedSlug && targetDerivedSlug === allowedLower)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findBrandInCatalog4Pass(brands, identifier) {
+  const key = String(identifier ?? "").trim();
+  if (!key || !Array.isArray(brands) || !brands.length) {
+    return null;
+  }
+  const lower = key.toLowerCase();
+  return (
+    brands.find(b => String(b?.uuid ?? "").trim().toLowerCase() === lower) ??
+    brands.find(b => String(b?.name ?? "").trim().toLowerCase() === lower) ??
+    brands.find(b => {
+      const slug = String(b?.slug ?? "").trim().toLowerCase();
+      return Boolean(slug && slug === lower);
+    }) ??
+    brands.find(b => {
+      const derived = safeNormalizedBrandSlug(b?.name);
+      return Boolean(derived && derived === lower);
+    }) ??
+    null
+  );
+}
+
+function findBrandCatalogOrder(brands, selector) {
+  const text = String(selector ?? "").trim();
+  if (!text || !Array.isArray(brands) || !brands.length) {
+    return null;
+  }
+  const lower = text.toLowerCase();
+  return (
+    brands.find(
+      b =>
+        b?.uuid === text ||
+        b?.slug === text ||
+        String(b?.name ?? "").toLowerCase() === lower,
+    ) ?? null
+  );
+}
 
 function numberOrZero(value) {
   const numeric = Number(value ?? 0);
@@ -131,7 +248,11 @@ class AgentClientConnection {
     this.authScope = null;
     this.sessionId = null;
     this.clientAcl = null;
+    this.authenticatedToken = null;
+    this._aclRevoked = false;
     this.boundSessionIds = new Set();
+    this._boundSessionBrands = new Map();
+    this._inFlightSessionBinds = 0;
     this.clientName = "";
     this.clientId = "";
     this.closed = false;
@@ -281,10 +402,61 @@ class AgentClientConnection {
       : null;
     const tabId = String(params.tab_id ?? result?.tab_id ?? "");
     const tabRec = tabId && sessionSummary ? sessionSummary.tabs?.get?.(tabId) : null;
-    BrandAgentAudit.record({
+    const cachedBrand = sid ? ((this._boundSessionBrands ??= new Map()).get(sid) ?? null) : null;
+
+    let brandUuid = String(
+      sessionSummary?.brandUuid ??
+      sessionSummary?.brand_uuid ??
+      cachedBrand?.uuid ??
+      result?.brand_uuid ??
+      result?.brand?.uuid ??
+      result?.deleted_uuid ??
+      "",
+    ).trim();
+    const rawBrandRef = String(
+      sessionSummary?.brandName ??
+      sessionSummary?.brand_name ??
+      cachedBrand?.name ??
+      result?.brand_name ??
+      result?.brand?.name ??
+      result?.deleted_name ??
+      params.brand ??
+      params.brand_name ??
+      (typeof result?.brand === "string" ? result.brand : "") ??
+      "",
+    ).trim();
+
+    if (!brandUuid) {
+      const cachedBrands = this.server._getCachedCatalogBrands();
+      if (typeof result?.brand === "string" && result.brand.trim()) {
+        const resultBrandLower = result.brand.trim().toLowerCase();
+        const exactResultUuidMatch = cachedBrands.find(
+          b => String(b?.uuid ?? "").trim().toLowerCase() === resultBrandLower,
+        );
+        if (exactResultUuidMatch?.uuid) {
+          brandUuid = String(exactResultUuidMatch.uuid).trim();
+        }
+      }
+      if (!brandUuid && rawBrandRef) {
+        const matched = findBrandInCatalog4Pass(cachedBrands, rawBrandRef);
+        if (matched?.uuid) {
+          brandUuid = String(matched.uuid).trim();
+        }
+      }
+      if (!brandUuid && typeof result?.brand === "string" && result.brand.trim() && result.brand.trim() !== rawBrandRef) {
+        const matchedResult = findBrandInCatalog4Pass(cachedBrands, result.brand);
+        if (matchedResult?.uuid) {
+          brandUuid = String(matchedResult.uuid).trim();
+        }
+      }
+    }
+
+    const brandLabel = rawBrandRef || brandUuid;
+    const rawRecord = {
       session: sid,
       client: this.clientName || this.clientAcl?.client || this.clientId || this.connectionId,
-      brand: sessionSummary?.brandName || String(params.brand ?? result?.brand_name ?? ""),
+      brand: brandLabel,
+      ...(brandUuid ? { brand_uuid: brandUuid } : {}),
       tab: tabId,
       method: request.method,
       params,
@@ -292,7 +464,18 @@ class AgentClientConnection {
       outcome,
       ms,
       errorCode,
-    });
+    };
+    const recorded = BrandAgentAudit.record(rawRecord);
+    if (brandUuid && recorded && typeof recorded === "object" && !recorded.brand_uuid) {
+      // Preserve brand_uuid on the pending queue without mutating the sanitized record in place
+      // when running against an older sanitizeAuditEntry that omits brand_uuid.
+      if (Array.isArray(BrandAgentAudit._pending)) {
+        const pendingIdx = BrandAgentAudit._pending.lastIndexOf(recorded);
+        if (pendingIdx !== -1) {
+          BrandAgentAudit._pending[pendingIdx] = { ...recorded, brand_uuid: brandUuid };
+        }
+      }
+    }
   }
 
   async _dispatchAuthenticated(request) {
@@ -309,7 +492,7 @@ class AgentClientConnection {
         const token = typeof params?.token === "string" ? params.token : "";
         if (
           token &&
-          !constantTimeTokenMatch(token, this.server.authToken) &&
+          (this.server._requireClientTokens() || !constantTimeTokenMatch(token, this.server.authToken)) &&
           !(this.server.managementToken && this.server._managementEnabled() &&
             constantTimeTokenMatch(token, this.server.managementToken)) &&
           !BrandAgentManager.sessionForToken(token) &&
@@ -324,6 +507,28 @@ class AgentClientConnection {
         return this._authenticate(params);
       } finally {
         this._authPending = false;
+      }
+    }
+
+    if (this._aclRevoked) {
+      const error = new Error("Client ACL token has been revoked or rotated");
+      error.rpcCode = -32001;
+      error.agentCode = "invalid_token";
+      throw error;
+    }
+    if (this.authenticated && this.authScope === "client_acl") {
+      const activeAcl = this.authenticatedToken
+        ? (this.server.matchClientAclTokenSync?.(this.authenticatedToken) ?? null)
+        : null;
+      if (!activeAcl) {
+        this.invalidateClientAcl();
+        const error = new Error("Client ACL token has been revoked or rotated");
+        error.rpcCode = -32001;
+        error.agentCode = "invalid_token";
+        throw error;
+      }
+      if (this.clientAcl !== activeAcl) {
+        this.updateClientAcl(activeAcl);
       }
     }
 
@@ -344,17 +549,49 @@ class AgentClientConnection {
     }
 
     const methodMeta = METHOD_META[method];
-    if (this.authenticated && this.authScope === "client_acl" && this.clientAcl && methodMeta?.session) {
-      const targetSid = typeof params.session_id === "string" ? params.session_id : "";
-      const targetSession = targetSid
-        ? (BrandAgentManager.getSessionSummary?.(targetSid) ?? BrandAgentManager._sessions?.get?.(targetSid) ?? null)
-        : null;
-      if (targetSession) {
-        targetBrandAllowed = isBrandAllowedByAcl(this.clientAcl, {
-          uuid: targetSession.brandUuid,
-          name: targetSession.brandName,
-          slug: targetSession.brandSlug,
-        });
+    const isSessionBind = method === "session.start" || method === "session.attach";
+    const resolvedBindCandidates = [];
+    const sessionStartSelector =
+      method === "session.start" && typeof params.brand === "string" && params.brand.trim()
+        ? params.brand.trim()
+        : "";
+    if (this.authenticated && this.authScope === "client_acl" && this.clientAcl && (methodMeta?.session || isSessionBind)) {
+      const cachedCatalog = this.server._getCachedCatalogBrands();
+      const catalogBrands = cachedCatalog.length ? cachedCatalog : await this.server._getCatalogBrands();
+      if (methodMeta?.session) {
+        const targetSid = typeof params.session_id === "string" ? params.session_id : "";
+        const targetBrand = targetSid ? this._resolveSessionBrand(targetSid) : null;
+        if (targetBrand) {
+          targetBrandAllowed = isBrandAllowedByAclWithCatalog(this.clientAcl, targetBrand, catalogBrands);
+        }
+      } else if (isSessionBind) {
+        if (sessionStartSelector) {
+          const canonicalBrand = findBrandInCatalog4Pass(catalogBrands, sessionStartSelector);
+          const serviceMatch = findBrandCatalogOrder(catalogBrands, sessionStartSelector);
+          const canonicalUuidServiceMatch = canonicalBrand?.uuid
+            ? findBrandCatalogOrder(catalogBrands, canonicalBrand.uuid)
+            : null;
+          for (const candidate of [canonicalBrand, serviceMatch, canonicalUuidServiceMatch]) {
+            if (candidate && !resolvedBindCandidates.includes(candidate)) {
+              resolvedBindCandidates.push(candidate);
+            }
+          }
+        } else if (method === "session.attach" && typeof params.session_id === "string" && params.session_id.trim()) {
+          const attachBrand = this._resolveSessionBrand(params.session_id);
+          if (attachBrand) {
+            resolvedBindCandidates.push(attachBrand);
+          }
+        }
+        for (const candidate of resolvedBindCandidates) {
+          if (!isBrandAllowedByAclWithCatalog(this.clientAcl, candidate, catalogBrands)) {
+            const error = new Error(
+              `Client ACL ${this.clientAcl?.client ?? "token"} is not authorized for ${method} on brand ${candidate.name || candidate.uuid || "unknown"}`,
+            );
+            error.rpcCode = -32001;
+            error.agentCode = "unauthorized_scope";
+            throw error;
+          }
+        }
       }
     }
 
@@ -378,6 +615,31 @@ class AgentClientConnection {
       throw error;
     }
 
+    if (this.authenticated && this.authScope === "client_acl") {
+      if (isSessionBind && !aclHasSessionScope(this.clientAcl)) {
+        const error = new Error(
+          `Client ACL ${this.clientAcl?.client ?? "token"} lacks session or read scope for ${method}`,
+        );
+        error.rpcCode = -32001;
+        error.agentCode = "unauthorized_scope";
+        throw error;
+      }
+      if (methodMeta?.auth_tier !== "management" && methodMeta?.session) {
+        const liveScopes = Array.isArray(this.clientAcl?.scopes) ? this.clientAcl.scopes : [];
+        const permitsMethod =
+          liveScopes.includes("session") ||
+          (liveScopes.includes("read") && Boolean(methodMeta.read_only));
+        if (!permitsMethod) {
+          const error = new Error(
+            `Client ACL ${this.clientAcl?.client ?? "token"} lacks session scope for ${method}`,
+          );
+          error.rpcCode = -32001;
+          error.agentCode = "unauthorized_scope";
+          throw error;
+        }
+      }
+    }
+
     if (method === "agent.health") {
       if (decision.minimalHealth) {
         return { ok: true };
@@ -388,17 +650,81 @@ class AgentClientConnection {
       return this.server.getAgentInfo();
     }
     if (method === "audit.query") {
-      const queryParams = this.authScope === "client_acl" && this.clientAcl
-        ? { ...params, allowedBrands: this.clientAcl.brands }
-        : params;
-      return BrandAgentAudit.query(queryParams);
+      if (this.authScope === "client_acl") {
+        const resolveLiveAuditAcl = () => {
+          if (this.closed || !this.authenticated || this._aclRevoked || this.authScope !== "client_acl") {
+            const error = new Error("Client ACL token was revoked while audit.query was in flight");
+            error.rpcCode = -32001;
+            error.agentCode = "invalid_token";
+            throw error;
+          }
+          if (!this.server._managementEnabled()) {
+            const error = new Error("Management mode has been disabled");
+            error.rpcCode = -32001;
+            error.agentCode = "management_disabled";
+            throw error;
+          }
+          const liveAcl = this.authenticatedToken
+            ? (this.server.matchClientAclTokenSync?.(this.authenticatedToken) ?? null)
+            : null;
+          if (!liveAcl) {
+            this.invalidateClientAcl();
+            const error = new Error("Client ACL token was revoked while audit.query was in flight");
+            error.rpcCode = -32001;
+            error.agentCode = "invalid_token";
+            throw error;
+          }
+          if (this.clientAcl !== liveAcl) {
+            this.updateClientAcl(liveAcl);
+          }
+          const liveScopes = Array.isArray(liveAcl.scopes) ? liveAcl.scopes : [];
+          if (!liveScopes.includes("management")) {
+            const error = new Error(
+              `Client ACL ${liveAcl.client ?? "token"} no longer holds management scope for audit.query`,
+            );
+            error.rpcCode = -32001;
+            error.agentCode = "unauthorized_scope";
+            throw error;
+          }
+          return liveAcl;
+        };
+        return this.server._queryAudit(params, this.clientAcl, { resolveLiveAcl: resolveLiveAuditAcl });
+      }
+      return this.server._queryAudit(params, null);
     }
 
     const dispatchParams = (method !== "session.attach" && params && typeof params === "object" && "session_token" in params)
       ? Object.fromEntries(Object.entries(params).filter(([k]) => k !== "session_token"))
       : params;
 
-    const result = await BrandAgentManager.dispatch(method, dispatchParams, {
+    const sessionRef = {
+      id: typeof dispatchParams?.session_id === "string" ? dispatchParams.session_id : null,
+    };
+    const initialAuthScope = this.authScope;
+    const startedAsClientAcl = initialAuthScope === "client_acl";
+    const initialClient = String(this.clientAcl?.client ?? this.clientName ?? this.clientId ?? "");
+    const denyAllAcl = Object.freeze({
+      client: initialClient,
+      brands: Object.freeze([]),
+      scopes: Object.freeze([]),
+    });
+    const conn = this;
+    const isReadOnlySessionCall = Boolean(methodMeta?.session && methodMeta?.read_only);
+    const isNonMgmtSessionMethod = Boolean(methodMeta?.auth_tier !== "management" && methodMeta?.session);
+    const isManagementMethod = methodMeta?.auth_tier === "management";
+    const isManagementLive = () => {
+      const enabled = typeof conn.server._managementEnabled === "function"
+        ? Boolean(conn.server._managementEnabled())
+        : Boolean(conn.server.managementToken);
+      if (!enabled) {
+        return false;
+      }
+      if (initialAuthScope === "management" && !conn.server.managementToken) {
+        return false;
+      }
+      return true;
+    };
+    const dispatchMeta = {
       controlLane: isControlLaneMethod(method),
       connectionId: this.connectionId,
       sessionId: this.sessionId,
@@ -406,12 +732,158 @@ class AgentClientConnection {
       clientName: this.clientName || this.clientAcl?.client || "",
       clientId: this.clientId || this.clientAcl?.client || "",
       authScope: this.authScope,
-      clientAcl: this.clientAcl,
-      sendEvent: event => this.send({ jsonrpc: "2.0", method: "agent.event", params: event }),
+      get clientAcl() {
+        if (!startedAsClientAcl) {
+          return null;
+        }
+        if (
+          !conn.closed &&
+          conn.authenticated &&
+          !conn._aclRevoked &&
+          conn.authScope === "client_acl" &&
+          conn.clientAcl
+        ) {
+          const liveScopes = Array.isArray(conn.clientAcl.scopes) ? conn.clientAcl.scopes : [];
+          if (isManagementMethod && !isManagementLive()) {
+            return denyAllAcl;
+          }
+          if (isSessionBind) {
+            if (!liveScopes.includes("session") && !liveScopes.includes("read")) {
+              return denyAllAcl;
+            }
+            const currentCatalog = conn.server._getCachedCatalogBrands();
+            const liveCandidates = [...resolvedBindCandidates];
+            if (sessionStartSelector) {
+              const liveCanonical = findBrandInCatalog4Pass(currentCatalog, sessionStartSelector);
+              const liveService = findBrandCatalogOrder(currentCatalog, sessionStartSelector);
+              const liveCanonicalService = liveCanonical?.uuid
+                ? findBrandCatalogOrder(currentCatalog, liveCanonical.uuid)
+                : null;
+              for (const candidate of [liveCanonical, liveService, liveCanonicalService]) {
+                if (candidate && !liveCandidates.includes(candidate)) {
+                  liveCandidates.push(candidate);
+                }
+              }
+            }
+            for (const candidate of liveCandidates) {
+              if (!isBrandAllowedByAclWithCatalog(conn.clientAcl, candidate, currentCatalog)) {
+                return denyAllAcl;
+              }
+            }
+          } else if (isNonMgmtSessionMethod) {
+            if (!liveScopes.includes("session") && !(isReadOnlySessionCall && liveScopes.includes("read"))) {
+              return denyAllAcl;
+            }
+          }
+          return conn.clientAcl;
+        }
+        return denyAllAcl;
+      },
+      getClientAcl: () => (
+        !this.closed && this.authenticated && !this._aclRevoked && this.authScope === "client_acl"
+          ? this.clientAcl
+          : null
+      ),
+      isManagementActive: () => isManagementLive(),
+      isAuthActive: () => (
+        !this.closed &&
+        this.authenticated &&
+        !this._aclRevoked &&
+        (initialAuthScope !== "client_acl" || (this.authScope === "client_acl" && Boolean(this.clientAcl))) &&
+        ((!isManagementMethod && initialAuthScope !== "management") || isManagementLive())
+      ),
+      sendEvent: event => this._sendSessionEvent(event, sessionRef),
       stillConnected: () => !this.closed && this.server.listening && this.server._enabled(),
-    });
-    if ((method === "session.start" || method === "session.attach") && result?.session_id) {
-      this.boundSessionIds.add(result.session_id);
+    };
+    if (isSessionBind) {
+      this._inFlightSessionBinds = (this._inFlightSessionBinds || 0) + 1;
+    }
+    let result;
+    try {
+      result = await BrandAgentManager.dispatch(method, dispatchParams, dispatchMeta);
+    } finally {
+      if (isSessionBind) {
+        this._inFlightSessionBinds = Math.max(0, (this._inFlightSessionBinds || 0) - 1);
+      }
+    }
+    if (isSessionBind && result?.session_id) {
+      const sid = String(result.session_id);
+      sessionRef.id = sid;
+      const fallbackBrand = this._resolveSessionBrand(sid);
+      const brandUuid = String(result.brand_uuid ?? fallbackBrand?.uuid ?? "").trim();
+      const brandName = String(result.brand_name ?? fallbackBrand?.name ?? "").trim();
+      const brandSlug = String(result.brand_slug ?? fallbackBrand?.slug ?? "").trim();
+      const sessionBrand = (brandUuid || brandName || brandSlug)
+        ? { uuid: brandUuid, name: brandName, slug: brandSlug }
+        : null;
+
+      if (startedAsClientAcl) {
+        const postCatalogBrands = await this.server._getCatalogBrands();
+        let authRevoked =
+          this.closed ||
+          !this.authenticated ||
+          this._aclRevoked ||
+          this.authScope !== "client_acl";
+        let liveAcl = null;
+        if (!authRevoked) {
+          liveAcl = this.authenticatedToken
+            ? (this.server.matchClientAclTokenSync?.(this.authenticatedToken) ?? null)
+            : null;
+          if (!liveAcl) {
+            this.invalidateClientAcl();
+            authRevoked = true;
+          } else if (this.clientAcl !== liveAcl) {
+            this.updateClientAcl(liveAcl);
+          }
+        }
+        const hasSessionScope = aclHasSessionScope(liveAcl);
+        const brandStillAllowed = !authRevoked && hasSessionScope && (
+          sessionBrand
+            ? isBrandAllowedByAclWithCatalog(liveAcl, sessionBrand, postCatalogBrands)
+            : isStandaloneWildcardAcl(liveAcl)
+        );
+        if (authRevoked || !brandStillAllowed) {
+          this.boundSessionIds?.delete?.(sid);
+          (this._boundSessionBrands ??= new Map()).delete(sid);
+          if (method === "session.start") {
+            try {
+              if (typeof BrandAgentManager.stopSession === "function") {
+                await BrandAgentManager.stopSession(sid, { keep_tabs: "none" });
+              } else if (typeof BrandAgentManager.dispatch === "function") {
+                await BrandAgentManager.dispatch(
+                  "session.stop",
+                  { session_id: sid, keep_tabs: "none" },
+                  { internal: true },
+                );
+              }
+            } catch (stopErr) {
+              console.error("BrandAgentServer: failed to clean up unauthorized in-flight session", sid, stopErr);
+            }
+            if (BrandAgentManager._sessions?.has?.(sid)) {
+              this._detachBoundSession(sid);
+            }
+          } else {
+            this._detachBoundSession(sid);
+          }
+          if (authRevoked) {
+            const error = new Error("Client ACL token was revoked while session request was in flight");
+            error.rpcCode = -32001;
+            error.agentCode = "invalid_token";
+            throw error;
+          }
+          const error = new Error(
+            `Client ACL ${liveAcl?.client ?? "token"} is no longer authorized for ${method} on brand ${brandName || brandUuid || "unknown"}`,
+          );
+          error.rpcCode = -32001;
+          error.agentCode = "unauthorized_scope";
+          throw error;
+        }
+      }
+
+      (this.boundSessionIds ??= new Set()).add(sid);
+      if (sessionBrand) {
+        (this._boundSessionBrands ??= new Map()).set(sid, sessionBrand);
+      }
     }
     return result;
   }
@@ -432,7 +904,7 @@ class AgentClientConnection {
       this.authScope = "management";
       this.sessionId = null;
       matched = true;
-    } else if (constantTimeTokenMatch(token, this.server.authToken)) {
+    } else if (!this.server._requireClientTokens() && constantTimeTokenMatch(token, this.server.authToken)) {
       this.authenticated = true;
       this.authScope = "bootstrap";
       this.sessionId = null;
@@ -444,8 +916,9 @@ class AgentClientConnection {
         this.authScope = "session";
         this.sessionId = session.id;
         this.boundSessionIds.add(session.id);
+        const sessionRef = { id: session.id };
         BrandAgentManager.bindConnectionToSession?.(session.id, this.connectionId, {
-          sendEvent: event => this.send({ jsonrpc: "2.0", method: "agent.event", params: event }),
+          sendEvent: event => this._sendSessionEvent(event, sessionRef),
         });
         matched = true;
       } else if (BrandAgentManager.isExpiredSessionToken?.(token)) {
@@ -456,6 +929,8 @@ class AgentClientConnection {
           this.authenticated = true;
           this.authScope = "client_acl";
           this.clientAcl = acl;
+          this.authenticatedToken = token;
+          this._aclRevoked = false;
           this.sessionId = null;
           matched = true;
         }
@@ -535,11 +1010,192 @@ class AgentClientConnection {
     }
   }
 
+  _resolveSessionBrand(sessionId, event = null) {
+    const sid = String(sessionId ?? event?.session_id ?? "");
+    const summary = sid
+      ? (BrandAgentManager.getSessionSummary?.(sid) ?? BrandAgentManager._sessions?.get?.(sid) ?? null)
+      : null;
+    const cached = sid ? ((this._boundSessionBrands ??= new Map()).get(sid) ?? null) : null;
+    let uuid = String(summary?.brandUuid ?? summary?.brand_uuid ?? cached?.uuid ?? event?.brand_uuid ?? "").trim();
+    let name = String(summary?.brandName ?? summary?.brand_name ?? cached?.name ?? event?.brand_name ?? "").trim();
+    let slug = String(summary?.brandSlug ?? summary?.brand_slug ?? cached?.slug ?? event?.brand_slug ?? "").trim();
+
+    const catalog = this.server._getCatalog();
+    if (catalog) {
+      let catalogBrand = null;
+      if (uuid && typeof catalog.getCachedBrand === "function") {
+        catalogBrand = catalog.getCachedBrand(uuid) ?? null;
+      }
+      if (!catalogBrand && typeof catalog.getCachedBrands === "function") {
+        const all = catalog.getCachedBrands() ?? [];
+        const lowerUuid = uuid.toLowerCase();
+        const lowerName = name.toLowerCase();
+        const lowerSlug = slug.toLowerCase();
+        catalogBrand =
+          (lowerUuid
+            ? all.find(b => String(b?.uuid ?? "").trim().toLowerCase() === lowerUuid)
+            : null) ??
+          (lowerName
+            ? all.find(b => String(b?.name ?? "").trim().toLowerCase() === lowerName)
+            : null) ??
+          (lowerSlug
+            ? all.find(b => String(b?.slug ?? "").trim().toLowerCase() === lowerSlug)
+            : null) ??
+          null;
+      }
+      if (catalogBrand) {
+        uuid = uuid || String(catalogBrand.uuid ?? "").trim();
+        name = name || String(catalogBrand.name ?? "").trim();
+        slug = slug || String(catalogBrand.slug ?? "").trim();
+      }
+    }
+    if (!uuid && !name && !slug) {
+      return null;
+    }
+    return { uuid, name, slug };
+  }
+
+  _isSessionAuthorizedForAcl(sessionId, event = null, { allowInFlightBind = false } = {}) {
+    if (this.closed || !this.authenticated || this._aclRevoked) {
+      return false;
+    }
+    if (this.authScope !== "client_acl") {
+      return true;
+    }
+    const acl = this.clientAcl;
+    if (!acl) {
+      return false;
+    }
+    if (!aclHasSessionScope(acl)) {
+      return false;
+    }
+    const sid = String(sessionId ?? event?.session_id ?? "");
+    if (sid && !this.boundSessionIds.has(sid) && !allowInFlightBind) {
+      return false;
+    }
+    const brand = this._resolveSessionBrand(sid, event);
+    if (!brand) {
+      return isStandaloneWildcardAcl(acl);
+    }
+    return isBrandAllowedByAclWithCatalog(acl, brand, this.server._getCachedCatalogBrands());
+  }
+
+  _detachBoundSession(sessionId) {
+    const sid = String(sessionId ?? "");
+    if (!sid) {
+      return;
+    }
+    this.boundSessionIds?.delete?.(sid);
+    (this._boundSessionBrands ??= new Map()).delete(sid);
+    const session = BrandAgentManager._sessions?.get?.(sid) ?? null;
+    if (session && session.connectionId === this.connectionId) {
+      if (typeof BrandAgentManager.onConnectionClosed === "function") {
+        const syntheticId = `__acl_detach_${this.connectionId}_${sid}`;
+        session.connectionId = syntheticId;
+        try {
+          BrandAgentManager.onConnectionClosed(syntheticId);
+        } catch (ex) {
+          console.error("BrandAgentServer: ACL session detach callback failed", ex);
+        }
+        if (session.connectionId === syntheticId) {
+          if (typeof session._unbindEventListener === "function") {
+            try {
+              session._unbindEventListener();
+            } catch {}
+            session._unbindEventListener = null;
+          }
+          session.connectionId = null;
+        }
+      } else {
+        if (typeof session._unbindEventListener === "function") {
+          try {
+            session._unbindEventListener();
+          } catch {}
+          session._unbindEventListener = null;
+        }
+        session.connectionId = null;
+      }
+    }
+  }
+
+  updateClientAcl(updatedAcl) {
+    this.clientAcl = updatedAcl;
+    const permitsSessionAccess = aclHasSessionScope(updatedAcl);
+
+    const sessionIds = new Set(this.boundSessionIds ?? []);
+    for (const sess of BrandAgentManager._sessions?.values?.() ?? []) {
+      if (sess?.id && sess.connectionId === this.connectionId) {
+        sessionIds.add(String(sess.id));
+      }
+    }
+
+    const catalogBrands = this.server._getCachedCatalogBrands();
+    for (const sid of sessionIds) {
+      if (!permitsSessionAccess) {
+        this._detachBoundSession(sid);
+        continue;
+      }
+      const brand = this._resolveSessionBrand(sid);
+      const allowed = brand
+        ? isBrandAllowedByAclWithCatalog(updatedAcl, brand, catalogBrands)
+        : isStandaloneWildcardAcl(updatedAcl);
+      if (!allowed) {
+        this._detachBoundSession(sid);
+      }
+    }
+  }
+
+  _sendSessionEvent(event, sessionRef = null) {
+    if (this.closed || !this.authenticated || this._aclRevoked) {
+      return;
+    }
+    if (this.authScope === "client_acl") {
+      const activeAcl = this.authenticatedToken
+        ? (this.server.matchClientAclTokenSync?.(this.authenticatedToken) ?? null)
+        : null;
+      if (!activeAcl) {
+        this.invalidateClientAcl();
+        return;
+      }
+      if (this.clientAcl !== activeAcl) {
+        this.updateClientAcl(activeAcl);
+      }
+      const sid = String(event?.session_id ?? sessionRef?.id ?? "");
+      if (!this._isSessionAuthorizedForAcl(sid, event, { allowInFlightBind: (this._inFlightSessionBinds || 0) > 0 })) {
+        if (sid) {
+          this._detachBoundSession(sid);
+        }
+        return;
+      }
+    }
+    this.send({ jsonrpc: "2.0", method: "agent.event", params: event });
+  }
+
+  invalidateClientAcl() {
+    this.authenticated = false;
+    this.authScope = null;
+    this.clientAcl = null;
+    this.authenticatedToken = null;
+    this._aclRevoked = true;
+    this.boundSessionIds?.clear?.();
+    (this._boundSessionBrands ??= new Map()).clear();
+    if (this.closed) {
+      try {
+        BrandAgentManager.onConnectionClosed?.(this.connectionId);
+      } catch (ex) {
+        console.error("BrandAgentServer: connection close callback failed", ex);
+      }
+    } else {
+      this.close();
+    }
+  }
+
   close() {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    this.authenticatedToken = null;
     this._clearAuthTimer();
     try {
       this.input?.close();
@@ -560,6 +1216,7 @@ class AgentClientConnection {
 }
 
 export const BrandAgentServer = {
+  MAX_CLIENTS,
   _initialized: false,
   _quitting: false,
   _pendingUnlinks: new Set(),
@@ -570,6 +1227,8 @@ export const BrandAgentServer = {
   _discoveryFile: null,
   _managementTokenFile: null,
   _clientAcls: [],
+  _aclReloadChain: Promise.resolve(),
+  _catalog: null,
   _startedAt: 0,
   _lastError: "",
   authToken: "",
@@ -581,6 +1240,7 @@ export const BrandAgentServer = {
       this._quitting = false;
       Services.prefs.addObserver(ENABLED_PREF, this);
       Services.prefs.addObserver(MANAGEMENT_PREF, this);
+      Services.prefs.addObserver(REQUIRE_CLIENT_TOKENS_PREF, this);
       for (const topic of SHUTDOWN_TOPICS) {
         Services.obs.addObserver(this, topic);
       }
@@ -600,6 +1260,7 @@ export const BrandAgentServer = {
     try {
       Services.prefs.removeObserver(ENABLED_PREF, this);
       Services.prefs.removeObserver(MANAGEMENT_PREF, this);
+      Services.prefs.removeObserver(REQUIRE_CLIENT_TOKENS_PREF, this);
     } catch (ex) {}
     for (const topic of SHUTDOWN_TOPICS) {
       try {
@@ -632,7 +1293,7 @@ export const BrandAgentServer = {
         .catch(() => {});
       return;
     }
-    if (data === ENABLED_PREF || data === MANAGEMENT_PREF || topic === "nsPref:changed") {
+    if (data === ENABLED_PREF || data === MANAGEMENT_PREF || data === REQUIRE_CLIENT_TOKENS_PREF || topic === "nsPref:changed") {
       this._enqueueSync();
     }
   },
@@ -650,6 +1311,17 @@ export const BrandAgentServer = {
       return (
         Services.env?.get?.(MANAGEMENT_ENV) == "1" ||
         Services.prefs?.getBoolPref?.(MANAGEMENT_PREF, false) === true
+      );
+    } catch {
+      return false;
+    }
+  },
+
+  _requireClientTokens() {
+    try {
+      return (
+        Services.env?.get?.(REQUIRE_CLIENT_TOKENS_ENV) == "1" ||
+        Services.prefs?.getBoolPref?.(REQUIRE_CLIENT_TOKENS_PREF, false) === true
       );
     } catch {
       return false;
@@ -692,6 +1364,7 @@ export const BrandAgentServer = {
       profile_path: PathUtils.profileDir,
       pid: numberOrZero(Services.appinfo?.processID),
       management_enabled: this._managementEnabled(),
+      require_client_tokens: this._requireClientTokens(),
       capabilities: [...AGENT_CAPABILITIES],
     };
   },
@@ -736,64 +1409,392 @@ export const BrandAgentServer = {
     return null;
   },
 
-  async reloadClientAcls() {
-    const loaded = [];
-    if (typeof PathUtils === "undefined" || !PathUtils?.profileDir) {
-      this._clientAcls = loaded;
-      return loaded;
+  _getCatalog() {
+    return this._catalog ?? lazy.BrandCatalog ?? null;
+  },
+
+  _getCachedCatalogBrands() {
+    const catalog = this._getCatalog();
+    if (!catalog) {
+      return [];
     }
-    const dir = PathUtils.join(PathUtils.profileDir, CLIENT_TOKENS_DIRNAME);
-    let children;
     try {
-      const dirStat = await IOUtils.stat(dir);
-      if (dirStat.type !== "directory" || (dirStat.permissions & 0o077) !== 0) {
-        this._clientAcls = loaded;
-        return loaded;
+      const cached = catalog.getCachedBrands?.();
+      if (Array.isArray(cached)) {
+        return cached;
       }
-      children = await IOUtils.getChildren(dir);
-    } catch {
-      this._clientAcls = loaded;
-      return loaded;
+    } catch {}
+    return [];
+  },
+
+  async _getCatalogBrands() {
+    const catalog = this._getCatalog();
+    if (!catalog) {
+      return [];
     }
-    for (const filePath of children) {
-      const isJson = filePath.endsWith(".json");
-      const isToken = filePath.endsWith(".token");
-      if (!isJson && !isToken) {
-        continue;
+    try {
+      if (typeof catalog.init === "function") {
+        await catalog.init();
       }
-      try {
-        const st = await IOUtils.stat(filePath);
-        if (st.type !== "regular" || (st.permissions & 0o077) !== 0 || st.size > 32768) {
+      if (typeof catalog.listBrands === "function") {
+        const listed = await catalog.listBrands();
+        if (Array.isArray(listed)) {
+          return listed;
+        }
+      }
+    } catch {}
+    try {
+      const cached = catalog.getCachedBrands?.();
+      if (Array.isArray(cached)) {
+        return cached;
+      }
+    } catch {}
+    return [];
+  },
+
+  _brandAuditIdentifiers(brand) {
+    const ids = [];
+    const add = value => {
+      const str = String(value ?? "").trim();
+      if (str && !ids.some(existing => existing.toLowerCase() === str.toLowerCase())) {
+        ids.push(str);
+      }
+    };
+    add(brand?.uuid);
+    add(brand?.name);
+    add(brand?.slug);
+    add(safeNormalizedBrandSlug(brand?.name));
+    return ids;
+  },
+
+  _buildAuditFilter(catalogBrands, clientAcl, requestedBrand) {
+    const isRestrictedAcl = Boolean(clientAcl && !isStandaloneWildcardAcl(clientAcl));
+    if (!isRestrictedAcl && !requestedBrand) {
+      return {
+        empty: false,
+        matchesEntry: entry => Boolean(entry && typeof entry === "object"),
+      };
+    }
+
+    const allowedUuids = new Set();
+    const allowedLegacyNames = new Set();
+    const addLegacyAlias = (targetSet, value) => {
+      const clean = String(value ?? "").trim().toLowerCase();
+      if (clean && clean !== "*") {
+        targetSet.add(clean);
+      }
+    };
+
+    if (isRestrictedAcl) {
+      const rawAclBrands = Array.isArray(clientAcl.brands) ? clientAcl.brands : [];
+      const allowedCatalogBrands = new Set();
+      for (const rawIdent of rawAclBrands) {
+        const clean = String(rawIdent ?? "").trim();
+        if (!clean || clean === "*") {
           continue;
         }
-        const fallbackName = PathUtils.filename(filePath).replace(/\.(?:json|token)$/u, "");
-        let raw;
-        if (isJson) {
-          raw = await IOUtils.readJSON(filePath);
-        } else {
-          const text = (await IOUtils.readUTF8(filePath)).trim();
-          if (!text) {
-            continue;
+        const cleanLower = clean.toLowerCase();
+        // Exact UUID precedence: if a catalog brand has this exact UUID, never match
+        // another brand whose display name or slug collides with that UUID string.
+        const exactUuidMatches = catalogBrands.filter(
+          brand => String(brand?.uuid ?? "").trim().toLowerCase() === cleanLower,
+        );
+        const matchingCatalog = exactUuidMatches.length > 0
+          ? exactUuidMatches
+          : catalogBrands.filter(brand =>
+              this._brandAuditIdentifiers(brand).some(id => id.toLowerCase() === cleanLower),
+            );
+        if (matchingCatalog.length > 0) {
+          for (const brand of matchingCatalog) {
+            allowedCatalogBrands.add(brand);
+            if (brand?.uuid) {
+              allowedUuids.add(String(brand.uuid).trim().toLowerCase());
+            }
+            for (const alias of this._brandAuditIdentifiers(brand)) {
+              addLegacyAlias(allowedLegacyNames, alias);
+            }
           }
-          if (text.startsWith("{")) {
-            raw = JSON.parse(text);
-          } else {
-            raw = { client: fallbackName, token: text, brands: ["*"], scopes: ["session"] };
-          }
-        }
-        const acl = parseClientAclDocument(raw, fallbackName);
-        if (acl) {
-          loaded.push(acl);
         } else {
-          console.error(`BrandAgentServer: ignoring invalid client ACL file ${filePath}`);
+          // Retain unresolved/deleted brand identifiers (never '*').
+          allowedUuids.add(cleanLower);
+          addLegacyAlias(allowedLegacyNames, cleanLower);
         }
-      } catch (ex) {
-        // Fail closed on corrupt ACL files (#16).
-        console.error(`BrandAgentServer: failed to parse client ACL ${filePath}`, ex);
+      }
+      // Exclude any legacy alias that also belongs to an unauthorized catalog brand
+      // so ambiguous legacy audit records without brand_uuid fail closed.
+      const forbiddenLegacyAliases = new Set();
+      for (const brand of catalogBrands) {
+        const brandUuidLower = String(brand?.uuid ?? "").trim().toLowerCase();
+        if (allowedCatalogBrands.has(brand) || (brandUuidLower && allowedUuids.has(brandUuidLower))) {
+          continue;
+        }
+        for (const alias of this._brandAuditIdentifiers(brand)) {
+          addLegacyAlias(forbiddenLegacyAliases, alias);
+        }
+      }
+      for (const colliding of forbiddenLegacyAliases) {
+        allowedLegacyNames.delete(colliding);
+      }
+      if (!allowedUuids.size && !allowedLegacyNames.size) {
+        return { empty: true, matchesEntry: () => false };
       }
     }
-    this._clientAcls = loaded;
-    return loaded;
+
+    let reqUuids = null;
+    let reqLegacyNames = null;
+    if (requestedBrand) {
+      const reqLower = requestedBrand.toLowerCase();
+      const matchedBrand = findBrandInCatalog4Pass(catalogBrands, requestedBrand);
+
+      if (matchedBrand) {
+        if (isRestrictedAcl) {
+          const matchedUuid = String(matchedBrand.uuid ?? "").trim().toLowerCase();
+          const permitted = matchedUuid
+            ? allowedUuids.has(matchedUuid)
+            : isBrandAllowedByAclWithCatalog(clientAcl, matchedBrand, catalogBrands);
+          if (!permitted) {
+            return { empty: true, matchesEntry: () => false };
+          }
+        }
+        reqUuids = new Set();
+        reqLegacyNames = new Set();
+        if (matchedBrand.uuid) {
+          reqUuids.add(String(matchedBrand.uuid).trim().toLowerCase());
+        }
+        for (const alias of this._brandAuditIdentifiers(matchedBrand)) {
+          addLegacyAlias(reqLegacyNames, alias);
+        }
+        addLegacyAlias(reqLegacyNames, requestedBrand);
+      } else {
+        if (isRestrictedAcl && (reqLower === "*" || (!allowedUuids.has(reqLower) && !allowedLegacyNames.has(reqLower)))) {
+          return { empty: true, matchesEntry: () => false };
+        }
+        reqUuids = new Set(reqLower === "*" ? [] : [reqLower]);
+        reqLegacyNames = new Set();
+        addLegacyAlias(reqLegacyNames, requestedBrand);
+      }
+    }
+
+    const matchesEntry = entry => {
+      if (!entry || typeof entry !== "object") {
+        return false;
+      }
+      const entryUuid = String(entry.brand_uuid ?? "").trim().toLowerCase();
+      if (entryUuid) {
+        // Strict canonical UUID precedence: never fall back to mutable entry.brand when brand_uuid is present.
+        if (isRestrictedAcl && !allowedUuids.has(entryUuid)) {
+          return false;
+        }
+        if (reqUuids && !reqUuids.has(entryUuid)) {
+          return false;
+        }
+        return true;
+      }
+      // Legacy fallback only for entries recorded without brand_uuid.
+      const entryBrand = String(entry.brand ?? "").trim().toLowerCase();
+      if (!entryBrand) {
+        return false;
+      }
+      if (isRestrictedAcl && !allowedLegacyNames.has(entryBrand)) {
+        return false;
+      }
+      if (reqLegacyNames && !reqLegacyNames.has(entryBrand)) {
+        return false;
+      }
+      return true;
+    };
+
+    return { empty: false, matchesEntry };
+  },
+
+  async _queryAudit(params, clientAcl = null, { resolveLiveAcl = null } = {}) {
+    const safeParams = params && typeof params === "object" ? params : {};
+    let currentAcl = typeof resolveLiveAcl === "function" ? resolveLiveAcl() : clientAcl;
+    const isRestrictedAcl = Boolean(currentAcl && !isStandaloneWildcardAcl(currentAcl));
+    const requestedBrand = String(safeParams.brand ?? "").trim();
+
+    if (typeof resolveLiveAcl !== "function" && !isRestrictedAcl && !requestedBrand) {
+      return BrandAgentAudit.query(safeParams);
+    }
+
+    const catalogBrands = await this._getCatalogBrands();
+    if (typeof resolveLiveAcl === "function") {
+      currentAcl = resolveLiveAcl();
+    }
+
+    let filter = this._buildAuditFilter(catalogBrands, currentAcl, requestedBrand);
+    if (filter.empty) {
+      return { entries: [], total: 0, truncated: false };
+    }
+
+    const cap = Math.max(1, Math.min(1000, Number(safeParams.limit) || 100));
+    const offset = Math.max(0, Math.floor(Number(safeParams.cursor) || 0));
+    const needed = offset + cap + 1;
+    const baseQuery = {
+      ...(safeParams.since !== undefined ? { since: safeParams.since } : {}),
+      ...(safeParams.client !== undefined ? { client: safeParams.client } : {}),
+      ...(safeParams.method !== undefined ? { method: safeParams.method } : {}),
+      ...(safeParams.session_id !== undefined ? { session_id: safeParams.session_id } : {}),
+      brand: "",
+      allowedBrands: null,
+    };
+
+    const filteredNewestFirst = [];
+    const syncLiveAuditFilter = () => {
+      if (typeof resolveLiveAcl !== "function") {
+        return true;
+      }
+      const liveAcl = resolveLiveAcl();
+      if (liveAcl !== currentAcl) {
+        currentAcl = liveAcl;
+        filter = this._buildAuditFilter(catalogBrands, currentAcl, requestedBrand);
+        if (filter.empty) {
+          filteredNewestFirst.length = 0;
+          return false;
+        }
+        for (let j = filteredNewestFirst.length - 1; j >= 0; j--) {
+          if (!filter.matchesEntry(filteredNewestFirst[j])) {
+            filteredNewestFirst.splice(j, 1);
+          }
+        }
+      }
+      return true;
+    };
+
+    let rawCursor = 0;
+    const batchSize = 1000;
+    while (filteredNewestFirst.length < needed) {
+      const res = await BrandAgentAudit.query({
+        ...baseQuery,
+        limit: batchSize,
+        cursor: rawCursor,
+      });
+      if (!syncLiveAuditFilter()) {
+        return { entries: [], total: 0, truncated: false };
+      }
+      const batch = Array.isArray(res?.entries) ? res.entries : [];
+      for (let i = batch.length - 1; i >= 0 && filteredNewestFirst.length < needed; i--) {
+        if (filter.matchesEntry(batch[i])) {
+          filteredNewestFirst.push(batch[i]);
+        }
+      }
+      if (!res?.truncated || !batch.length || res.next_cursor == null || res.next_cursor <= rawCursor) {
+        break;
+      }
+      rawCursor = res.next_cursor;
+    }
+
+    if (!syncLiveAuditFilter()) {
+      return { entries: [], total: 0, truncated: false };
+    }
+
+    const truncated = filteredNewestFirst.length > offset + cap;
+    const page = filteredNewestFirst.slice(offset, offset + cap);
+    page.reverse();
+    return {
+      entries: page,
+      total: page.length,
+      truncated,
+      ...(truncated ? { next_cursor: offset + page.length } : {}),
+    };
+  },
+
+  _reconcileClientAclConnections() {
+    for (const client of Array.from(this._clients)) {
+      if (client.authScope !== "client_acl") {
+        continue;
+      }
+      const matchedAcl = client.authenticatedToken
+        ? this.matchClientAclTokenSync(client.authenticatedToken)
+        : null;
+      if (!matchedAcl) {
+        client.invalidateClientAcl();
+      } else {
+        client.updateClientAcl(matchedAcl);
+      }
+    }
+  },
+
+  reloadClientAcls() {
+    const next = (this._aclReloadChain ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this._reloadClientAclsSerial());
+    this._aclReloadChain = next;
+    return next;
+  },
+
+  async _reloadClientAclsSerial() {
+    const loaded = [];
+    try {
+      if (typeof PathUtils === "undefined" || !PathUtils?.profileDir) {
+        return loaded;
+      }
+      const dir = PathUtils.join(PathUtils.profileDir, CLIENT_TOKENS_DIRNAME);
+      let children;
+      try {
+        const dirFile = new FileUtils.File(dir);
+        if (typeof dirFile.isSymlink === "function" && dirFile.isSymlink()) {
+          return loaded;
+        }
+        const dirStat = await IOUtils.stat(dir);
+        if (
+          !dirStat ||
+          dirStat.type !== "directory" ||
+          dirStat.isSymlink === true ||
+          (dirStat.permissions & 0o077) !== 0
+        ) {
+          return loaded;
+        }
+        children = await IOUtils.getChildren(dir);
+      } catch {
+        return loaded;
+      }
+      for (const filePath of children) {
+        const isJson = filePath.endsWith(".json");
+        const isToken = filePath.endsWith(".token");
+        if (!isJson && !isToken) {
+          continue;
+        }
+        try {
+          const entryFile = new FileUtils.File(filePath);
+          if (typeof entryFile.isSymlink === "function" && entryFile.isSymlink()) {
+            continue;
+          }
+          const st = await IOUtils.stat(filePath);
+          if (st.type !== "regular" || st.isSymlink === true || (st.permissions & 0o077) !== 0 || st.size > 32768) {
+            continue;
+          }
+          const fallbackName = PathUtils.filename(filePath).replace(/\.(?:json|token)$/u, "");
+          let raw;
+          if (isJson) {
+            raw = await IOUtils.readJSON(filePath);
+          } else {
+            const text = (await IOUtils.readUTF8(filePath)).trim();
+            if (!text) {
+              continue;
+            }
+            if (text.startsWith("{")) {
+              raw = JSON.parse(text);
+            } else {
+              raw = { client: fallbackName, token: text, brands: ["*"], scopes: ["session"] };
+            }
+          }
+          const acl = parseClientAclDocument(raw, fallbackName);
+          if (acl) {
+            loaded.push(acl);
+          } else {
+            console.error(`BrandAgentServer: ignoring invalid client ACL file ${filePath}`);
+          }
+        } catch (ex) {
+          // Fail closed on corrupt ACL files (#16).
+          console.error(`BrandAgentServer: failed to parse client ACL ${filePath}`, ex);
+        }
+      }
+      return loaded;
+    } finally {
+      this._clientAcls = loaded;
+      this._reconcileClientAclConnections();
+    }
   },
 
   async matchClientAclToken(suppliedToken) {
@@ -1105,6 +2106,7 @@ export const BrandAgentServer = {
   },
 
   async _publishDiscovery(layout, startedAt, endpoint) {
+    const requireClientTokens = this._requireClientTokens();
     const discovery = {
       version: 1,
       pid: layout.pid,
@@ -1115,8 +2117,9 @@ export const BrandAgentServer = {
       version_string: String(Services.appinfo?.version || AGENT_SERVER_VERSION),
       protocol_version: AGENT_PROTOCOL_VERSION,
       management_enabled: this._managementEnabled(),
+      require_client_tokens: requireClientTokens,
       socket_path: layout.socketPath,
-      auth_token: this.authToken,
+      auth_token: requireClientTokens ? "" : this.authToken,
       started_at: startedAt,
     };
     if (endpoint) {
@@ -1202,7 +2205,7 @@ export const BrandAgentServer = {
         endpoint = `127.0.0.1:${socket.port}`;
       } else {
         // The private directory protects the socket during bind and chmod.
-        socket.initWithFilename(new FileUtils.File(layout.socketPath), 0o600, 16);
+        socket.initWithFilename(new FileUtils.File(layout.socketPath), 0o600, 64);
       }
       await this._publishDiscovery(layout, this._startedAtIso, endpoint);
       socket.asyncListen(this);

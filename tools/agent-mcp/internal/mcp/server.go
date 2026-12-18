@@ -1743,13 +1743,15 @@ func structuredTextResult(toolName string, payload []byte, protoVersion string) 
 func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	notifications := make(chan any, 64)
+	defaultBrand := strings.TrimSpace(opts.Brand)
 	var s *session
 	s = &session{
 		target:          opts.Target,
 		active:          opts.Session,
 		protocolVersion: latestVersion,
 		toolset:         opts.Toolset,
-		defaultBrand:    strings.TrimSpace(opts.Brand),
+		defaultBrand:    defaultBrand,
+		brandLocked:     defaultBrand != "",
 		onNotify: func(method string, params json.RawMessage) {
 			tokens := s.knownTokens()
 			cleaned := browser.ScrubSensitiveJSON(browser.RedactTokenFieldsJSON(params), tokens...)
@@ -1774,6 +1776,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err 
 			}
 		},
 	}
+	s.rememberResolvedClientToken()
 	defer func() {
 		cancel()
 		err = errors.Join(err, s.shutdown())

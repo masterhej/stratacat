@@ -12,8 +12,101 @@ const BrandUnloaderLogic =
 
 const MEMORY_PRESSURE_TOPIC = "memory-pressure";
 const DEFAULT_INTERVAL_MS = 60000;
+const COMPACT_INTERVAL_MS = 30000;
 const INTERVAL_PREF = "stratacat.unloader.interval_ms";
+const IDLE_MINUTES_PREF = "stratacat.unloader.idle_minutes";
+const MEMORY_PROFILE_PREF = "stratacat.memory.profile";
+const MEMORY_PROFILE_ENV = "STRATACAT_MEMORY_PROFILE";
+const COMPACT_PROFILE_VALUE = "compact";
+const DEFAULT_COMPACT_IDLE_MINUTES = 5;
 const LARGE_UPLOAD_BYTES = 65536;
+
+const lazy = {};
+if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.defineESModuleGetters === "function") {
+  ChromeUtils.defineESModuleGetters(lazy, {
+    BrandAgentManager: "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
+    BrandAgentCookiePersistence: "resource:///modules/brandbrowser/agent/BrandAgentCookiePersistence.sys.mjs",
+  });
+}
+
+function readEnvVar(name) {
+  try {
+    if (typeof Services !== "undefined" && typeof Services?.env?.get === "function") {
+      return String(Services.env.get(name) ?? "");
+    }
+  } catch {}
+  try {
+    if (typeof process !== "undefined" && process?.env) {
+      return String(process.env[name] ?? "");
+    }
+  } catch {}
+  return "";
+}
+
+function readStringPref(name, fallback = "") {
+  try {
+    if (typeof Services !== "undefined" && typeof Services?.prefs?.getStringPref === "function") {
+      return String(Services.prefs.getStringPref(name, fallback) ?? fallback);
+    }
+  } catch {}
+  return fallback;
+}
+
+function readIntPref(name, fallback) {
+  try {
+    if (typeof Services !== "undefined" && typeof Services?.prefs?.getIntPref === "function") {
+      return Services.prefs.getIntPref(name, fallback);
+    }
+  } catch {}
+  return fallback;
+}
+
+export function isCompactMemoryProfile() {
+  const prefVal = readStringPref(MEMORY_PROFILE_PREF, "").trim().toLowerCase();
+  if (prefVal === COMPACT_PROFILE_VALUE) {
+    return true;
+  }
+  const envVal = readEnvVar(MEMORY_PROFILE_ENV).trim().toLowerCase();
+  return envVal === COMPACT_PROFILE_VALUE;
+}
+
+export function getSweepIntervalMs() {
+  const compact = isCompactMemoryProfile();
+  const defaultInterval = compact ? COMPACT_INTERVAL_MS : DEFAULT_INTERVAL_MS;
+  let configured = defaultInterval;
+  if (typeof Services !== "undefined" && typeof Services?.prefs?.getIntPref === "function") {
+    if (typeof Services.prefs.prefHasUserValue === "function") {
+      if (Services.prefs.prefHasUserValue(INTERVAL_PREF) || !compact) {
+        configured = readIntPref(INTERVAL_PREF, defaultInterval);
+      }
+    } else {
+      configured = readIntPref(INTERVAL_PREF, defaultInterval);
+    }
+  }
+  return Math.max(10000, Number.isFinite(configured) ? configured : defaultInterval);
+}
+
+export function getIdleUnloadThresholdMs() {
+  const compact = isCompactMemoryProfile();
+  let minutes = compact ? DEFAULT_COMPACT_IDLE_MINUTES : 0;
+  if (typeof Services !== "undefined" && typeof Services?.prefs?.getIntPref === "function") {
+    if (typeof Services.prefs.prefHasUserValue === "function") {
+      if (Services.prefs.prefHasUserValue(IDLE_MINUTES_PREF)) {
+        minutes = readIntPref(IDLE_MINUTES_PREF, minutes);
+      } else if (!compact) {
+        minutes = readIntPref(IDLE_MINUTES_PREF, 0);
+      }
+    } else {
+      minutes = readIntPref(IDLE_MINUTES_PREF, minutes);
+    }
+  }
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    return 0;
+  }
+  return minutes * 60 * 1000;
+}
+
+export { COMPACT_INTERVAL_MS, DEFAULT_COMPACT_IDLE_MINUTES };
 
 function numberOrZero(value) {
   let numeric = Number(value ?? 0);
@@ -108,6 +201,49 @@ export const BrandTabUnloader = {
   _brandStatus: null,
   _unregisterStatusProvider: null,
   _attachedWindows: new WeakSet(),
+  _cookieFlusher: null,
+
+  isCompactMemoryProfile() {
+    return isCompactMemoryProfile();
+  },
+
+  getSweepIntervalMs() {
+    return getSweepIntervalMs();
+  },
+
+  getIdleUnloadThresholdMs() {
+    return getIdleUnloadThresholdMs();
+  },
+
+  setCookieFlusher(fn) {
+    this._cookieFlusher = typeof fn === "function" ? fn : null;
+  },
+
+  async _flushPersistedCookiesForBrand(brand) {
+    if (!brand?.persistSessionCookies) {
+      return;
+    }
+    try {
+      if (typeof this._cookieFlusher === "function") {
+        await this._cookieFlusher(brand.uuid, brand);
+        return;
+      }
+      const persistence = lazy.BrandAgentCookiePersistence;
+      if (typeof persistence?.flush === "function") {
+        await persistence.flush(brand.uuid, brand);
+        return;
+      }
+      if (typeof persistence?.flushBrandSessionCookies === "function") {
+        await persistence.flushBrandSessionCookies(brand.uuid);
+        return;
+      }
+      if (typeof lazy.BrandAgentManager?._flushBrandSessionCookies === "function") {
+        await lazy.BrandAgentManager._flushBrandSessionCookies(brand.uuid);
+      }
+    } catch (ex) {
+      console.error?.("BrandTabUnloader: session cookie flush failed", ex);
+    }
+  },
 
   init() {
     if (this._initialized) {
@@ -121,17 +257,14 @@ export const BrandTabUnloader = {
     for (let window of Services.wm.getEnumerator("navigator:browser")) {
       this.attachWindow(window);
     }
-    let interval = Services.prefs.getIntPref(
-      INTERVAL_PREF,
-      DEFAULT_INTERVAL_MS,
-    );
+    let interval = this.getSweepIntervalMs();
     this._timer = setInterval(
       () => {
         this.evaluate({ reason: "periodic" }).catch((ex) =>
           console.error("BrandTabUnloader: periodic evaluation failed", ex),
         );
       },
-      Math.max(10000, interval),
+      interval,
     );
     this._unregisterStatusProvider = BrandCatalog.registerStatusProvider(
       (uuid) => this.getBrandStatusSignals(uuid),
@@ -390,10 +523,14 @@ export const BrandTabUnloader = {
           tab.hasAttribute("data-keep-awake") ||
           !!browser?.keepAwake ||
           !!browsingContext?.keepAwake;
-        let agentActive =
-          !!browser?._brandAgentKeepAlive ||
+        let compact = this.isCompactMemoryProfile();
+        let agentLeased =
           !!browser?._brandAgentJobOwnerId ||
-          !!numberOrZero(browsingContext?.agentJobOwnerId);
+          !!numberOrZero(browsingContext?.agentJobOwnerId) ||
+          !!browser?._brandAgentMidCommand;
+        let agentActive = compact
+          ? agentLeased
+          : (agentLeased || !!browser?._brandAgentKeepAlive);
         let signal = {
           id:
             browsingContext?.id != null
@@ -468,6 +605,7 @@ export const BrandTabUnloader = {
   },
 
   _isProtectedSignal(signal) {
+    const compact = this.isCompactMemoryProfile();
     return (
       !signal.brandUuid ||
       signal.selected ||
@@ -481,15 +619,15 @@ export const BrandTabUnloader = {
       signal.pendingPrompt ||
       signal.keepAwake ||
       signal.agentActive ||
-      !!signal.browser?._brandAgentKeepAlive
+      (!compact && !!signal.browser?._brandAgentKeepAlive)
     );
   },
 
-  async evaluate({ reason = "periodic" } = {}) {
+  async evaluate({ reason = "periodic", now = Date.now() } = {}) {
     if (this._evaluating) {
       return this._evaluating;
     }
-    this._evaluating = this._evaluateInternal(reason);
+    this._evaluating = this._evaluateInternal(reason, now);
     try {
       return await this._evaluating;
     } finally {
@@ -497,37 +635,51 @@ export const BrandTabUnloader = {
     }
   },
 
-  async _evaluateInternal(reason) {
+  async _evaluateInternal(reason, now = Date.now()) {
+    const compact = this.isCompactMemoryProfile();
+    const idleThresholdMs = this.getIdleUnloadThresholdMs();
     let signals = this.collectTabSignals();
-    const tabs = signals
-      .filter((s) => s.brandUuid)
-      .map((s) => ({
-        id: s.id,
-        brandId: s.brandUuid,
-        selected: s.selected,
-        lastActiveAt: s.lastAccessed,
-        activeUpload: s.activeUpload,
-        activeFetch: s.activeFetch,
-        mediaCapture: s.capture,
-        playingAudio: s.audio,
-        pictureInPicture: s.pictureInPicture,
-        pendingAuthPrompt: s.pendingPrompt,
-        keepAwake: s.keepAwake || s.agentActive,
-        agentActive: s.agentActive,
-      }));
+    const eligibleSignals = signals.filter((s) => {
+      if (!s.brandUuid) {
+        return false;
+      }
+      if (idleThresholdMs > 0 && reason !== "memory-pressure") {
+        if (s.lastAccessed > 0 && now - s.lastAccessed < idleThresholdMs) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const tabs = eligibleSignals.map((s) => ({
+      id: s.id,
+      brandId: s.brandUuid,
+      selected: s.selected,
+      lastActiveAt: s.lastAccessed,
+      activeUpload: s.activeUpload,
+      activeFetch: s.activeFetch,
+      mediaCapture: s.capture,
+      playingAudio: s.audio,
+      pictureInPicture: s.pictureInPicture,
+      pendingAuthPrompt: s.pendingPrompt,
+      keepAwake: s.keepAwake || s.agentActive,
+      agentActive: s.agentActive,
+    }));
     const brands = [...new Set(tabs.map((t) => t.brandId))].map((id) => ({
       id,
     }));
+    const maxEvictions = compact
+      ? tabs.length
+      : reason === "memory-pressure"
+        ? Math.max(1, Math.ceil(brands.length / 4))
+        : 1;
     const selected = BrandUnloaderLogic.selectTabsToUnload(
       { tabs, brands },
       {
-        now: Date.now(),
-        maxEvictions:
-          reason === "memory-pressure"
-            ? Math.max(1, Math.ceil(brands.length / 4))
-            : 1,
+        now,
+        maxEvictions,
       },
     );
+    const flushedBrands = new Set();
     let unloaded = [];
     for (let choice of selected) {
       let signal =
@@ -545,6 +697,15 @@ export const BrandTabUnloader = {
         continue;
       }
       try {
+        if (signal.brandUuid && !flushedBrands.has(signal.brandUuid)) {
+          const brand =
+            BrandCatalog.getCachedBrand?.(signal.brandUuid) ??
+            BrandCatalog.getCachedBrandByContextId?.(signal.userContextId);
+          if (brand?.persistSessionCookies) {
+            flushedBrands.add(signal.brandUuid);
+            await this._flushPersistedCookiesForBrand(brand);
+          }
+        }
         if (window.gBrowser?.prepareDiscardBrowser) {
           await window.gBrowser.prepareDiscardBrowser(tab);
         }

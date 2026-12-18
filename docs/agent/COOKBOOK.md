@@ -202,3 +202,7 @@ stratacat-agent session list --json
 ```
 
 `doctor` reports malformed cache files, stale versus live discovery sockets, agent enablement hints, and concrete remediation. `version --json` includes the CLI version, protocol version, and the live browser version when a browser is discoverable.
+
+## 7. Non-Systemd Daemon, Chrome Profile Migration, and Session Audit
+
+For migrating multiple Chrome profiles into isolated Stratacat brands, running a shared low-RAM background supervisor without systemd (`stratacat-agent daemon --memory-profile compact --require-client-tokens`), issuing per-bot client ACL tokens (`client-token create|list|revoke`, `brand onboard`), auditing login sessions across a fleet (`brand check-sessions`), and running a batched human re-login sprint (`brand login-sprint`), see [CHROME_MIGRATION.md](CHROME_MIGRATION.md).

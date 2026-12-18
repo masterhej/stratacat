@@ -77,6 +77,34 @@ if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.defineESModuleGette
 const SESSION_DRAIN_TIMEOUT_MS = 4500;
 const DIALOG_UNWIND_TIMEOUT_MS = 500;
 const DAILY_BACKUP_INTERVAL_MS = 24 * 3600 * 1000;
+const MEMORY_PROFILE_PREF = "stratacat.memory.profile";
+const MEMORY_PROFILE_ENV = "STRATACAT_MEMORY_PROFILE";
+const COMPACT_PROFILE_VALUE = "compact";
+const COMPACT_POOL_IDLE_MS = 5 * 60 * 1000;
+const COMPACT_POOL_SWEEP_INTERVAL_MS = 30 * 1000;
+const MEMORY_PRESSURE_TOPIC = "memory-pressure";
+
+export function isCompactMemoryProfile() {
+  try {
+    const prefVal = Services?.prefs?.getStringPref?.(MEMORY_PROFILE_PREF, "");
+    if (String(prefVal ?? "").trim().toLowerCase() === COMPACT_PROFILE_VALUE) {
+      return true;
+    }
+  } catch {}
+  try {
+    const envVal = Services?.env?.get?.(MEMORY_PROFILE_ENV);
+    if (String(envVal ?? "").trim().toLowerCase() === COMPACT_PROFILE_VALUE) {
+      return true;
+    }
+  } catch {}
+  try {
+    if (typeof process !== "undefined" &&
+        String(process?.env?.[MEMORY_PROFILE_ENV] ?? "").trim().toLowerCase() === COMPACT_PROFILE_VALUE) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
 
 function snakeBrandStatus(brand) {
   if (!brand) {
@@ -177,6 +205,8 @@ export class BrandAgentSessionService {
 
     this._brandSlotWaiters = new KeyedWaiterQueue({ now, setTimer, clearTimer });
     this._dailyBackupTimer = null;
+    this._poolReclaimTimer = null;
+    this._memoryPressureObserver = null;
     this._downloadsObserverReady = null;
     this._shuttingDown = false;
     this._initialized = false;
@@ -193,7 +223,14 @@ export class BrandAgentSessionService {
     this._initialized = Boolean(flag);
     if (this._initialized) {
       this._shuttingDown = false;
+      this.startPoolReclaimMonitor();
+    } else {
+      this.stopPoolReclaimMonitor();
     }
+  }
+
+  isCompactMemoryProfile() {
+    return isCompactMemoryProfile();
   }
 
   _notifyStatus() {
@@ -240,11 +277,14 @@ export class BrandAgentSessionService {
       return null;
     }
     const brands = this.catalog?.getCachedBrands?.() ?? [];
-    return brands.find(brand =>
-      brand.uuid === text ||
-      brand.slug === text ||
-      String(brand.name ?? "").toLowerCase() === text.toLowerCase(),
-    ) ?? null;
+    const lower = text.toLowerCase();
+    return (
+      brands.find(brand => brand.uuid === text) ??
+      brands.find(brand => String(brand.uuid ?? "").toLowerCase() === lower) ??
+      brands.find(brand => brand.slug === text) ??
+      brands.find(brand => String(brand.name ?? "").toLowerCase() === lower) ??
+      null
+    );
   }
 
   _validateBrandForSession(brandSelector, meta = {}, { lostOnUnavailable = false } = {}) {
@@ -261,7 +301,8 @@ export class BrandAgentSessionService {
       }
       throw agentError("brand_unavailable", "Archived or deleting profiles cannot start agent sessions");
     }
-    if (meta.clientAcl && !isBrandAllowedByAcl(meta.clientAcl, record)) {
+    const allBrands = this.catalog?.getCachedBrands?.() ?? [];
+    if (meta.clientAcl && !isBrandAllowedByAcl(meta.clientAcl, record, allBrands)) {
       throw agentError("unauthorized_scope", `Client ${meta.clientAcl.client} is not authorized for profile ${record.name}`, {
         rpcCode: -32001,
       });
@@ -1738,6 +1779,150 @@ export class BrandAgentSessionService {
     }
   }
 
+  _isPoolRecordReclaimable(record) {
+    if (!record) {
+      return false;
+    }
+    if (record.sharedByUser === true || record.provenance === "human_shared") {
+      return false;
+    }
+    if (
+      record.state === "handoff" ||
+      record.handoffId ||
+      record.state === "suspended" ||
+      record.ownership === "human"
+    ) {
+      return false;
+    }
+    if (
+      record.ownerSessionId ||
+      numberOrZero(record.jobOwnerId) > 0 ||
+      numberOrZero(record.browser?.browsingContext?.agentJobOwnerId) > 0 ||
+      Boolean(record.browser?._brandAgentJobOwnerId)
+    ) {
+      return false;
+    }
+    for (const session of this.registry.sessions.values()) {
+      if (!this.registry.isTerminalSession(session) && session.tabs?.has?.(record.id)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async reclaimIdlePoolTabs({ now, maxIdleMs, force = false } = {}) {
+    if (!this.isCompactMemoryProfile()) {
+      return { reclaimed: 0, tab_ids: [] };
+    }
+    const currentNow = Number.isFinite(now) ? now : this._now();
+    const idleLimitMs = Number.isFinite(maxIdleMs)
+      ? Math.max(0, maxIdleMs)
+      : COMPACT_POOL_IDLE_MS;
+    const candidates = [];
+    for (const record of Array.from(this.registry.poolTabs.values())) {
+      if (!this._isPoolRecordReclaimable(record)) {
+        continue;
+      }
+      if (!force) {
+        const activityAt = numberOrZero(
+          record.lastActivityAt ?? record.releasedAt ?? record.openedAt,
+        );
+        if (activityAt > 0 && currentNow - activityAt < idleLimitMs) {
+          continue;
+        }
+      }
+      candidates.push(record);
+    }
+    if (!candidates.length) {
+      return { reclaimed: 0, tab_ids: [] };
+    }
+    const flushedBrands = new Set();
+    const reclaimedIds = [];
+    for (const record of candidates) {
+      if (record.brandUuid && !flushedBrands.has(record.brandUuid)) {
+        flushedBrands.add(record.brandUuid);
+        const brand = this.catalog?.getCachedBrand?.(record.brandUuid);
+        if (!brand || brand.persistSessionCookies) {
+          try {
+            await this.cookiePersistence?.flushBrandSessionCookies?.(record.brandUuid);
+          } catch (ex) {
+            console.error?.("BrandAgentSessionService: pool cookie flush failed", ex);
+          }
+        }
+      }
+      if (!this.registry.poolTabs.has(record.id) || !this._isPoolRecordReclaimable(record)) {
+        continue;
+      }
+      this.registry.unregisterTab(null, record);
+      this.tabController.clearAgentTabLease(record);
+      this.tabController.safeCloseAgentTab(record.tab);
+      this.registry.wakeTabClaimWaiters(record.id, true);
+      reclaimedIds.push(record.id);
+    }
+    if (reclaimedIds.length) {
+      this._notifyStatus();
+    }
+    return { reclaimed: reclaimedIds.length, tab_ids: reclaimedIds };
+  }
+
+  startPoolReclaimMonitor() {
+    if (this._shuttingDown) {
+      return;
+    }
+    if (!this._memoryPressureObserver && typeof Services !== "undefined" && typeof Services?.obs?.addObserver === "function") {
+      const observer = {
+        observe: (_subject, topic) => {
+          if (topic === MEMORY_PRESSURE_TOPIC && !this._shuttingDown) {
+            this.reclaimIdlePoolTabs({ force: true }).catch(ex =>
+              console.error?.("BrandAgentSessionService: memory-pressure pool reclaim failed", ex),
+            );
+          }
+        },
+      };
+      if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function") {
+        observer.QueryInterface = ChromeUtils.generateQI(["nsIObserver"]);
+      }
+      try {
+        Services.obs.addObserver(observer, MEMORY_PRESSURE_TOPIC);
+        this._memoryPressureObserver = observer;
+      } catch {}
+    }
+    if (this._poolReclaimTimer == null && this.isCompactMemoryProfile()) {
+      const scheduleNext = () => {
+        if (this._shuttingDown) {
+          return;
+        }
+        this._poolReclaimTimer = this._setTimer(() => {
+          this._poolReclaimTimer = null;
+          if (this._shuttingDown) {
+            return;
+          }
+          this.reclaimIdlePoolTabs().catch(ex =>
+            console.error?.("BrandAgentSessionService: periodic pool reclaim failed", ex),
+          ).finally(() => {
+            if (!this._shuttingDown && this._initialized && this.isCompactMemoryProfile()) {
+              scheduleNext();
+            }
+          });
+        }, COMPACT_POOL_SWEEP_INTERVAL_MS);
+      };
+      scheduleNext();
+    }
+  }
+
+  stopPoolReclaimMonitor() {
+    if (this._poolReclaimTimer != null) {
+      this._clearTimer(this._poolReclaimTimer);
+      this._poolReclaimTimer = null;
+    }
+    if (this._memoryPressureObserver) {
+      try {
+        Services?.obs?.removeObserver?.(this._memoryPressureObserver, MEMORY_PRESSURE_TOPIC);
+      } catch {}
+      this._memoryPressureObserver = null;
+    }
+  }
+
   statusForBrand(uuid) {
     const sessions = this.registry.sessionsForBrand(uuid);
     if (!sessions.length) {
@@ -1864,6 +2049,7 @@ export class BrandAgentSessionService {
   async shutdown() {
     this._shuttingDown = true;
     this.stopDailyCatalogBackup();
+    this.stopPoolReclaimMonitor();
 
     // Snapshot active sessions and their tabs before shutdown closes them.
     const shutdownSnapshot = this._buildRegistryEntries();

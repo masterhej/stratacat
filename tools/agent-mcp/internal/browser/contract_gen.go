@@ -4,8 +4,8 @@ package browser
 import "encoding/json"
 
 const (
-	ProtocolVersion = "1.4"
-	ServerVersion   = "1.5.2"
+	ProtocolVersion = "1.5"
+	ServerVersion   = "1.6.0"
 )
 
 type ToolAnnotations struct {
@@ -2015,6 +2015,38 @@ var GeneratedMethodMeta = map[string]MethodMeta{
 	},
 	"catalog.restore": {
 		Method:          "catalog.restore",
+		MCPTool:         "",
+		Lane:            "control",
+		AuthTier:        "management",
+		Session:         false,
+		SensitiveFields: nil,
+	},
+	"brand.import_chrome": {
+		Method:          "brand.import_chrome",
+		MCPTool:         "",
+		Lane:            "control",
+		AuthTier:        "management",
+		Session:         false,
+		SensitiveFields: nil,
+	},
+	"client.token.create": {
+		Method:          "client.token.create",
+		MCPTool:         "",
+		Lane:            "control",
+		AuthTier:        "management",
+		Session:         false,
+		SensitiveFields: nil,
+	},
+	"client.token.list": {
+		Method:          "client.token.list",
+		MCPTool:         "",
+		Lane:            "control",
+		AuthTier:        "management",
+		Session:         false,
+		SensitiveFields: nil,
+	},
+	"client.token.revoke": {
+		Method:          "client.token.revoke",
 		MCPTool:         "",
 		Lane:            "control",
 		AuthTier:        "management",

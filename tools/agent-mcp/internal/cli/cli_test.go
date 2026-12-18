@@ -1752,7 +1752,7 @@ func TestStatusCommandCallsAgentHealth(t *testing.T) {
 			return map[string]bool{"ok": true}, nil
 		}
 		if r.Method == "agent.health" {
-			return map[string]any{"ok": true, "version": "1.5.2", "sessions": 0, "tabs": 0}, nil
+			return map[string]any{"ok": true, "version": "1.6.0", "sessions": 0, "tabs": 0}, nil
 		}
 		return nil, &protocol.Error{Code: -32601, Message: "unexpected method: " + r.Method}
 	})

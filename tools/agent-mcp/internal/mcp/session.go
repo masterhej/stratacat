@@ -55,9 +55,11 @@ type session struct {
 	mgmtToken       string
 	stopping        bool
 	closed          bool
-	protocolVersion string
-	toolset         string
-	defaultBrand    string
+	protocolVersion    string
+	toolset            string
+	defaultBrand       string
+	brandLocked        bool
+	lockedBrandAliases map[string]bool
 
 	eventsBySession   map[string][]bufferedNotification
 	eventSeqBySession map[string]uint64
@@ -165,6 +167,191 @@ func (s *session) rememberSecretLocked(secret string) {
 	if len(s.seenSecrets) > 64 {
 		s.seenSecrets = s.seenSecrets[len(s.seenSecrets)-64:]
 	}
+}
+
+func (s *session) rememberResolvedClientToken() {
+	s.mu.Lock()
+	explicit := s.target.ClientToken
+	s.mu.Unlock()
+	if tok, err := client.ResolveClientToken(explicit); err == nil && tok != "" {
+		s.mu.Lock()
+		s.rememberTokenLocked(tok)
+		s.mu.Unlock()
+	}
+}
+
+func (s *session) isBrandLocked() bool {
+	s.mu.Lock()
+	locked := s.brandLocked || s.defaultBrand != ""
+	s.mu.Unlock()
+	return locked
+}
+
+func (s *session) ensureLockedBrandAliasesLocked() {
+	if !s.brandLocked && s.defaultBrand == "" {
+		return
+	}
+	s.brandLocked = true
+	if s.lockedBrandAliases == nil {
+		s.lockedBrandAliases = make(map[string]bool)
+	}
+	if k := strings.ToLower(strings.TrimSpace(s.defaultBrand)); k != "" {
+		s.lockedBrandAliases[k] = true
+	}
+}
+
+func (s *session) recordLockedBrandAliasesLocked(values ...string) {
+	if !s.brandLocked && s.defaultBrand == "" {
+		return
+	}
+	s.ensureLockedBrandAliasesLocked()
+	for _, v := range values {
+		if k := strings.ToLower(strings.TrimSpace(v)); k != "" {
+			s.lockedBrandAliases[k] = true
+		}
+	}
+}
+
+func (s *session) matchesLockedBrandLocked(candidate string) bool {
+	if !s.brandLocked && s.defaultBrand == "" {
+		return true
+	}
+	k := strings.ToLower(strings.TrimSpace(candidate))
+	if k == "" {
+		return false
+	}
+	s.ensureLockedBrandAliasesLocked()
+	if s.lockedBrandAliases[k] {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(s.active.BrandName), k) ||
+		strings.EqualFold(strings.TrimSpace(s.active.BrandUUID), k) {
+		return true
+	}
+	for _, h := range s.sessions {
+		if strings.EqualFold(strings.TrimSpace(h.BrandName), k) ||
+			strings.EqualFold(strings.TrimSpace(h.BrandUUID), k) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *session) matchesLockedBrand(candidate string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.matchesLockedBrandLocked(candidate)
+}
+
+func (s *session) lockedBrandError(requested string) error {
+	s.mu.Lock()
+	lockedBrand := s.defaultBrand
+	s.mu.Unlock()
+	msg := fmt.Sprintf("MCP server is locked to brand %q", lockedBrand)
+	if trimmed := strings.TrimSpace(requested); trimmed != "" {
+		msg = fmt.Sprintf("MCP server is locked to brand %q; access to brand %q is not permitted", lockedBrand, trimmed)
+	}
+	return &secrets.Error{
+		Code:    "unauthorized_scope",
+		Message: msg,
+	}
+}
+
+func (s *session) enforceBrandLockBeforeCall(tool browser.Tool, args map[string]json.RawMessage) error {
+	s.mu.Lock()
+	locked := s.brandLocked || s.defaultBrand != ""
+	lockedBrand := s.defaultBrand
+	s.mu.Unlock()
+	if !locked {
+		return nil
+	}
+	if raw, exists := args["brand"]; exists && !isMissingJSONArg(raw) {
+		var brand string
+		if err := json.Unmarshal(raw, &brand); err != nil || strings.TrimSpace(brand) == "" {
+			return &secrets.Error{Code: "invalid_params", Message: "brand must be a non-empty string"}
+		}
+		if !s.matchesLockedBrand(brand) {
+			return s.lockedBrandError(brand)
+		}
+	}
+	if tool.Session {
+		if raw, exists := args["session_id"]; exists && !isMissingJSONArg(raw) {
+			var id string
+			if err := json.Unmarshal(raw, &id); err != nil || strings.TrimSpace(id) == "" {
+				return &secrets.Error{Code: "invalid_params", Message: "session_id must be a non-empty string"}
+			}
+			s.mu.Lock()
+			s.ensureMapsLocked()
+			h, ok := s.sessions[id]
+			allowed := ok && ((h.BrandName == "" && h.BrandUUID == "") ||
+				s.matchesLockedBrandLocked(h.BrandName) ||
+				s.matchesLockedBrandLocked(h.BrandUUID))
+			s.mu.Unlock()
+			if !allowed {
+				return &secrets.Error{
+					Code:    "unauthorized_scope",
+					Message: fmt.Sprintf("MCP server is locked to brand %q; session %q is not accessible", lockedBrand, id),
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *session) filterBrandsListResult(raw json.RawMessage) json.RawMessage {
+	if !s.isBrandLocked() {
+		return raw
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	brandsRaw, ok := obj["brands"]
+	if !ok {
+		return raw
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(brandsRaw, &items); err != nil {
+		return raw
+	}
+	filtered := make([]json.RawMessage, 0, 1)
+	for _, item := range items {
+		var entry map[string]any
+		if err := json.Unmarshal(item, &entry); err == nil && entry != nil {
+			slug, _ := entry["slug"].(string)
+			name, _ := entry["name"].(string)
+			uuid, _ := entry["uuid"].(string)
+			brandUUID, _ := entry["brand_uuid"].(string)
+			id, _ := entry["id"].(string)
+			if s.matchesLockedBrand(slug) ||
+				s.matchesLockedBrand(name) ||
+				s.matchesLockedBrand(uuid) ||
+				s.matchesLockedBrand(brandUUID) ||
+				s.matchesLockedBrand(id) {
+				s.mu.Lock()
+				s.recordLockedBrandAliasesLocked(slug, name, uuid, brandUUID, id)
+				s.mu.Unlock()
+				filtered = append(filtered, item)
+			}
+			continue
+		}
+		var label string
+		if err := json.Unmarshal(item, &label); err == nil {
+			if s.matchesLockedBrand(label) {
+				filtered = append(filtered, item)
+			}
+		}
+	}
+	encodedBrands, err := json.Marshal(filtered)
+	if err != nil {
+		return raw
+	}
+	obj["brands"] = encodedBrands
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return json.RawMessage(out)
 }
 
 func (s *session) knownTokens() []string {
@@ -421,6 +608,14 @@ func (s *session) connectInternal(ctx context.Context, requireBootstrap bool, pr
 	}
 	s.mu.Unlock()
 
+	if authToken == "" {
+		if tok, err := client.ResolveClientToken(target.ClientToken); err == nil && tok != "" {
+			s.mu.Lock()
+			s.rememberTokenLocked(tok)
+			s.mu.Unlock()
+		}
+	}
+
 	conn, err := client.Connect(ctx, target, authToken)
 	if err != nil {
 		if authToken != "" && sessionRejected(err) {
@@ -452,10 +647,11 @@ func (s *session) connectInternal(ctx context.Context, requireBootstrap bool, pr
 		s.bootConn = conn
 	}
 	s.target = client.Target{
-		Socket:    conn.SocketPath(),
-		Profile:   s.target.Profile,
-		Instance:  s.target.Instance,
-		SocketDir: s.target.SocketDir,
+		Socket:      conn.SocketPath(),
+		Profile:     s.target.Profile,
+		Instance:    s.target.Instance,
+		SocketDir:   s.target.SocketDir,
+		ClientToken: s.target.ClientToken,
 	}
 	s.mu.Unlock()
 	return conn, !usePinned, nil
@@ -731,6 +927,7 @@ func (s *session) ensureDefaultBrandSession(ctx context.Context) (browser.Sessio
 	s.ensureMapsLocked()
 	s.sessions[started.ID] = started
 	s.indexBrandLocked(started, brand)
+	s.recordLockedBrandAliasesLocked(brand, started.BrandName, started.BrandUUID)
 	s.active = started
 	s.rememberTokenLocked(started.Token)
 	s.mu.Unlock()
@@ -738,6 +935,9 @@ func (s *session) ensureDefaultBrandSession(ctx context.Context) (browser.Sessio
 }
 
 func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]json.RawMessage) (json.RawMessage, error) {
+	if err := s.enforceBrandLockBeforeCall(tool, args); err != nil {
+		return nil, err
+	}
 	if tool.Method == "session.start" || tool.Method == "session.stop" || tool.Method == "session.attach" || tool.Method == "session.detach" {
 		s.lifecycle.Lock()
 		defer s.lifecycle.Unlock()
@@ -774,13 +974,18 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		}
 	}
 
+	var requestedArgBrand string
+	if raw := args["brand"]; !isMissingJSONArg(raw) {
+		_ = json.Unmarshal(raw, &requestedArgBrand)
+	}
 	var targetHandle browser.SessionHandle
 	var err error
 	if tool.Session {
 		targetHandle, err = s.resolveTargetSession(tool, args)
 		if err != nil {
 			// Auto-bootstrap default --brand session on first tool call when configured.
-			if s.defaultBrand != "" && isMissingJSONArg(args["session_id"]) && isMissingJSONArg(args["brand"]) {
+			if s.defaultBrand != "" && isMissingJSONArg(args["session_id"]) &&
+				(isMissingJSONArg(args["brand"]) || s.matchesLockedBrand(requestedArgBrand)) {
 				targetHandle, err = s.ensureDefaultBrandSession(ctx)
 			}
 			if err != nil {
@@ -854,6 +1059,10 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		return nil, err
 	}
 	switch tool.Method {
+	case "brands.list":
+		if s.isBrandLocked() {
+			result = s.filterBrandsListResult(result)
+		}
 	case "session.start":
 		var started browser.SessionHandle
 		if err := json.Unmarshal(result, &started); err != nil || started.ID == "" {
@@ -872,6 +1081,7 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		s.ensureMapsLocked()
 		s.sessions[started.ID] = started
 		s.indexBrandLocked(started, requestedBrand)
+		s.recordLockedBrandAliasesLocked(requestedBrand, started.BrandName, started.BrandUUID)
 		s.active = started
 		s.rememberTokenLocked(started.Token)
 		s.mu.Unlock()
@@ -901,23 +1111,49 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 			SessionID string `json:"session_id"`
 			BrandName string `json:"brand_name"`
 			BrandUUID string `json:"brand_uuid"`
+			BrandSlug string `json:"brand_slug"`
+			Slug      string `json:"slug"`
 		}
-		if json.Unmarshal(result, &attached) == nil && attached.SessionID != "" {
-			var tok string
-			_ = json.Unmarshal(args["session_token"], &tok)
-			handle := browser.SessionHandle{
-				ID:        attached.SessionID,
-				Token:     tok,
-				BrandName: attached.BrandName,
-				BrandUUID: attached.BrandUUID,
+		if err := json.Unmarshal(result, &attached); err == nil {
+			if s.isBrandLocked() {
+				matched := s.matchesLockedBrand(attached.BrandName) ||
+					s.matchesLockedBrand(attached.BrandUUID) ||
+					s.matchesLockedBrand(attached.BrandSlug) ||
+					s.matchesLockedBrand(attached.Slug)
+				if !matched {
+					label := attached.BrandName
+					if label == "" {
+						label = attached.BrandSlug
+					}
+					if label == "" {
+						label = attached.Slug
+					}
+					if label == "" {
+						label = attached.BrandUUID
+					}
+					return nil, s.lockedBrandError(label)
+				}
 			}
-			s.mu.Lock()
-			s.ensureMapsLocked()
-			s.sessions[handle.ID] = handle
-			s.indexBrandLocked(handle, "")
-			s.active = handle
-			s.rememberTokenLocked(tok)
-			s.mu.Unlock()
+			if attached.SessionID != "" {
+				var tok string
+				_ = json.Unmarshal(args["session_token"], &tok)
+				handle := browser.SessionHandle{
+					ID:        attached.SessionID,
+					Token:     tok,
+					BrandName: attached.BrandName,
+					BrandUUID: attached.BrandUUID,
+				}
+				s.mu.Lock()
+				s.ensureMapsLocked()
+				s.sessions[handle.ID] = handle
+				s.indexBrandLocked(handle, "")
+				s.recordLockedBrandAliasesLocked(attached.BrandName, attached.BrandUUID, attached.BrandSlug, attached.Slug)
+				s.active = handle
+				s.rememberTokenLocked(tok)
+				s.mu.Unlock()
+			}
+		} else if s.isBrandLocked() {
+			return nil, s.lockedBrandError("")
 		}
 	case "session.stop":
 		if targetHandle.ID != "" {

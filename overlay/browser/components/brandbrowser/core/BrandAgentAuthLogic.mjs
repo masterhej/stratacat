@@ -47,11 +47,24 @@ export function parseClientAclDocument(raw, fallbackClient = "") {
   if (!client || token.length < 16) {
     return null;
   }
-  const brandsRaw = Array.isArray(raw.brands) ? raw.brands : [];
-  const brands = [...new Set(brandsRaw.map(b => String(b ?? "").trim()).filter(Boolean))];
-  if (!brands.length) {
+  if (!Array.isArray(raw.brands) || !raw.brands.length) {
     return null;
   }
+  const normalizedBrands = [];
+  for (const entry of raw.brands) {
+    if (typeof entry !== "string") {
+      return null;
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) {
+      return null;
+    }
+    normalizedBrands.push(trimmed);
+  }
+  if (normalizedBrands.includes("*") && normalizedBrands.length !== 1) {
+    return null;
+  }
+  const brands = [...new Set(normalizedBrands)];
   const scopesRaw = Array.isArray(raw.scopes) && raw.scopes.length ? raw.scopes : ["session"];
   const scopes = [...new Set(scopesRaw.map(s => String(s ?? "").trim().toLowerCase()).filter(s => VALID_CLIENT_SCOPES.includes(s)))];
   if (!scopes.length) {
@@ -65,19 +78,43 @@ export function parseClientAclDocument(raw, fallbackClient = "") {
   });
 }
 
-export function isBrandAllowedByAcl(acl, brand) {
+function deriveAclBrandSlug(name) {
+  return String(name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+}
+
+export function isBrandAllowedByAcl(acl, brand, catalogBrands = null) {
   if (!acl) {
     return true;
   }
-  if (acl.brands.includes("*")) {
+  if (Array.isArray(acl.brands) && acl.brands.length === 1 && acl.brands[0] === "*") {
     return true;
   }
+  const targetUuidLower = String(brand?.uuid ?? "").toLowerCase();
+  const derivedSlug = deriveAclBrandSlug(brand?.name);
   const candidates = new Set(
-    [brand?.uuid, brand?.slug, brand?.name]
+    [brand?.uuid, brand?.slug, brand?.name, derivedSlug]
       .filter(Boolean)
       .map(v => String(v).toLowerCase()),
   );
-  return acl.brands.some(allowed => candidates.has(String(allowed).toLowerCase()));
+  const catalogUuidSet = Array.isArray(catalogBrands)
+    ? new Set(catalogBrands.map(b => String(b?.uuid ?? "").toLowerCase()).filter(Boolean))
+    : null;
+  return acl.brands.some(allowed => {
+    const allowedLower = String(allowed ?? "").toLowerCase();
+    if (!allowedLower) {
+      return false;
+    }
+    // If the ACL entry is an exact UUID belonging to a known brand in the catalog,
+    // bind strictly to that UUID so another brand with the same display name cannot collide.
+    if (catalogUuidSet && catalogUuidSet.has(allowedLower)) {
+      return Boolean(targetUuidLower) && targetUuidLower === allowedLower;
+    }
+    return candidates.has(allowedLower);
+  });
 }
 
 /**
@@ -274,6 +311,8 @@ export function sanitizeAuditEntry({
   session = "",
   client = "",
   brand = "",
+  brand_uuid = "",
+  brandUuid = "",
   tab = "",
   method = "",
   params = {},
@@ -282,11 +321,13 @@ export function sanitizeAuditEntry({
   ms = 0,
   errorCode = null,
 } = {}) {
+  const resolvedBrandUuid = String(brand_uuid || brandUuid || "").trim();
   const record = {
     ts: String(ts),
     session: String(session || ""),
     client: String(client || ""),
     brand: String(brand || ""),
+    ...(resolvedBrandUuid ? { brand_uuid: resolvedBrandUuid } : {}),
     tab: String(tab || ""),
     method: String(method || ""),
     url: redactAuditUrl(url),
@@ -358,12 +399,16 @@ export function isAuditFileExpired(filename, nowMs = Date.now(), retentionDays =
   return (nowMs - fileMs) > retentionDays * 86400 * 1000;
 }
 
-export function filterAuditEntries(entries, { brand = "", allowedBrands = null, since = null, client = "", method = "", limit = 200 } = {}) {
+export function filterAuditEntries(entries, { brand = "", allowedBrands = null, allowedBrandUuids = null, since = null, client = "", method = "", limit = 200 } = {}) {
   const sinceMs = since != null
     ? (typeof since === "number" ? since : Date.parse(String(since)))
     : null;
   const brandLower = String(brand || "").toLowerCase();
-  const allowedBrandSet = Array.isArray(allowedBrands) && !allowedBrands.includes("*")
+  const isWildcardAcl = Array.isArray(allowedBrands) && allowedBrands.length === 1 && allowedBrands[0] === "*";
+  const allowedUuidSet = Array.isArray(allowedBrandUuids)
+    ? new Set(allowedBrandUuids.map(u => String(u ?? "").toLowerCase()).filter(Boolean))
+    : null;
+  const allowedBrandSet = Array.isArray(allowedBrands) && !isWildcardAcl
     ? new Set(allowedBrands.map(b => String(b ?? "").toLowerCase()).filter(Boolean))
     : null;
   const clientLower = String(client || "").toLowerCase();
@@ -376,10 +421,24 @@ export function filterAuditEntries(entries, { brand = "", allowedBrands = null, 
       continue;
     }
     const entryBrandLower = String(entry.brand ?? "").toLowerCase();
-    if (allowedBrandSet && !allowedBrandSet.has(entryBrandLower)) {
-      continue;
+    const entryBrandUuidLower = String(entry.brand_uuid ?? "").toLowerCase();
+    if (allowedUuidSet || allowedBrandSet) {
+      if (entryBrandUuidLower) {
+        const uuidAllowed = allowedUuidSet
+          ? allowedUuidSet.has(entryBrandUuidLower)
+          : Boolean(allowedBrandSet && allowedBrandSet.has(entryBrandUuidLower));
+        if (!uuidAllowed) {
+          continue;
+        }
+      } else if (allowedBrandSet) {
+        if (!allowedBrandSet.has(entryBrandLower)) {
+          continue;
+        }
+      } else {
+        continue;
+      }
     }
-    if (brandLower && entryBrandLower !== brandLower) {
+    if (brandLower && entryBrandLower !== brandLower && entryBrandUuidLower !== brandLower) {
       continue;
     }
     if (clientLower && String(entry.client ?? "").toLowerCase() !== clientLower) {

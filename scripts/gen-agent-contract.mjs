@@ -10,7 +10,7 @@ const METHODS_DIR = path.join(SCHEMA_DIR, "methods");
 const COMMON_SH = path.join(REPO, "scripts", "common.sh");
 
 const CHECK_MODE = process.argv.includes("--check");
-const PROTOCOL_VERSION = "1.4";
+const PROTOCOL_VERSION = "1.5";
 
 function readServerVersion() {
   const src = fs.readFileSync(COMMON_SH, "utf8");

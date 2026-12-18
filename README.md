@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/stratacat-logo.png" width="140" alt="Stratacat logo"></p>
 
-<h1 align="center">STRATACAT 1.5</h1>
+<h1 align="center">STRATACAT 1.6</h1>
 
 <p align="center"><strong>One browser for multiple identities, brands, and personas:</strong> separate sign-ins, brand-partitioned native passwords, separate fail-closed network routes, and a low-token background AI agent you can hand a tab to without losing focus. Built on hardened Firefox ESR 153.9.0 with studio chrome tinting and Gecko paint-time Stealth Dark Mode. By CYBER FRACTURE.</p>
 
@@ -59,12 +59,12 @@ Managing client accounts, separate brands, work vs. personal logins, dev/staging
 
 Focused on multi-identity workspaces, brand-partitioned passwords, per-identity network routing, background agent automation, and the privacy/isolation stack where Stratacat goes beyond stock Firefox and mainstream forks *(competitor feature status checked against official documentation in December 2026; **❌ No** indicates no equivalent built-in feature documented)*:
 
-| Capability | Stratacat 1.5.2 | LibreWolf | Floorp | Waterfox | Firefox |
+| Capability | Stratacat 1.6.0 | LibreWolf | Floorp | Waterfox | Firefox |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | **Multiple identities &amp; brands in one window** *(isolated sign-ins, cookies/storage, per-brand bookmark folders &amp; toolbars, downloads, file-picker roots, studio chrome tinting, slim rail + Single Profile Mode)* | **✅ Built-in** | ⚠️ Separate OS profiles only | ⚠️ Workspaces + optional containers *(no per-workspace file roots/tinting)* | ⚠️ Separate OS profiles or basic containers | ⚠️ Separate OS profiles or basic containers |
 | **Brand-partitioned native Password Manager** *(Firefox NSS `logins.json`/`key4.db` strictly isolated per brand in `about:logins` &amp; autofill, optional Primary Password, automatic purge on brand delete, opt-in blind agent fill)* | **✅ Built-in** | ❌ No *(shared per OS profile)* | ❌ No *(shared across workspaces)* | ❌ No *(shared per OS profile)* | ❌ No *(shared across containers)* |
 | **Separate network route per identity (fail-closed VPN)** *(BYO WireGuard userspace or Linux OpenVPN netns, per-brand proxy, remote SOCKS5 DNS, Gecko C++ proxy/socket/DNS/WebRTC/LAN guards, kill switch &amp; provenance lock)* | **✅ Built-in** | ❌ No | ⚠️ Firefox VPN only *(no BYO per-workspace tunnel)* | ❌ No *(Oblivious DNS only)* | ⚠️ Built-in VPN *(no BYO per-container tunnel/provenance lock)* |
-| **Background AI agent you can hand a tab to** *(61-tool MCP &amp; CLI + 12-tool `--toolset browse` in 11.7 KiB, 87B `since_rev` deltas, dormant actors, soft-yield handoff, blind vault fill &amp; password generation, isolated virtual input, cross-platform upload broker)* | **✅ Built-in** | ❌ No | ❌ No | ❌ No | ⚠️ WebDriver/BiDi &amp; Smart Window *(no local MCP + tab share)* |
+| **Background AI agent you can hand a tab to** *(61-tool MCP &amp; CLI + 12-tool `--toolset browse` in 11.7 KiB, per-bot ACL tokens &amp; hard-locked `--brand`, direct Chrome profile import, non-systemd supervisor daemon &amp; compact memory mode, 87B `since_rev` deltas, dormant actors, soft-yield handoff, blind vault fill &amp; password generation, isolated virtual input, cross-platform upload broker)* | **✅ Built-in** | ❌ No | ❌ No | ❌ No | ⚠️ WebDriver/BiDi &amp; Smart Window *(no local MCP + tab share)* |
 | **Per-identity RFP, Geolocation &amp; Referer controls** *(per-brand RFP, RFP-linked letterboxing, UTC, strict FPI, live Geolocation API spoofing on Direct &amp; VPN, 7-mode HTTP `Referer` spoofing)* | **✅ Per-identity** | ⚠️ Global RFP/letterboxing *(no per-profile Geo/Referer spoofing UI)* | ❌ No | ⚠️ Global ETP &amp; referrer policy *(no per-container spoofing)* | ⚠️ Global ETP &amp; advanced RFP *(no per-container suite)* |
 | **RFP-safe paint-time Stealth Dark Mode** *(Gecko paint-time darkening under RFP, per-brand defaults, per-site tuning, palettes &amp; auto-skip without extensions)* | **✅ Built-in** | ❌ No *(RFP forces light scheme)* | ❌ No *(UI themes only)* | ❌ No *(UI palettes only)* | ❌ No *(website preference only)* |
 | **4-tier Airgap hardening &amp; RemoteSettings gate** *(`Airgap` default / `Vault` / `Daily` / `Open` presets, HTTPS-validated custom endpoints, stripped telemetry/Nimbus/AIWindow)* | **✅ 4-tier gate** | ⚠️ Single hardened preset *(selected Mozilla updates active)* | ⚠️ Telemetry off *(no tiered RemoteSettings gate)* | ⚠️ Telemetry off *(no tiered RemoteSettings gate)* | ❌ No *(opt-out controls &amp; enterprise policies only)* |
@@ -97,9 +97,9 @@ Give each brand or persona its own egress (Direct, explicit SOCKS5/HTTP proxy, *
 
 ### Hand a Tab to a Background AI Agent
 
-- **Automate inside any logged-in brand without losing focus.** Stratacat's native agent endpoint (Protocol `1.4`) drives tabs in the background using isolated virtual input: clicking, typing (instant default or optional `input_profile: "natural"`), navigating, filling brand credentials blindly, and uploading files using that identity's existing session, cookies, and network route while your real mouse and active window stay completely untouched.
+- **Automate inside any logged-in brand without losing focus.** Stratacat's native agent endpoint (Protocol `1.5`) drives tabs in the background using isolated virtual input: clicking, typing (instant default or optional `input_profile: "natural"`), navigating, filling brand credentials blindly, and uploading files using that identity's existing session, cookies, and network route while your real mouse and active window stay completely untouched.
 - **Zero idle overhead &amp; instant soft-yield handoff.** `BrandAgentChild` actors stay completely dormant (zero child actors instantiated on unleased human tabs) until a tab is leased. Toggle **Share with Agent** on any tab you opened yourself, and take back control anytime simply by clicking or typing in the tab: soft-yield (`hold` default, or `auto`/`off`) atomically revokes the agent lease and holds control until you explicitly return the tab or call `release_tab`.
-- **Token-minimal 12-tool `--toolset browse` + full 61-tool MCP &amp; CLI.** `stratacat-agent` connects locally over authenticated UNIX sockets on Linux &amp; macOS and authenticated IPv4 loopback TCP on Windows. Launch `stratacat-agent mcp --toolset browse --brand Work` for a 12-tool browsing schema in **11.7 KiB** with automatic durable session bootstrap (`session.detach` on clean disconnect), or use the full **61-tool** set (including incremental `observe(since_rev)` at 87B unchanged, inline `after` payloads, event-driven `MutationObserver` waits, resumable `batch_actions`, blind credential fill/generation, brand-scoped bookmarks/history/downloads, and `openat2` / `O_NOFOLLOW_ANY` root-confined file uploads). [Agent CLI &amp; MCP documentation](tools/agent-mcp/README.md)
+- **Token-minimal 12-tool `--toolset browse`, per-bot ACL isolation &amp; Chrome fleet migration.** `stratacat-agent` connects locally over authenticated UNIX sockets on Linux &amp; macOS and authenticated IPv4 loopback TCP on Windows (up to 128 concurrent clients). Launch `stratacat-agent mcp --toolset browse --brand Work` for a 12-tool browsing schema in **11.7 KiB** hard-locked to one brand with per-bot `STRATACAT_CLIENT_TOKEN_FILE` ACLs (`--agent-require-client-tokens`), run a shared non-systemd supervisor via `stratacat-agent daemon --memory-profile compact`, or migrate Linux Chrome profiles non-destructively with `brand import-chrome`, `brand check-sessions`, `brand login-sprint`, and `brand onboard`. [Agent CLI &amp; MCP documentation](tools/agent-mcp/README.md) · [Chrome migration &amp; fleet guide](docs/agent/CHROME_MIGRATION.md)
 
 ### Per-Identity Geolocation, Referer & Anti-Fingerprinting Controls
 
@@ -174,13 +174,13 @@ flowchart LR
     Gecko -->|"VPN traffic &amp; remote SOCKS5 DNS"| Bridge["stratacat-vpn-bridge"]
     Bridge --> WG["WireGuard userspace stack"]
     Bridge --> OVPN["OpenVPN per-tunnel Linux netns"]
-    Profiles -->|"Dormant lease, soft-yield &amp; blind fill"| BrowserAgent["Browser agent endpoint (Protocol 1.4)"]
+    Profiles -->|"Dormant lease, soft-yield &amp; blind fill"| BrowserAgent["Browser agent endpoint (Protocol 1.5)"]
     BrowserAgent <-->|"Auth UNIX socket / Win loopback TCP"| Agent["stratacat-agent · 61-tool / 12-tool MCP &amp; CLI"]
 ```
 
 ## Install
 
-Download verified **Stratacat v1.5.2** release packages and `SHA256SUMS` from the [Stratacat v1.5.2 release](https://github.com/masterhej/stratacat/releases/tag/v1.5.2).
+Download verified **Stratacat v1.6.0** release packages and `SHA256SUMS` from the [Stratacat v1.6.0 release](https://github.com/masterhej/stratacat/releases/tag/v1.6.0).
 
 ### Debian / Ubuntu (APT repository or `.deb`)
 
@@ -202,8 +202,8 @@ sudo apt-get update && sudo apt-get install -y stratacat
 Or install the `.deb` directly:
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.5.2/stratacat_1.5.2_amd64.deb
-sudo apt install ./stratacat_1.5.2_amd64.deb
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat_1.6.0_amd64.deb
+sudo apt install ./stratacat_1.6.0_amd64.deb
 ```
 
 ### Arch Linux (`.pkg.tar.zst`)
@@ -211,34 +211,34 @@ sudo apt install ./stratacat_1.5.2_amd64.deb
 Install the prebuilt x86-64 package directly from the release, or build locally from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD):
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.5.2/stratacat-1.5.2-1-x86_64.pkg.tar.zst
-sudo pacman -U ./stratacat-1.5.2-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./stratacat-1.6.0-1-x86_64.pkg.tar.zst
 ```
 
 ### Alpine Linux x86-64 (`musl` `.apk`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.5.2/stratacat-1.5.2-r0.apk
-sudo apk add --allow-untrusted ./stratacat-1.5.2-r0.apk
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-r0.apk
+sudo apk add --allow-untrusted ./stratacat-1.6.0-r0.apk
 ```
 
 ### macOS Apple Silicon (`.dmg`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.5.2/stratacat-1.5.2-macos-arm64.dmg
-open stratacat-1.5.2-macos-arm64.dmg
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-macos-arm64.dmg
+open stratacat-1.6.0-macos-arm64.dmg
 ```
 
 ### Windows x86-64 (`.zip`)
 
-Download [`stratacat-1.5.2-windows-x86_64.zip`](https://github.com/masterhej/stratacat/releases/download/v1.5.2/stratacat-1.5.2-windows-x86_64.zip), verify its SHA-256 digest against `SHA256SUMS`, extract, and launch `stratacat.exe`.
+Download [`stratacat-1.6.0-windows-x86_64.zip`](https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-windows-x86_64.zip), verify its SHA-256 digest against `SHA256SUMS`, extract, and launch `stratacat.exe`.
 
 ### Portable Linux x86-64 (`.tar.xz`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.5.2/stratacat-1.5.2-linux-x86_64.tar.xz
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.5.2/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing && tar -xJf stratacat-1.5.2-linux-x86_64.tar.xz
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-linux-x86_64.tar.xz
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing && tar -xJf stratacat-1.6.0-linux-x86_64.tar.xz
 ./stratacat/stratacat
 ```
 
@@ -297,4 +297,4 @@ For multi-OS builds (`deb`, `arch`, `alpine`, `macos`, `windows`, and cross-comp
 
 ## License & Credits
 
-Stratacat 1.5 is built by **CYBER FRACTURE** on Mozilla **Firefox ESR 153.9.0**, pinned in [`upstream.lock`](upstream.lock). Stratacat's Firefox-derived code is licensed under [MPL-2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and Firefox's `about:license` for third-party terms. [CYBER FRACTURE](https://cyberfracture.com)
+Stratacat 1.6 is built by **CYBER FRACTURE** on Mozilla **Firefox ESR 153.9.0**, pinned in [`upstream.lock`](upstream.lock). Stratacat's Firefox-derived code is licensed under [MPL-2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and Firefox's `about:license` for third-party terms. [CYBER FRACTURE](https://cyberfracture.com)

@@ -1013,7 +1013,7 @@ diff --git a/browser/modules/PermissionUI.sys.mjs b/browser/modules/PermissionUI
 diff --git a/browser/components/BrowserContentHandler.sys.mjs b/browser/components/BrowserContentHandler.sys.mjs
 --- a/browser/components/BrowserContentHandler.sys.mjs
 +++ b/browser/components/BrowserContentHandler.sys.mjs
-@@ -759,5 +759,27 @@ export function nsBrowserContentHandler() {}
+@@ -759,5 +759,30 @@ export function nsBrowserContentHandler() {}
    /* nsICommandLineHandler */
    handle: function bch_handle(cmdLine) {
 +    if (cmdLine.handleFlag("agent", false)) {
@@ -1021,6 +1021,9 @@ diff --git a/browser/components/BrowserContentHandler.sys.mjs b/browser/componen
 +    }
 +    if (cmdLine.handleFlag("agent-management", false)) {
 +      Services.env.set("STRATACAT_AGENT_MANAGEMENT", "1");
++    }
++    if (cmdLine.handleFlag("agent-require-client-tokens", false)) {
++      Services.env.set("STRATACAT_AGENT_REQUIRE_CLIENT_TOKENS", "1");
 +    }
 +    if (cmdLine.handleFlag("no-first-run", false)) {
 +      Services.env.set("STRATACAT_NO_ONBOARDING", "1");

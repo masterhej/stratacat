@@ -419,7 +419,7 @@ test("BrandAgentServer enforces #16 bootstrap isolation, strips session_token, a
     },
     AGENT_CAPABILITIES,
     AGENT_PROTOCOL_VERSION,
-    AGENT_SERVER_VERSION: "1.5.2",
+    AGENT_SERVER_VERSION: "1.6.0",
     METHOD_META,
     NdjsonFramer,
     computeAgentSocketLayout,

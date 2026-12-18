@@ -1,6 +1,6 @@
 # Stratacat Agent RPC & MCP Tool Reference
 
-> Generated from `schemas/v1/methods/*.json` (protocol `1.4`, Stratacat `1.5.2`). Do not edit manually.
+> Generated from `schemas/v1/methods/*.json` (protocol `1.5`, Stratacat `1.6.0`). Do not edit manually.
 
 ## Domain: `activity`
 
@@ -244,6 +244,59 @@
 | Parameter | Type | Required | Default | Description |
 | --- | --- | :---: | --- | --- |
 | `path` | string | yes |  | Source catalog backup file path. |
+
+### `brand.import_chrome` (RPC only)
+
+- **Auth tier:** `management` | **Lane:** `control` | **Session required:** `false`
+- **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
+- **Description:** Non-destructively import cookies, storage, bookmarks, history, and logins from a local Chrome or Chromium profile into a Stratacat brand (management scope only).
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `source_path` | string | yes |  | Absolute path to a Chrome/Chromium user data directory or specific profile directory. |
+| `brand_name` | string | yes |  | Target Stratacat brand name (reuses an existing brand or creates a new one). |
+| `profile_subdir` | string | no | `"Default"` | Profile subdirectory name when source_path points to a Chrome user data root. |
+| `include_domains` | array | no |  | Optional domain globs to include during import. |
+| `exclude_domains` | array | no |  | Optional domain globs to exclude during import. |
+| `skip_trackers` | boolean | no | `false` | Skip known advertising and tracking domains during import. |
+| `overwrite` | boolean | no | `false` | Overwrite existing matching cookies and storage entries. |
+| `enable_agent` | boolean | no | `true` | Enable AI agent automation on the target brand. |
+| `persist_session_cookies` | boolean | no | `true` | Persist session-only cookies across restarts on the target brand. |
+| `navigate_allow` | array | no | `["*"]` | Initial navigate_allow origin patterns when creating a new brand. |
+| `import_bookmarks` | boolean | no | `true` | Import Chrome bookmarks into the target brand bookmark folder. |
+| `import_history` | boolean | no | `true` | Import recent Chrome browsing history (up to 2000 visits). |
+| `import_logins` | boolean | no | `true` | Import decrypted Chrome logins into the brand password scope when the vault is unlocked. |
+| `import_storage` | boolean | no | `true` | Import Chrome localStorage and IndexedDB data. |
+| `dry_run` | boolean | no | `false` | Inspect and summarize importable items without creating brands or writing profile state. |
+| `provenance_ack` | object | no |  | Explicit cross-provenance consent acknowledgement when importing cookies or storage into a VPN-routed brand. |
+
+### `client.token.create` (RPC only)
+
+- **Auth tier:** `management` | **Lane:** `control` | **Session required:** `false`
+- **Hints:** readOnly=`false`, destructive=`false`, idempotent=`false`
+- **Description:** Create or rotate a per-bot client ACL token file under profile agent.tokens/ and reload server ACLs (management scope only).
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `client` | string | yes |  | Client identifier matching /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/. |
+| `brands` | array | yes |  | Non-empty list of permitted brand UUIDs, slugs, names, or '*'. |
+| `scopes` | array | no | `["session"]` | Authorized scopes for this client token. |
+
+### `client.token.list` (RPC only)
+
+- **Auth tier:** `management` | **Lane:** `control` | **Session required:** `false`
+- **Hints:** readOnly=`true`, destructive=`false`, idempotent=`true`
+- **Description:** List configured per-bot client ACL token metadata without returning raw token secrets (management scope only).
+
+### `client.token.revoke` (RPC only)
+
+- **Auth tier:** `management` | **Lane:** `control` | **Session required:** `false`
+- **Hints:** readOnly=`false`, destructive=`true`, idempotent=`false`
+- **Description:** Revoke a per-bot client ACL token file and immediately reload server ACLs (management scope only).
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | :---: | --- | --- |
+| `client` | string | yes |  | Client identifier to revoke. |
 
 ## Domain: `credentials`
 

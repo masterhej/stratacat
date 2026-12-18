@@ -130,6 +130,16 @@ func mergePatchField(dst map[string]any, key string, value any) {
 }
 
 func runBrandCommand(ctx context.Context, sub string, args []string, o options, out io.Writer, seenTokens *[]string) error {
+	switch sub {
+	case "import-chrome":
+		return runBrandImportChrome(ctx, args, o, out, seenTokens)
+	case "check-sessions":
+		return runBrandCheckSessions(ctx, args, o, out, seenTokens)
+	case "login-sprint":
+		return runBrandLoginSprint(ctx, args, o, out, seenTokens)
+	case "onboard":
+		return runBrandOnboard(ctx, args, o, out, seenTokens)
+	}
 	fs := flag.NewFlagSet("brand "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}

@@ -1,6 +1,6 @@
 # Stratacat Agent Error Code Reference
 
-> Generated from `schemas/v1/errors.json` (protocol `1.4`). Do not edit manually.
+> Generated from `schemas/v1/errors.json` (protocol `1.5`). Do not edit manually.
 
 ## CLI Exit Code Families
 

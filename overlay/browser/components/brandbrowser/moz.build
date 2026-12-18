@@ -12,6 +12,7 @@ EXTRA_JS_MODULES.brandbrowser += [
     "BrandBookmarks.sys.mjs",
     "BrandBrowserGlue.sys.mjs",
     "BrandCatalog.sys.mjs",
+    "BrandChromeImporter.sys.mjs",
     "BrandDarkModeService.sys.mjs",
     "BrandDeletionService.sys.mjs",
     "BrandFileGuard.sys.mjs",
@@ -65,6 +66,7 @@ EXTRA_JS_MODULES.brandbrowser.core += [
     "core/BrandSchema.mjs",
     "core/BrandUnloaderLogic.mjs",
     "core/BrandUrlSanitizer.mjs",
+    "core/ChromeProfileCodec.mjs",
 ]
 
 EXTRA_JS_MODULES.brandbrowser.actors += [
