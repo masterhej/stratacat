@@ -496,8 +496,20 @@ func TestDaemonHealthFailureRestart(t *testing.T) {
 			backoffMax:          80 * time.Millisecond,
 			gracefulStopTimeout: 2 * time.Second,
 			healthProbe: func(context.Context, client.Target) (string, error) {
-				n := probes.Add(1)
-				if n == 1 || n >= 4 {
+				raw, _ := os.ReadFile(pidsFile)
+				pidLines := 0
+				for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+					if strings.TrimSpace(l) != "" {
+						pidLines++
+					}
+				}
+				if pidLines == 0 {
+					return "", errors.New("child starting")
+				}
+				if pidLines >= 2 {
+					return "agent healthy (test)", nil
+				}
+				if probes.Add(1) == 1 {
 					return "agent healthy (test)", nil
 				}
 				return "", errors.New("simulated hung browser")

@@ -585,7 +585,7 @@ func TestImportChromeSingleBatchDryRunAndArtifacts(t *testing.T) {
 	var imports []testserver.Request
 	var tokenCreated []string
 
-	socket := testserver.Start(t, runtimeDir, "imp00001", "impprof", func(r testserver.Request) (any, *protocol.Error) {
+	socket := testserver.Start(t, runtimeDir, "imp00001", "agentd", func(r testserver.Request) (any, *protocol.Error) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch r.Method {
@@ -1228,6 +1228,8 @@ func TestOnboardSingleAndAllWithCreateToken(t *testing.T) {
 	t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", "")
 
 	// 1. Single brand stdout uniform MCP config (no RPC needed when --create-token is false).
+	sockDir := filepath.Join(t.TempDir(), "sc-socks")
+	tokFile := filepath.Join(t.TempDir(), "dealpanic.token")
 	var out, errOut bytes.Buffer
 	code := Run(context.Background(), []string{
 		"--json",
@@ -1235,8 +1237,8 @@ func TestOnboardSingleAndAllWithCreateToken(t *testing.T) {
 		"--brand", "dealpanic",
 		"--toolset", "core",
 		"--instance", "agentd",
-		"--socket-dir", "/tmp/sc-socks",
-		"--token-file", "/tmp/tokens/dealpanic.token",
+		"--socket-dir", sockDir,
+		"--token-file", tokFile,
 	}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("brand onboard single exit=%d stderr=%q", code, errOut.String())
@@ -1257,11 +1259,11 @@ func TestOnboardSingleAndAllWithCreateToken(t *testing.T) {
 	if sc.Command != "stratacat-agent" {
 		t.Fatalf("command = %q, want stratacat-agent", sc.Command)
 	}
-	wantArgs := []string{"mcp", "--toolset", "core", "--brand", "dealpanic", "--instance", "agentd", "--socket-dir", "/tmp/sc-socks"}
+	wantArgs := []string{"mcp", "--toolset", "core", "--brand", "dealpanic", "--instance", "agentd", "--socket-dir", sockDir}
 	if !reflect.DeepEqual(sc.Args, wantArgs) {
 		t.Fatalf("args = %v, want %v", sc.Args, wantArgs)
 	}
-	if sc.Env["STRATACAT_CLIENT_TOKEN_FILE"] != "/tmp/tokens/dealpanic.token" {
+	if sc.Env["STRATACAT_CLIENT_TOKEN_FILE"] != tokFile {
 		t.Fatalf("env = %v", sc.Env)
 	}
 
