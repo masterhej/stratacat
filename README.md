@@ -13,7 +13,7 @@
   <a href="https://github.com/masterhej/stratacat/releases"><img src="https://img.shields.io/github/downloads/masterhej/stratacat/total?label=Total%20Downloads" alt="Total downloads"></a>
   <a href="https://github.com/masterhej/stratacat/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-8b5cf6" alt="License MPL-2.0"></a>
   <a href="https://github.com/masterhej/stratacat/blob/main/upstream.lock"><img src="https://img.shields.io/badge/base-Firefox%20ESR%20153.9.0-ff7139" alt="Base Firefox ESR 153.9.0"></a>
-  <a href="#install"><img src="https://img.shields.io/static/v1?label=platforms&amp;message=Linux%20.deb%20%2F%20Arch%20%2F%20Alpine%20.apk%20%7C%20macOS%20.dmg%20%7C%20Windows%20.zip&amp;color=06b6d4" alt="Platforms: Linux deb, Arch, Alpine apk, macOS dmg, Windows zip"></a>
+  <a href="#install"><img src="https://img.shields.io/static/v1?label=platforms&amp;message=Linux%20.deb%20%2F%20Arch%20%7C%20macOS%20.dmg%20%7C%20Windows%20.zip&amp;color=06b6d4" alt="Platforms: Linux deb, Arch, macOS dmg, Windows zip"></a>
 </p>
 
 <p align="center">
@@ -215,12 +215,9 @@ curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/strata
 sudo pacman -U ./stratacat-1.6.0-1-x86_64.pkg.tar.zst
 ```
 
-### Alpine Linux x86-64 (`musl` `.apk`)
+### Alpine Linux x86-64 (`musl`, build from source)
 
-```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-r0.apk
-sudo apk add --allow-untrusted ./stratacat-1.6.0-r0.apk
-```
+Prebuilt Alpine `.apk` packages are no longer published in GitHub Releases. Alpine users can build and package locally from source using [`packaging/alpine/APKBUILD`](packaging/alpine/APKBUILD) and `./scripts/package-alpine.sh` (see [Build from Source](#build-from-source)).
 
 ### macOS Apple Silicon (`.dmg`)
 
