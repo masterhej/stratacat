@@ -59,6 +59,7 @@ type HealthStatus struct {
 	OK                bool   `json:"ok"`
 	Version           string `json:"version"`
 	BrowserVersion    string `json:"browser_version"`
+	ProtocolVersion   string `json:"protocol_version,omitempty"`
 	Sessions          int    `json:"sessions"`
 	Tabs              int    `json:"tabs"`
 	LastError         string `json:"last_error"`
@@ -114,6 +115,15 @@ func ProbeHealth(ctx context.Context, target Target) (HealthStatus, error) {
 	var health HealthStatus
 	if err := c.Call(ctx, "agent.health", map[string]any{}, &health); err != nil {
 		return HealthStatus{}, err
+	}
+	if health.BrowserVersion == "" && d.VersionString != "" {
+		health.BrowserVersion = d.VersionString
+	}
+	if health.ProtocolVersion == "" && d.ProtocolVersion != "" {
+		health.ProtocolVersion = d.ProtocolVersion
+	}
+	if health.Version == "" && d.VersionString != "" {
+		health.Version = d.VersionString
 	}
 	return health, nil
 }

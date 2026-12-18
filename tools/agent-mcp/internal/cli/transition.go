@@ -299,15 +299,33 @@ func fetchAllBrandSlugs(ctx context.Context, conn *client.Client) ([]string, err
 		if archived, _ := b["archived"].(bool); archived {
 			continue
 		}
+		rawSlug, _ := b["slug"].(string)
+		rawName, _ := b["name"].(string)
+		rawUUID, _ := b["uuid"].(string)
+		rawSlug = strings.TrimSpace(rawSlug)
+		rawName = strings.TrimSpace(rawName)
+		rawUUID = strings.TrimSpace(rawUUID)
+
 		var slug string
-		for _, key := range []string{"slug", "name", "uuid"} {
-			if s, ok := b[key].(string); ok && s != "" {
-				var err error
-				slug, err = validateArtifactSlug(s)
+		var err error
+		if rawSlug != "" && (rawUUID == "" || !strings.EqualFold(rawSlug, rawUUID)) {
+			slug, err = validateArtifactSlug(rawSlug)
+			if err != nil {
+				return nil, err
+			}
+		} else if rawName != "" {
+			derived := normalizeBrandSlug(rawName, "")
+			if derived != "" {
+				slug, err = validateArtifactSlug(derived)
 				if err != nil {
 					return nil, err
 				}
-				break
+			}
+		}
+		if slug == "" && rawUUID != "" {
+			slug, err = validateArtifactSlug(rawUUID)
+			if err != nil {
+				return nil, err
 			}
 		}
 		if slug == "" {
@@ -320,6 +338,26 @@ func fetchAllBrandSlugs(ctx context.Context, conn *client.Client) ([]string, err
 		}
 	}
 	return out, nil
+}
+
+func resolveSessionOrManagementToken(o options, seenTokens *[]string) (string, error) {
+	if o.explicitToken && o.session.Token != "" {
+		return o.session.Token, nil
+	}
+	if strings.TrimSpace(o.target.ClientToken) != "" ||
+		strings.TrimSpace(os.Getenv("STRATACAT_CLIENT_TOKEN_FILE")) != "" ||
+		strings.TrimSpace(os.Getenv("STRATACAT_CLIENT_TOKEN")) != "" {
+		return "", nil
+	}
+	if os.Getenv("STRATACAT_MANAGEMENT_TOKEN") != "" || os.Getenv("STRATACAT_MANAGEMENT_TOKEN_FILE") != "" {
+		mgmtTok, err := resolveManagementToken(o)
+		if err != nil {
+			return "", err
+		}
+		appendSeenToken(seenTokens, nil, mgmtTok)
+		return mgmtTok, nil
+	}
+	return "", nil
 }
 
 func createClientTokenOnConn(ctx context.Context, conn *client.Client, clientName string, brands, scopes []string) (map[string]any, string, error) {
@@ -1157,9 +1195,9 @@ func runBrandCheckSessions(ctx context.Context, args []string, o options, out io
 		}
 	}
 
-	connectToken := ""
-	if o.explicitToken && o.session.Token != "" {
-		connectToken = o.session.Token
+	connectToken, err := resolveSessionOrManagementToken(o, seenTokens)
+	if err != nil {
+		return err
 	}
 
 	selectedBrands := make([]string, 0)
@@ -1845,9 +1883,9 @@ func runBrandLoginSprint(ctx context.Context, args []string, o options, out io.W
 		return invalidParamsError(errors.New("brand login-sprint requires --report, --target <brand>=<url>, or --brand with --url"))
 	}
 
-	connectToken := ""
-	if o.explicitToken && o.session.Token != "" {
-		connectToken = o.session.Token
+	connectToken, err := resolveSessionOrManagementToken(o, seenTokens)
+	if err != nil {
+		return err
 	}
 
 	results := make([]loginSprintItemResult, 0, len(items))
@@ -2148,8 +2186,12 @@ func runBrandOnboard(ctx context.Context, args []string, o options, out io.Write
 			}
 			appendSeenToken(seenTokens, nil, mgmtTok)
 			connectTok = mgmtTok
-		} else if o.explicitToken && o.session.Token != "" {
-			connectTok = o.session.Token
+		} else {
+			tok, err := resolveSessionOrManagementToken(o, seenTokens)
+			if err != nil {
+				return err
+			}
+			connectTok = tok
 		}
 		c, err := client.Connect(ctx, o.target, connectTok)
 		if err != nil {

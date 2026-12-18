@@ -59,7 +59,7 @@ Managing client accounts, separate brands, work vs. personal logins, dev/staging
 
 Focused on multi-identity workspaces, brand-partitioned passwords, per-identity network routing, background agent automation, and the privacy/isolation stack where Stratacat goes beyond stock Firefox and mainstream forks *(competitor feature status checked against official documentation in December 2026; **❌ No** indicates no equivalent built-in feature documented)*:
 
-| Capability | Stratacat 1.6.0 | LibreWolf | Floorp | Waterfox | Firefox |
+| Capability | Stratacat 1.6.1 | LibreWolf | Floorp | Waterfox | Firefox |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | **Multiple identities &amp; brands in one window** *(isolated sign-ins, cookies/storage, per-brand bookmark folders &amp; toolbars, downloads, file-picker roots, studio chrome tinting, slim rail + Single Profile Mode)* | **✅ Built-in** | ⚠️ Separate OS profiles only | ⚠️ Workspaces + optional containers *(no per-workspace file roots/tinting)* | ⚠️ Separate OS profiles or basic containers | ⚠️ Separate OS profiles or basic containers |
 | **Brand-partitioned native Password Manager** *(Firefox NSS `logins.json`/`key4.db` strictly isolated per brand in `about:logins` &amp; autofill, optional Primary Password, automatic purge on brand delete, opt-in blind agent fill)* | **✅ Built-in** | ❌ No *(shared per OS profile)* | ❌ No *(shared across workspaces)* | ❌ No *(shared per OS profile)* | ❌ No *(shared across containers)* |
@@ -180,7 +180,7 @@ flowchart LR
 
 ## Install
 
-Download verified **Stratacat v1.6.0** release packages and `SHA256SUMS` from the [Stratacat v1.6.0 release](https://github.com/masterhej/stratacat/releases/tag/v1.6.0).
+Download verified **Stratacat v1.6.1** release packages and `SHA256SUMS` from the [Stratacat v1.6.1 release](https://github.com/masterhej/stratacat/releases/tag/v1.6.1).
 
 ### Debian / Ubuntu (APT repository or `.deb`)
 
@@ -202,8 +202,8 @@ sudo apt-get update && sudo apt-get install -y stratacat
 Or install the `.deb` directly:
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat_1.6.0_amd64.deb
-sudo apt install ./stratacat_1.6.0_amd64.deb
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.1/stratacat_1.6.1_amd64.deb
+sudo apt install ./stratacat_1.6.1_amd64.deb
 ```
 
 ### Arch Linux (`.pkg.tar.zst`)
@@ -211,8 +211,8 @@ sudo apt install ./stratacat_1.6.0_amd64.deb
 Install the prebuilt x86-64 package directly from the release, or build locally from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD):
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-1-x86_64.pkg.tar.zst
-sudo pacman -U ./stratacat-1.6.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.1/stratacat-1.6.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./stratacat-1.6.1-1-x86_64.pkg.tar.zst
 ```
 
 ### Alpine Linux x86-64 (`musl`, build from source)
@@ -222,20 +222,20 @@ Prebuilt Alpine `.apk` packages are no longer published in GitHub Releases. Alpi
 ### macOS Apple Silicon (`.dmg`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-macos-arm64.dmg
-open stratacat-1.6.0-macos-arm64.dmg
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.1/stratacat-1.6.1-macos-arm64.dmg
+open stratacat-1.6.1-macos-arm64.dmg
 ```
 
 ### Windows x86-64 (`.zip`)
 
-Download [`stratacat-1.6.0-windows-x86_64.zip`](https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-windows-x86_64.zip), verify its SHA-256 digest against `SHA256SUMS`, extract, and launch `stratacat.exe`.
+Download [`stratacat-1.6.1-windows-x86_64.zip`](https://github.com/masterhej/stratacat/releases/download/v1.6.1/stratacat-1.6.1-windows-x86_64.zip), verify its SHA-256 digest against `SHA256SUMS`, extract, and launch `stratacat.exe`.
 
 ### Portable Linux x86-64 (`.tar.xz`)
 
 ```bash
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-linux-x86_64.tar.xz
-curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.0/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing && tar -xJf stratacat-1.6.0-linux-x86_64.tar.xz
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.1/stratacat-1.6.1-linux-x86_64.tar.xz
+curl -fLO https://github.com/masterhej/stratacat/releases/download/v1.6.1/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing && tar -xJf stratacat-1.6.1-linux-x86_64.tar.xz
 ./stratacat/stratacat
 ```
 

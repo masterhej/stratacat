@@ -692,25 +692,30 @@ async function readChromeHistory(historyDbPath, { sqlite, filterOpts, warnings }
   let conn = null;
   try {
     conn = await openSqliteReadOnly(sqlite, historyDbPath);
+    const historyParams = {
+      httpPrefix: "http://%",
+      httpsPrefix: "https://%",
+      limit: MAX_HISTORY_VISITS,
+    };
     let rows;
     try {
       rows = await conn.execute(
         `SELECT u.url AS url, u.title AS title, COALESCE(v.visit_time, u.last_visit_time) AS visit_time
          FROM urls u
          LEFT JOIN visits v ON v.url = u.id
-         WHERE u.url LIKE 'http://%' OR u.url LIKE 'https://%'
+         WHERE u.url LIKE :httpPrefix OR u.url LIKE :httpsPrefix
          ORDER BY visit_time DESC
          LIMIT :limit`,
-        { limit: MAX_HISTORY_VISITS },
+        historyParams,
       );
     } catch {
       rows = await conn.execute(
         `SELECT url, title, last_visit_time AS visit_time
          FROM urls
-         WHERE url LIKE 'http://%' OR url LIKE 'https://%'
+         WHERE url LIKE :httpPrefix OR url LIKE :httpsPrefix
          ORDER BY last_visit_time DESC
          LIMIT :limit`,
-        { limit: MAX_HISTORY_VISITS },
+        historyParams,
       );
     }
     for (const row of rows ?? []) {

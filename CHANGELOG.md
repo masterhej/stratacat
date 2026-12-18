@@ -12,6 +12,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-18
+
+### Fixed
+- **Management-token authentication for `brand check-sessions`, `brand login-sprint`, and `brand onboard --all` under `--require-client-tokens`:** Resolved `STRATACAT_MANAGEMENT_TOKEN` / `STRATACAT_MANAGEMENT_TOKEN_FILE` automatically when no explicit `--token` or `STRATACAT_CLIENT_TOKEN[_FILE]` is provided, so fleet session audits and onboarding work out of the box with a management token under strict client-token enforcement while keeping token scrubbing and `0600` report permissions intact.
+- **Canonical human brand slugs in `brands.list` and `brand onboard --all`:** Derived human-readable brand slugs (`normalizedBrandSlug(brand.name)`) in `BrandAgentSessionService.listAgentBrands` and `findBrand` whenever a brand stores a UUID placeholder in `slug` (matching `BrandAgentAdmin` and `BrandCatalog`), with matching fallback normalization in `stratacat-agent` so `brand onboard --all --out-dir` writes `<slug>.mcp.json` and `<slug>.token` instead of `<uuid>.*`.
+- **Chrome `History` SQLite query binding in `brand import-chrome`:** Replaced unparameterized `LIKE 'http://%'` literals in `BrandChromeImporter.readChromeHistory` with bound `:httpPrefix` / `:httpsPrefix` parameters required by Firefox's `Sqlite.sys.mjs`, eliminating the `"Please enter a LIKE clause with bindings"` warning and cleanly importing Chrome history visits without modifying source profiles.
+- **Pre-auth `health` and `status` version reporting under `--require-client-tokens`:** Returned public `version`, `browser_version`, and `protocol_version` fields alongside `ok: true` in pre-auth `agent.health` responses (while keeping all session, tab, memory, and error telemetry gated behind authentication), and preferred `health.version` in `stratacat-agent daemon` / `watchdog` probes so `health` and `status` report the installed Stratacat version instead of `""` / `unknown-version`.
+- **Automatic APT repository publishing on GitHub Releases:** Added a `release: [published]` trigger (filtered to non-draft, non-prerelease releases with asset download retry) to `.github/workflows/apt-repo.yml` so the signed APT repository at `https://masterhej.github.io/stratacat/` updates automatically on every release.
+
 ## [1.6.0] - 2026-12-18
 
 ### Added

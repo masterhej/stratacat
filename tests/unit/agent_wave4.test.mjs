@@ -419,7 +419,7 @@ test("BrandAgentServer enforces #16 bootstrap isolation, strips session_token, a
     },
     AGENT_CAPABILITIES,
     AGENT_PROTOCOL_VERSION,
-    AGENT_SERVER_VERSION: "1.6.0",
+    AGENT_SERVER_VERSION: "1.6.1",
     METHOD_META,
     NdjsonFramer,
     computeAgentSocketLayout,
@@ -486,10 +486,19 @@ test("BrandAgentServer enforces #16 bootstrap isolation, strips session_token, a
     return conn;
   };
 
-  // 1. Pre-auth agent.health returns minimal { ok: true }, and pre-auth session_token does NOT leak oracle (#4).
+  // 1. Pre-auth agent.health returns minimal liveness + public version fields (never runtime telemetry), and pre-auth session_token does NOT leak oracle (#4).
   const conn = makeConn();
   const preHealth = await conn._dispatchAuthenticated({ id: 1, method: "agent.health", params: {} });
-  assert.deepEqual(JSON.parse(JSON.stringify(preHealth)), { ok: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(preHealth)), {
+    ok: true,
+    version: "1.6.1",
+    browser_version: "148.0",
+    protocol_version: AGENT_PROTOCOL_VERSION,
+  });
+  assert.equal("sessions" in preHealth, false);
+  assert.equal("tabs" in preHealth, false);
+  assert.equal("memory_bytes" in preHealth, false);
+  assert.equal("last_error" in preHealth, false);
   await assert.rejects(
     () => conn._dispatchAuthenticated({
       id: 11,

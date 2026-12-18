@@ -303,7 +303,7 @@ func TestCLIHealthProbeSucceedsWithoutClientToken(t *testing.T) {
 	socket := testserver.Start(t, runtimeDir, "ac1c1003", "aclhealth", func(r testserver.Request) (any, *protocol.Error) {
 		switch r.Method {
 		case "agent.health":
-			return map[string]any{"ok": true, "version": "1.6.0", "browser_version": "153.0"}, nil
+			return map[string]any{"ok": true, "version": "1.6.1", "browser_version": "153.0"}, nil
 		}
 		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
 	})
@@ -327,11 +327,21 @@ func TestCLIHealthProbeSucceedsWithoutClientToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var out, errOut bytes.Buffer
-	if code := Run(context.Background(), []string{"--socket", socket, "--json", "health"}, strings.NewReader(""), &out, &errOut); code != 0 {
-		t.Fatalf("expected pre-auth health probe to succeed under require_client_tokens=true, exit=%d stderr=%s", code, errOut.String())
-	}
-	if !strings.Contains(out.String(), `"ok": true`) && !strings.Contains(out.String(), `"ok":true`) {
-		t.Fatalf("unexpected health output: %s", out.String())
+	for _, cmd := range []string{"health", "status"} {
+		var out, errOut bytes.Buffer
+		if code := Run(context.Background(), []string{"--socket", socket, "--json", cmd}, strings.NewReader(""), &out, &errOut); code != 0 {
+			t.Fatalf("expected pre-auth %s probe to succeed under require_client_tokens=true, exit=%d stderr=%s", cmd, code, errOut.String())
+		}
+		var doc struct {
+			OK             bool   `json:"ok"`
+			Version        string `json:"version"`
+			BrowserVersion string `json:"browser_version"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid %s JSON %q: %v", cmd, out.String(), err)
+		}
+		if !doc.OK || doc.Version != "1.6.1" || doc.BrowserVersion != "153.0" {
+			t.Fatalf("unexpected %s output: %+v (raw=%s)", cmd, doc, out.String())
+		}
 	}
 }

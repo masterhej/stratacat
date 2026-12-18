@@ -1681,10 +1681,18 @@ test("BrandAgentServer: MAX_CLIENTS=128, backlog=64, and --agent-require-client-
           return Array.from(BrandAgentServer._clients).at(-1);
         };
 
-        // Pre-auth minimal agent.health still works in strict mode.
+        // Pre-auth minimal agent.health still works in strict mode and exposes public version fields without runtime telemetry.
         const healthConn = spawnConn();
         const healthRes = await healthConn._dispatchAuthenticated({ method: "agent.health", params: {} });
-        assert.deepEqual(healthRes, { ok: true });
+        assert.equal(healthRes.ok, true);
+        assert.equal(typeof healthRes.version, "string");
+        assert.ok(healthRes.version.length > 0);
+        assert.equal(typeof healthRes.browser_version, "string");
+        assert.ok(healthRes.browser_version.length > 0);
+        assert.equal(typeof healthRes.protocol_version, "string");
+        assert.ok(healthRes.protocol_version.length > 0);
+        assert.equal("sessions" in healthRes, false);
+        assert.equal("tabs" in healthRes, false);
         healthConn.close();
 
         // Wildcard bootstrap authToken is REJECTED in strict mode.

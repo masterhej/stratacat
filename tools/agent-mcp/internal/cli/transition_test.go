@@ -1492,3 +1492,165 @@ func TestLoginSprintIncompleteHandoffsAndObservationError(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckSessionsWithManagementTokenOnlyUnderRequireClientTokens(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sidecar require_client_tokens test")
+	}
+	runtimeDir := testserver.Runtime(t)
+	const mgmtTok = "mgmt-check-sessions-secret-token-xyz"
+	mgmtFile := filepath.Join(t.TempDir(), "mgmt.token")
+	if err := os.WriteFile(mgmtFile, []byte(mgmtTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", "")
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", mgmtFile)
+	t.Setenv("STRATACAT_CLIENT_TOKEN", "")
+	t.Setenv("STRATACAT_CLIENT_TOKEN_FILE", "")
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
+
+	var mu sync.Mutex
+	tabURLs := map[string]string{}
+	seq := 0
+	socket := testserver.Start(t, runtimeDir, "chkmgt01", "chkmgt", func(r testserver.Request) (any, *protocol.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case "auth":
+			if r.String("token") != mgmtTok {
+				return nil, &protocol.Error{Code: -32001, Message: "bad token"}
+			}
+			return map[string]any{"ok": true, "scope": "management"}, nil
+		case "session.start":
+			seq++
+			sid := fmt.Sprintf("s-%d", seq)
+			return map[string]any{"session_id": sid, "session_token": "st-" + sid}, nil
+		case "tab.open":
+			seq++
+			tid := fmt.Sprintf("t-%d", seq)
+			tabURLs[tid] = r.String("url")
+			return map[string]any{"tab_id": tid, "url": r.String("url"), "outcome": "ok", "http_status": 200}, nil
+		case "page.observe":
+			u := tabURLs[r.String("tab_id")]
+			switch {
+			case strings.HasSuffix(u, "/login"):
+				return map[string]any{"url": u, "title": "Sign In", "text": "Sign in to continue"}, nil
+			case strings.HasSuffix(u, "/captcha"):
+				return map[string]any{"url": u, "title": "Just a moment...", "text": "Verify you are human"}, nil
+			default:
+				return map[string]any{"url": u, "title": "Dashboard", "text": "Welcome back"}, nil
+			}
+		case "tab.close", "session.stop":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	metaPath := strings.TrimSuffix(socket, ".sock") + ".json"
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["require_client_tokens"] = true
+	doc["management_enabled"] = true
+	delete(doc, "auth_token")
+	enc, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, enc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reportPath := filepath.Join(t.TempDir(), "audit.json")
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{
+		"--socket", socket, "--json",
+		"brand", "check-sessions",
+		"--brands", "cyberbrand,dealpanic",
+		"--site", "ok=http://127.0.0.1:18765/ok",
+		"--site", "loginwall=http://127.0.0.1:18765/login",
+		"--site", "cap=http://127.0.0.1:18765/captcha",
+		"--concurrency", "2",
+		"--out-report", reportPath,
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("check-sessions with management token failed: exit=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
+	}
+	if strings.Contains(out.String(), mgmtTok) || strings.Contains(errOut.String(), mgmtTok) {
+		t.Fatal("management token leaked in output")
+	}
+	var rep sessionCheckReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("invalid report JSON: %v (%s)", err, out.String())
+	}
+	if rep.Totals.Total != 6 || rep.Totals.Pass != 2 || rep.Totals.NeedsLogin != 2 || rep.Totals.Captcha != 2 || rep.Totals.Error != 0 {
+		t.Fatalf("unexpected totals: %+v", rep.Totals)
+	}
+	st, err := os.Stat(reportPath)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("report file stat = (%v, %v), want 0600", st, err)
+	}
+}
+
+func TestOnboardAllDerivesHumanSlugWhenBrandsListReturnsUUIDPlaceholder(t *testing.T) {
+	runtimeDir := testserver.Runtime(t)
+	const mgmtTok = "mgmt-onboard-uuid-slug-secret"
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN", mgmtTok)
+	t.Setenv("STRATACAT_MANAGEMENT_TOKEN_FILE", "")
+	t.Setenv("STRATACAT_CLIENT_TOKEN", "")
+	t.Setenv("STRATACAT_CLIENT_TOKEN_FILE", "")
+
+	socket := testserver.Start(t, runtimeDir, "onbuuid1", "onbuuid", func(r testserver.Request) (any, *protocol.Error) {
+		switch r.Method {
+		case "auth":
+			if r.String("token") != mgmtTok {
+				return nil, &protocol.Error{Code: -32001, Message: "bad token"}
+			}
+			return map[string]bool{"ok": true}, nil
+		case "brands.list":
+			return map[string]any{
+				"brands": []map[string]any{
+					{"uuid": "a0997c4a-d06c-4d44-b83c-cc0e7004ba20", "slug": "a0997c4a-d06c-4d44-b83c-cc0e7004ba20", "name": "Privacy Bro"},
+					{"uuid": "b1111111-2222-3333-4444-555555555555", "slug": "b1111111-2222-3333-4444-555555555555", "name": "CyberBrand"},
+				},
+			}, nil
+		case "client.token.create":
+			c := r.String("client")
+			return map[string]any{"ok": true, "client": c, "token": "sc_tok_" + c + "_secret", "brands": []string{c}, "scopes": []string{"session"}}, nil
+		}
+		return nil, &protocol.Error{Code: -32601, Message: "unexpected " + r.Method}
+	})
+
+	tokDir := filepath.Join(t.TempDir(), "tokens")
+	outDir := filepath.Join(t.TempDir(), "configs")
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{
+		"--socket", socket, "--json",
+		"brand", "onboard", "--all",
+		"--toolset", "browse", "--create-token",
+		"--tokens-dir", tokDir, "--out-dir", outDir,
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("brand onboard --all failed: exit=%d stderr=%s", code, errOut.String())
+	}
+	for _, slug := range []string{"privacy-bro", "cyberbrand"} {
+		tokPath := filepath.Join(tokDir, slug+".token")
+		cfgPath := filepath.Join(outDir, slug+".mcp.json")
+		if _, err := os.Stat(tokPath); err != nil {
+			t.Fatalf("expected slug-named token %s: %v", tokPath, err)
+		}
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("expected slug-named config %s: %v", cfgPath, err)
+		}
+		if !strings.Contains(string(cfgBytes), slug+".token") {
+			t.Fatalf("config %s did not reference %s.token: %s", cfgPath, slug, string(cfgBytes))
+		}
+	}
+}

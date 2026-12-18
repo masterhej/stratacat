@@ -1,6 +1,8 @@
 name: Publish APT Repository
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -19,6 +21,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,13 +36,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
         run: |
           mkdir -p debs
-          if [ -n "$INPUT_TAG" ]; then
-            gh release download "$INPUT_TAG" --repo "${{ github.repository }}" --pattern 'stratacat_*.deb' --dir debs
-          else
-            gh release download --repo "${{ github.repository }}" --pattern 'stratacat_*.deb' --dir debs
-          fi
+          TARGET_TAG="${INPUT_TAG:-$EVENT_TAG}"
+          for attempt in $(seq 1 12); do
+            rm -f debs/*.deb
+            if [ -n "$TARGET_TAG" ]; then
+              if gh release download "$TARGET_TAG" --repo "${{ github.repository }}" --pattern 'stratacat_*.deb' --dir debs; then
+                break
+              fi
+            else
+              if gh release download --repo "${{ github.repository }}" --pattern 'stratacat_*.deb' --dir debs; then
+                break
+              fi
+            fi
+            if [ "$attempt" -eq 12 ]; then
+              echo "Failed to download stratacat_*.deb after 12 attempts" >&2
+              exit 1
+            fi
+            sleep 15
+          done
           ls -lh debs/
 
       - name: Import APT signing key and generate repository

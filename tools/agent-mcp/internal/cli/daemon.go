@@ -487,9 +487,9 @@ func probeDaemonHealth(ctx context.Context, target client.Target, requireClientT
 		}
 		return "", errors.New("agent.health reports not ok")
 	}
-	version := health.BrowserVersion
+	version := health.Version
 	if version == "" {
-		version = health.Version
+		version = health.BrowserVersion
 	}
 	if version == "" {
 		version = "unknown-version"

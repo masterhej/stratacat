@@ -642,7 +642,12 @@ class AgentClientConnection {
 
     if (method === "agent.health") {
       if (decision.minimalHealth) {
-        return { ok: true };
+        return {
+          ok: true,
+          version: AGENT_SERVER_VERSION,
+          browser_version: String(Services.appinfo?.version || AGENT_SERVER_VERSION),
+          protocol_version: AGENT_PROTOCOL_VERSION,
+        };
       }
       return this.server.getHealthInfo();
     }

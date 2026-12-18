@@ -174,8 +174,9 @@ test("REAL ChromeProfileCodec.mjs + REAL BrandChromeImporter.sys.mjs end-to-end 
   fs.mkdirSync(stagingTemp, { recursive: true, mode: 0o700 });
 
   try {
-    // Seed placeholder SQLite file (read via mock Sqlite returning real v10+v24 encrypted blobs)
+    // Seed placeholder SQLite files (read via mock Sqlite enforcing Mozilla LIKE binding rules)
     fs.writeFileSync(path.join(netDir, "Cookies"), "SQLite format 3\0");
+    fs.writeFileSync(path.join(defaultDir, "History"), "SQLite format 3\0");
     // Seed REAL LevelDB WAL with UTF-8 Local Storage entries (first-party + tracker + partitioned)
     const lsWal = buildLevelDbWal([
       {
@@ -210,6 +211,7 @@ test("REAL ChromeProfileCodec.mjs + REAL BrandChromeImporter.sys.mjs end-to-end 
 
     const beforeSnapshot = JSON.stringify({
       cookies: fs.readFileSync(path.join(netDir, "Cookies"), "hex"),
+      history: fs.readFileSync(path.join(defaultDir, "History"), "hex"),
       wal: fs.readFileSync(path.join(lsDir, "000003.log"), "hex"),
       bookmarks: fs.readFileSync(path.join(defaultDir, "Bookmarks"), "utf8"),
     });
@@ -220,6 +222,7 @@ test("REAL ChromeProfileCodec.mjs + REAL BrandChromeImporter.sys.mjs end-to-end 
     const writtenCookies = [];
     const writtenLocalStorage = {};
     const writtenBookmarks = [];
+    const writtenHistory = [];
     let createdBrand = null;
 
     const ioUtils = createNodeIOUtils(stagingTemp);
@@ -274,7 +277,11 @@ test("REAL ChromeProfileCodec.mjs + REAL BrandChromeImporter.sys.mjs end-to-end 
         BrandBookmarks: { async ensureBrandFolder() { return "folder-guid-1"; } },
       },
       "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs": {
-        BrandActivityStore: { async recordCommittedNavigation() {} },
+        BrandActivityStore: {
+          async recordCommittedNavigation(entry) {
+            writtenHistory.push(entry);
+          },
+        },
       },
       "resource:///modules/brandbrowser/BrandLoginScope.sys.mjs": {
         BrandLoginScope: { stampLoginForBrand() { return null; } },
@@ -291,9 +298,34 @@ test("REAL ChromeProfileCodec.mjs + REAL BrandChromeImporter.sys.mjs end-to-end 
             assert.equal(readOnly, true);
             assert.equal(dbPath.startsWith(stagingTemp), true, "SQLite must read only from staging copy, never source Chrome dir");
             return {
-              async execute(sql) {
+              async execute(sql, params = null) {
+                // Enforce Mozilla Sqlite.sys.mjs likeSqlRegex = /\bLIKE\b\s(?![@:?])/i
+                if (/\bLIKE\b\s(?![@:?])/i.test(sql)) {
+                  throw new Error("Please enter a LIKE clause with bindings");
+                }
                 if (sql.includes("FROM meta")) {
                   return [{ getResultByName: () => "24" }];
+                }
+                if (sql.includes("FROM urls")) {
+                  assert.equal(params?.httpPrefix, "http://%");
+                  assert.equal(params?.httpsPrefix, "https://%");
+                  const nowMicros = (Math.floor(Date.now() / 1000) + 11644473600) * 1e6;
+                  return [
+                    {
+                      getResultByName: col => ({
+                        url: "https://app.example.com/dashboard",
+                        title: "App Dashboard",
+                        visit_time: nowMicros,
+                      })[col],
+                    },
+                    {
+                      getResultByName: col => ({
+                        url: "https://doubleclick.net/ad",
+                        title: "Tracker",
+                        visit_time: nowMicros,
+                      })[col],
+                    },
+                  ];
                 }
                 if (sql.includes("FROM cookies")) {
                   const futureMicros = (Math.floor(Date.now() / 1000) + 86400 + 11644473600) * 1e6;
@@ -374,11 +406,12 @@ test("REAL ChromeProfileCodec.mjs + REAL BrandChromeImporter.sys.mjs end-to-end 
       source_path: chromeRoot,
       brand_name: "dealpanic",
       skip_trackers: true,
-      import_history: false,
+      import_history: true,
       import_logins: false,
     });
 
     assert.equal(summary.ok, true);
+    assert.deepStrictEqual([...summary.warnings], [], "Chrome History import must emit zero LIKE clause warnings");
     assert.equal(summary.brand.name, "dealpanic");
     assert.equal(summary.brand.created, true);
     assert.equal(writtenCookies.length, 1, "tracker cookie filtered out, v10+v24 app cookie decrypted");
@@ -389,10 +422,13 @@ test("REAL ChromeProfileCodec.mjs + REAL BrandChromeImporter.sys.mjs end-to-end 
     });
     assert.equal(writtenBookmarks.length, 1);
     assert.equal(writtenBookmarks[0].url, "https://app.example.com/home");
+    assert.equal(writtenHistory.length, 1, "non-tracker Chrome History entry imported cleanly");
+    assert.equal(writtenHistory[0].url, "https://app.example.com/dashboard");
 
     // Verify source Chrome directory is 100% untouched and staging temp is cleaned up!
     const afterSnapshot = JSON.stringify({
       cookies: fs.readFileSync(path.join(netDir, "Cookies"), "hex"),
+      history: fs.readFileSync(path.join(defaultDir, "History"), "hex"),
       wal: fs.readFileSync(path.join(lsDir, "000003.log"), "hex"),
       bookmarks: fs.readFileSync(path.join(defaultDir, "Bookmarks"), "utf8"),
     });
@@ -401,4 +437,114 @@ test("REAL ChromeProfileCodec.mjs + REAL BrandChromeImporter.sys.mjs end-to-end 
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test("BrandAgentSessionService.listAgentBrands and findBrand derive human slugs instead of leaking UUID placeholders", async () => {
+  const { normalizedBrandSlug } = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentAdminLogic.mjs");
+  const { isBrandAllowedByAcl } = await import("../../overlay/browser/components/brandbrowser/core/BrandAgentAuthLogic.mjs");
+  const { BrandAgentLifecycle } = { BrandAgentLifecycle: await import("../../overlay/browser/components/brandbrowser/core/BrandAgentLifecycle.mjs") };
+  const brandA = {
+    uuid: "a0997c4a-d06c-4d44-b83c-cc0e7004ba20",
+    name: "Privacy Bro",
+    slug: "a0997c4a-d06c-4d44-b83c-cc0e7004ba20",
+    userContextId: 7,
+    agentAllowed: true,
+  };
+  const brandB = {
+    uuid: "b1111111-2222-3333-4444-555555555555",
+    name: "DealPanic",
+    slug: "b1111111-2222-3333-4444-555555555555",
+    userContextId: 8,
+    agentAllowed: true,
+  };
+  const brandC = {
+    uuid: "c2222222-3333-4444-5555-666666666666",
+    name: "Custom Display",
+    slug: "custom-explicit",
+    userContextId: 9,
+    agentAllowed: true,
+  };
+  const catalog = {
+    async init() {},
+    async listBrands() { return [brandA, brandB, brandC]; },
+    getCachedBrands() { return [brandA, brandB, brandC]; },
+  };
+  const emptyObj = {};
+  const { BrandAgentSessionService } = loadGeckoModule(
+    path.join(REPO, "overlay/browser/components/brandbrowser/agent/BrandAgentSessionService.sys.mjs"),
+    {
+      "resource://gre/modules/Timer.sys.mjs": { setTimeout, clearTimeout },
+      "resource:///modules/brandbrowser/agent/BrandAgentCommon.sys.mjs": {
+        KeyedWaiterQueue: class {},
+        agentError: (c, m) => Object.assign(new Error(m), { agentCode: c }),
+        constantTimeEqual: (a, b) => a === b,
+        effectiveTabUrl: () => "",
+        markAgentTabAttributes: () => {},
+        numberOrZero: v => Number(v) || 0,
+        randomHexToken: () => "tok",
+        sha256HexString: async () => "hex",
+        summarizeDialog: () => null,
+        tabJobOwnerId: () => "",
+        tabUserContextId: () => 0,
+        tabWindow: () => null,
+      },
+      "resource:///modules/brandbrowser/agent/BrandAgentStorageIO.sys.mjs": {
+        assertNotSymlink: async () => {},
+        sharedSerializedPathWriter: () => ({ write: async () => {} }),
+      },
+      "resource:///modules/brandbrowser/agent/BrandAgentRegistry.sys.mjs": { BrandAgentRegistry: class {} },
+      "resource:///modules/brandbrowser/agent/BrandAgentPolicyEnforcer.sys.mjs": {
+        BrandAgentPolicyEnforcer: class {},
+        validateRequestedOriginPatterns: () => [],
+      },
+      "resource:///modules/brandbrowser/agent/BrandAgentTabController.sys.mjs": { BrandAgentTabController: class {} },
+      "resource:///modules/brandbrowser/agent/BrandAgentDialogsAndAuth.sys.mjs": { BrandAgentDialogsAndAuth: class {} },
+      "resource:///modules/brandbrowser/agent/BrandAgentCookiePersistence.sys.mjs": { BrandAgentCookiePersistence: emptyObj },
+      "resource:///modules/brandbrowser/agent/BrandAgentHandoffService.sys.mjs": { BrandAgentHandoffService: class {} },
+      "resource:///modules/brandbrowser/agent/BrandAgentArtifactsAndMedia.sys.mjs": { BrandAgentArtifactsAndMedia: class {} },
+      "resource:///modules/brandbrowser/BrandCatalog.sys.mjs": { BrandCatalog: catalog },
+      "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs": { BrandAgentFileBroker: emptyObj },
+      "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs": {
+        ensureBrandRoots: async () => {},
+        resolveBrandDownloadRoot: () => "",
+        resolveBrandUploadRoot: () => "",
+      },
+      "resource:///modules/brandbrowser/core/BrandSchema.mjs": { MIN_USER_CONTEXT_ID: 6 },
+      "resource:///modules/brandbrowser/core/BrandAgentLifecycle.mjs": BrandAgentLifecycle.default ?? BrandAgentLifecycle,
+      "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs": { isBrandAllowedByAcl },
+      "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs": { normalizedBrandSlug },
+      "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs": { normalizeDialogPolicy: v => v },
+      "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs": {
+        normalizeAllowedOrigins: v => v ?? [],
+        parseOriginPattern: v => v,
+      },
+      "resource:///modules/brandbrowser/core/BrandAgentInputLogic.mjs": {
+        normalizeInputProfile: () => "instant",
+        normalizeSoftYieldMode: () => "hold",
+      },
+      "resource:///modules/brandbrowser/BrandTabUnloader.sys.mjs": {
+        BrandTabUnloader: { isCompactMemoryProfile: () => false },
+      },
+    },
+    {
+      Services: { prefs: { getIntPref: (_k, d) => d } },
+      ChromeUtils: { defineESModuleGetters() {} },
+    },
+  );
+
+  const service = Object.create(BrandAgentSessionService.prototype);
+  service.catalog = catalog;
+  service.registry = { sessionsForBrand: () => [] };
+  service._sharedTabsResolver = () => [];
+  service.statusForBrand = () => ({ agent: "idle" });
+
+  const listed = await service.listAgentBrands({});
+  assert.deepStrictEqual(
+    listed.brands.map(b => b.slug),
+    ["privacy-bro", "dealpanic", "custom-explicit"],
+  );
+  assert.equal(service.findBrand("privacy-bro")?.uuid, brandA.uuid);
+  assert.equal(service.findBrand("dealpanic")?.uuid, brandB.uuid);
+  assert.equal(service.findBrand("custom-explicit")?.uuid, brandC.uuid);
+  assert.equal(service.findBrand(brandA.uuid)?.uuid, brandA.uuid);
 });

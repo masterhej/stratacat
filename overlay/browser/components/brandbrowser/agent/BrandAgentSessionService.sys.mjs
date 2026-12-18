@@ -56,6 +56,9 @@ import {
   isBrandAllowedByAcl,
 } from "resource:///modules/brandbrowser/core/BrandAgentAuthLogic.mjs";
 import {
+  normalizedBrandSlug,
+} from "resource:///modules/brandbrowser/core/BrandAgentAdminLogic.mjs";
+import {
   normalizeDialogPolicy,
 } from "resource:///modules/brandbrowser/core/BrandAgentObservers.mjs";
 import {
@@ -281,8 +284,20 @@ export class BrandAgentSessionService {
     return (
       brands.find(brand => brand.uuid === text) ??
       brands.find(brand => String(brand.uuid ?? "").toLowerCase() === lower) ??
-      brands.find(brand => brand.slug === text) ??
+      brands.find(brand => {
+        const rawSlug = String(brand.slug ?? "").trim();
+        return Boolean(
+          rawSlug &&
+          rawSlug.toLowerCase() !== String(brand.uuid ?? "").trim().toLowerCase() &&
+          rawSlug.toLowerCase() === lower,
+        );
+      }) ??
       brands.find(brand => String(brand.name ?? "").toLowerCase() === lower) ??
+      brands.find(brand => {
+        const rawSlug = String(brand.slug ?? "").trim().toLowerCase();
+        const uuid = String(brand.uuid ?? "").trim().toLowerCase();
+        return (!rawSlug || rawSlug === uuid) && normalizedBrandSlug(brand.name) === lower;
+      }) ??
       null
     );
   }
@@ -392,6 +407,10 @@ export class BrandAgentSessionService {
         const permissions = brand.agentPermissions && typeof brand.agentPermissions === "object"
           ? { ...brand.agentPermissions }
           : {};
+        const rawSlug = typeof brand.slug === "string" ? brand.slug.trim() : "";
+        const uuid = String(brand.uuid ?? "").trim();
+        const explicitSlug = rawSlug && rawSlug.toLowerCase() !== uuid.toLowerCase() ? rawSlug : "";
+        const effectiveSlug = explicitSlug || normalizedBrandSlug(brand.name) || uuid;
         return {
           shared_tab_count: shared.length,
           shared_tabs: shared.map(tab => ({
@@ -400,7 +419,7 @@ export class BrandAgentSessionService {
           })),
           uuid: brand.uuid,
           name: brand.name,
-          slug: brand.slug ?? brand.uuid,
+          slug: effectiveSlug,
           accent: brand.accent ?? "",
           color: brand.accent ?? brand.color ?? "",
           icon: brand.icon ?? null,

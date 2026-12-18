@@ -31,7 +31,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
   const archDir = join(root, 'packaging/arch');
   const fields = {
     pkgdesc: ['Multi-profile privacy browser with per-profile fail-closed VPN and background AI agent'],
-    pkgver: ['1.6.0'],
+    pkgver: ['1.6.1'],
     pkgrel: ['1'],
     url: ['https://cyberfracture.com'],
     arch: ['x86_64'],
@@ -41,7 +41,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
     provides: ['stratacat'],
     conflicts: ['stratacat-bin'],
     options: ['!strip', '!debug'],
-    source: ['https://github.com/masterhej/stratacat/releases/download/v1.6.0/stratacat-1.6.0-linux-x86_64.tar.xz'],
+    source: ['https://github.com/masterhej/stratacat/releases/download/v1.6.1/stratacat-1.6.1-linux-x86_64.tar.xz'],
     sha256sums: null,
     pkgname: ['stratacat'],
   };
@@ -116,7 +116,7 @@ function fixture(t, host) {
   for (const doc of agentDocs) {
     writeFileSync(join(app, 'docs/agent', doc), `# ${doc}\n`);
   }
-  const tarball = join(dir, `stratacat-1.6.0-linux-${host}.tar.xz`);
+  const tarball = join(dir, `stratacat-1.6.1-linux-${host}.tar.xz`);
   run('tar', ['-cJf', tarball, '-C', dir, 'stratacat']);
   return { dir, tarball };
 }
@@ -132,7 +132,7 @@ echo "$FIXTURE_LOADER"
 `);
   stub('fakeroot', 'export FIXTURE_FAKEROOT=1\nexec "$@"\n');
   stub('apk', `case "$1" in
-    version) test "$2" = --check && test "$3" = 1.6.0 || exit 1; echo "valid version" ;;
+    version) test "$2" = --check && test "$3" = 1.6.1 || exit 1; echo "valid version" ;;
     mkpkg)
       test "$FIXTURE_FAKEROOT" = "$EXPECT_FAKEROOT"
       test "$2" = --files && test "$4" = --output || exit 1
@@ -146,8 +146,8 @@ esac
     ...process.env, PATH: bin + ':' + process.env.PATH, FIXTURE_LOADER: '/lib/ld-musl-x86_64.so.1',
     FIXTURE_FAKEROOT: '0', EXPECT_FAKEROOT: process.geteuid() === 0 ? '0' : '1', VERIFY_LOG: join(dir, 'verified'),
   };
-  const args = ['--tarball', tarball, '--output-dir', output, '--version', '1.6.0'];
-  const artifact = join(output, 'stratacat-1.6.0-r0.apk');
+  const args = ['--tarball', tarball, '--output-dir', output, '--version', '1.6.1'];
+  const artifact = join(output, 'stratacat-1.6.1-r0.apk');
   assert.equal(run(scripts[2], args, { env }), artifact + '\n');
   assert.equal(readFileSync(env.VERIFY_LOG, 'utf8'), 'verified\n');
   const desktop = run('tar', ['-xOf', artifact, './usr/share/applications/stratacat.desktop']);
@@ -208,8 +208,8 @@ for (const fallback of [true, false]) {
     const existingChecksums = join(output, 'SHA256SUMS');
     writeFileSync(existingChecksums, 'release checksums\n');
     const args = ['--tarball', tarball, '--output-dir', output];
-    if (!fallback) args.push('--version', '1.6.0~rc1');
-    const version = fallback ? '1.6.0' : '1.6.0~rc1';
+    if (!fallback) args.push('--version', '1.6.1~rc1');
+    const version = fallback ? '1.6.1' : '1.6.1~rc1';
     const deb = run(scripts[0], args, { env: fallback ? fallbackEnv(dir) : process.env }).trim();
     assert.equal(deb, join(output, `stratacat_${version}_${architecture}.deb`));
     assert.deepEqual(readdirSync(output).sort(), ['SHA256SUMS', `stratacat_${version}_${architecture}.deb`]);
