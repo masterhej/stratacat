@@ -61,12 +61,36 @@ jobs:
           r = json.load(open("/tmp/esr-report.json"))
           esr = r.get("esr") or {}
           apply_res = r.get("apply_check") or {}
+          esr_updated = bool(esr.get("update_available"))
+          latest_esr = esr.get("latest_version", "")
+          cve_count = esr.get("cve_count", 0)
+          needs_rebase = bool(apply_res and not apply_res.get("all_clean", True))
+          addon_updates = [a for a in (r.get("addons") or []) if a.get("changed")]
+          addon_summary = ", ".join(f"{a['slug']} {a['latest_version']}" for a in addon_updates)
+          if esr_updated and addon_summary:
+              pr_title = f"security: update upstream Firefox ESR to {latest_esr} ({cve_count} CVEs) + {addon_summary}"
+              commit_msg = f"security: bump upstream Firefox ESR ({latest_esr}) and signed add-ons ({addon_summary})"
+          elif esr_updated:
+              pr_title = f"security: update upstream Firefox ESR to {latest_esr} ({cve_count} CVEs)"
+              commit_msg = f"security: bump upstream Firefox ESR to {latest_esr}"
+          elif addon_summary:
+              pr_title = f"security: update bundled signed add-ons ({addon_summary})"
+              commit_msg = f"security: bump bundled signed add-ons ({addon_summary})"
+          else:
+              pr_title = f"security: update upstream dependencies ({latest_esr})"
+              commit_msg = f"security: bump upstream dependencies ({latest_esr})"
+          labels = ["security", "upstream-esr"]
+          if needs_rebase:
+              labels.append("needs-rebase")
           print(f"has_changes={'true' if r.get('has_changes') else 'false'}")
-          print(f"esr_updated={'true' if esr.get('update_available') else 'false'}")
+          print(f"esr_updated={'true' if esr_updated else 'false'}")
           print(f"major_available={'true' if esr.get('major_esr_available') else 'false'}")
-          print(f"latest_esr={esr.get('latest_version', '')}")
-          print(f"cve_count={esr.get('cve_count', 0)}")
-          print(f"needs_rebase={'true' if (apply_res and not apply_res.get('all_clean', True)) else 'false'}")
+          print(f"latest_esr={latest_esr}")
+          print(f"cve_count={cve_count}")
+          print(f"needs_rebase={'true' if needs_rebase else 'false'}")
+          print(f"pr_title={pr_title}")
+          print(f"commit_message={commit_msg}")
+          print(f"pr_labels={','.join(labels)}")
           PY
 
       - name: Run Node and security unit tests after update
@@ -82,15 +106,10 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: security/upstream-esr-update
           delete-branch: true
-          commit-message: >-
-            security: bump upstream Firefox ESR / signed add-ons (${{ steps.check.outputs.latest_esr }})
-          title: >-
-            security: update upstream Firefox ESR to ${{ steps.check.outputs.latest_esr }} (${{ steps.check.outputs.cve_count }} CVEs)
+          commit-message: ${{ steps.check.outputs.commit_message }}
+          title: ${{ steps.check.outputs.pr_title }}
           body-path: /tmp/esr-report.md
-          labels: >-
-            security
-            upstream-esr
-            ${{ steps.check.outputs.needs_rebase == 'true' && 'needs-rebase' || '' }}
+          labels: ${{ steps.check.outputs.pr_labels }}
 
       - name: Notify major ESR line migration via Issue
         if: steps.check.outputs.major_available == 'true'

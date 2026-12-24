@@ -9,21 +9,37 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const digest = value => createHash('sha256').update(value).digest('hex');
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function parseLock(text) {
+  const values = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^([A-Z0-9_]+)=(.*)$/);
+    if (!match) continue;
+    const [, key, rawValue] = match;
+    values[key] = rawValue.replace(/^"(.*)"$/, '$1');
+  }
+  return values;
+}
+
+const pinnedLock = parseLock(readFileSync(join(root, 'upstream.lock'), 'utf8'));
 const expected = {
   UBLOCK_ORIGIN_ID: 'uBlock0@raymondhill.net',
-  UBLOCK_ORIGIN_VERSION: '1.77.4',
+  UBLOCK_ORIGIN_VERSION: pinnedLock.UBLOCK_ORIGIN_VERSION,
   UBLOCK_ORIGIN_XPI: 'uBlock0@raymondhill.net.xpi',
-  UBLOCK_ORIGIN_URL: 'https://addons.mozilla.org/firefox/downloads/file/5316374/ublock_origin-1.77.4.xpi',
-  UBLOCK_ORIGIN_SHA256: '5ffd52b863d5a02a639423e90252f7a7f8866c5599e360970f4d1f69dfc4b74a',
+  UBLOCK_ORIGIN_URL: pinnedLock.UBLOCK_ORIGIN_URL,
+  UBLOCK_ORIGIN_SHA256: pinnedLock.UBLOCK_ORIGIN_SHA256,
   LOCALCDN_ID: '{b86e4813-687a-43e6-ab65-0bde4ab75758}',
-  LOCALCDN_VERSION: '2.6.87',
+  LOCALCDN_VERSION: pinnedLock.LOCALCDN_VERSION,
   LOCALCDN_XPI: '{b86e4813-687a-43e6-ab65-0bde4ab75758}.xpi',
-  LOCALCDN_URL: 'https://addons.mozilla.org/firefox/downloads/file/5189789/localcdn_fork_of_decentraleyes-2.6.87.xpi',
-  LOCALCDN_SHA256: 'e5a1dd02166c487f0409cd09df8dddb04ab0e4aeb432eeae5330501c615e2dc8',
+  LOCALCDN_URL: pinnedLock.LOCALCDN_URL,
+  LOCALCDN_SHA256: pinnedLock.LOCALCDN_SHA256,
 };
 const extensions = [
-  { name: 'ublock', prefix: 'UBLOCK_ORIGIN', content: 'valid uBlock Origin xpi' },
-  { name: 'localcdn', prefix: 'LOCALCDN', content: 'valid LocalCDN xpi' },
+  { name: 'ublock', prefix: 'UBLOCK_ORIGIN', slugPrefix: 'ublock_origin', content: 'valid uBlock Origin xpi' },
+  { name: 'localcdn', prefix: 'LOCALCDN', slugPrefix: 'localcdn_fork_of_decentraleyes', content: 'valid LocalCDN xpi' },
 ];
 
 function isolatedEnv(dir) {
@@ -152,13 +168,32 @@ cp -- "$BASH" "$2"
 }
 
 test('lock pins the official uBlock Origin and LocalCDN releases', () => {
-  const lock = readFileSync(join(root, 'upstream.lock'), 'utf8');
-  for (const [name, value] of Object.entries(expected)) {
-    assert.match(lock, new RegExp(`^${name}="${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"$`, 'm'));
-  }
-  for (const { prefix } of extensions) {
-    assert.match(expected[`${prefix}_SHA256`], /^[a-f0-9]{64}$/);
-    assert.equal(expected[`${prefix}_XPI`], `${expected[`${prefix}_ID`]}.xpi`);
+  const lockText = readFileSync(join(root, 'upstream.lock'), 'utf8');
+  const lock = parseLock(lockText);
+  for (const { prefix, slugPrefix } of extensions) {
+    const id = expected[`${prefix}_ID`];
+    const xpi = expected[`${prefix}_XPI`];
+    const version = lock[`${prefix}_VERSION`];
+    const url = lock[`${prefix}_URL`];
+    const sha256 = lock[`${prefix}_SHA256`];
+    assert.equal(lock[`${prefix}_ID`], id);
+    assert.equal(lock[`${prefix}_XPI`], xpi);
+    assert.equal(xpi, `${id}.xpi`);
+    assert.match(version ?? '', /^[0-9]+(?:\.[0-9]+)+$/);
+    assert.match(
+      url ?? '',
+      new RegExp(`^https://addons\\.mozilla\\.org/firefox/downloads/file/[0-9]+/${slugPrefix}-${escapeRegExp(version)}(?:-[a-z0-9+]+)?\\.xpi$`),
+    );
+    assert.match(sha256 ?? '', /^[a-f0-9]{64}$/);
+    for (const [key, value] of [
+      [`${prefix}_ID`, id],
+      [`${prefix}_VERSION`, version],
+      [`${prefix}_XPI`, xpi],
+      [`${prefix}_URL`, url],
+      [`${prefix}_SHA256`, sha256],
+    ]) {
+      assert.match(lockText, new RegExp(`^${key}="${escapeRegExp(value)}"$`, 'm'));
+    }
   }
 });
 

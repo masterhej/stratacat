@@ -1,13 +1,86 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { loadGeckoModule } from "./_helpers/load_gecko_module.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const COMP_DIR = path.join(REPO_ROOT, "overlay/browser/components/brandbrowser");
-const PWM_DIR = path.join(REPO_ROOT, "build/src/toolkit/components/passwordmgr");
+const PWM_FILES = [
+  "LoginHelper.sys.mjs",
+  "LoginInfo.sys.mjs",
+  "crypto-SDR.sys.mjs",
+  "storage-json.sys.mjs",
+];
 
-function makePasswordMgrHarness({ hasPrimaryPassword = false, unlocked = true } = {}) {
+let cachedPwmDir;
+let tempPwmRoot = null;
+
+after(() => {
+  if (tempPwmRoot) {
+    fs.rmSync(tempPwmRoot, { recursive: true, force: true });
+    tempPwmRoot = null;
+  }
+});
+
+function resolvePasswordMgrDir() {
+  if (cachedPwmDir !== undefined) {
+    return cachedPwmDir;
+  }
+  const buildSrcPwmDir = path.join(REPO_ROOT, "build/src/toolkit/components/passwordmgr");
+  if (PWM_FILES.every(file => fs.existsSync(path.join(buildSrcPwmDir, file)))) {
+    cachedPwmDir = buildSrcPwmDir;
+    return cachedPwmDir;
+  }
+
+  const lockPath = path.join(REPO_ROOT, "upstream.lock");
+  if (!fs.existsSync(lockPath)) {
+    cachedPwmDir = null;
+    return null;
+  }
+  const lockText = fs.readFileSync(lockPath, "utf8");
+  const tarball = lockText.match(/^UPSTREAM_TARBALL="?([^"\r\n]+)"?$/m)?.[1];
+  const extractedName = lockText.match(/^UPSTREAM_EXTRACTED_DIR="?([^"\r\n]+)"?$/m)?.[1];
+  if (!tarball || !extractedName) {
+    cachedPwmDir = null;
+    return null;
+  }
+  const tarballPath = path.join(REPO_ROOT, "build/downloads", tarball);
+  if (!fs.existsSync(tarballPath)) {
+    cachedPwmDir = null;
+    return null;
+  }
+
+  tempPwmRoot = fs.mkdtempSync(path.join(os.tmpdir(), "stratacat-pwm-test-"));
+  const members = PWM_FILES.map(file => `${extractedName}/toolkit/components/passwordmgr/${file}`);
+  execFileSync("tar", ["-xJf", tarballPath, "-C", tempPwmRoot, ...members], {
+    stdio: "pipe",
+  });
+  const extractedDir = path.join(tempPwmRoot, extractedName);
+  const seriesPath = path.join(REPO_ROOT, "patches/series");
+  const includeArgs = PWM_FILES.map(file => `--include=toolkit/components/passwordmgr/${file}`);
+  for (const rawLine of fs.readFileSync(seriesPath, "utf8").split(/\r?\n/)) {
+    const entry = rawLine.trim();
+    if (!entry || entry.startsWith("#")) continue;
+    const patchPath = path.join(REPO_ROOT, "patches", entry);
+    if (!fs.existsSync(patchPath)) continue;
+    const patchText = fs.readFileSync(patchPath, "utf8");
+    if (!PWM_FILES.some(file => patchText.includes(`toolkit/components/passwordmgr/${file}`))) {
+      continue;
+    }
+    execFileSync("git", ["-C", extractedDir, "apply", "--unsafe-paths", ...includeArgs, patchPath], {
+      stdio: "pipe",
+    });
+  }
+
+  const pwmDir = path.join(extractedDir, "toolkit/components/passwordmgr");
+  cachedPwmDir = PWM_FILES.every(file => fs.existsSync(path.join(pwmDir, file))) ? pwmDir : null;
+  return cachedPwmDir;
+}
+
+function makePasswordMgrHarness({ hasPrimaryPassword = false, unlocked = true, pwmDir } = {}) {
   let tokenHasPassword = hasPrimaryPassword;
   let tokenLoggedIn = unlocked;
   let promptCalls = 0;
@@ -207,16 +280,16 @@ function makePasswordMgrHarness({ hasPrimaryPassword = false, unlocked = true } 
     "resource://gre/modules/XPCOMUtils.sys.mjs": { XPCOMUtils: { defineLazyPreferenceGetter() {} } },
   };
 
-  const helperMod = loadGeckoModule(path.join(PWM_DIR, "LoginHelper.sys.mjs"), mocks, globals);
-  const loginInfoMod = loadGeckoModule(path.join(PWM_DIR, "LoginInfo.sys.mjs"), mocks, globals);
+  const helperMod = loadGeckoModule(path.join(pwmDir, "LoginHelper.sys.mjs"), mocks, globals);
+  const loginInfoMod = loadGeckoModule(path.join(pwmDir, "LoginInfo.sys.mjs"), mocks, globals);
   LoginInfoCtor = loginInfoMod.nsLoginInfo;
   // Make `instanceof Ci.nsILoginInfo` work for nsLoginInfo instances.
   Object.setPrototypeOf(LoginInfoCtor.prototype, MockLoginInfo.prototype);
 
-  const cryptoMod = loadGeckoModule(path.join(PWM_DIR, "crypto-SDR.sys.mjs"), mocks, globals);
+  const cryptoMod = loadGeckoModule(path.join(pwmDir, "crypto-SDR.sys.mjs"), mocks, globals);
   cryptoInstance = new cryptoMod.LoginManagerCrypto_SDR();
 
-  const storageMod = loadGeckoModule(path.join(PWM_DIR, "storage-json.sys.mjs"), mocks, globals);
+  const storageMod = loadGeckoModule(path.join(pwmDir, "storage-json.sys.mjs"), mocks, globals);
   storageInstance = new storageMod.LoginManagerStorage_json();
   storageInstance._store = savedStore;
 
@@ -244,8 +317,13 @@ function makePasswordMgrHarness({ hasPrimaryPassword = false, unlocked = true } 
   };
 }
 
-test("v1.5: Partitioned LoginStore property test across 3 brands + unstamped legacy records", async () => {
-  const h = makePasswordMgrHarness({ hasPrimaryPassword: false, unlocked: true });
+test("v1.5: Partitioned LoginStore property test across 3 brands + unstamped legacy records", async t => {
+  const pwmDir = resolvePasswordMgrDir();
+  if (!pwmDir) {
+    t.skip("requires build/src or cached Firefox ESR tarball in build/downloads");
+    return;
+  }
+  const h = makePasswordMgrHarness({ hasPrimaryPassword: false, unlocked: true, pwmDir });
   const brands = ["brand-alpha", "brand-beta", "brand-gamma"];
 
   // Seed a pre-v1.5 unstamped legacy login directly in logins.json.
@@ -340,8 +418,13 @@ test("v1.5: Partitioned LoginStore property test across 3 brands + unstamped leg
   assert.equal((await h.storage.searchLoginsMetadata({ origin: "https://app.example", stratacatBrandUuid: "brand-alpha" })).length, 1);
 });
 
-test("v1.5: BrandCredentialService Primary Password no-hang, allow_profile_passwords opt-in, fill & generate_password idempotency", async () => {
-  const h = makePasswordMgrHarness({ hasPrimaryPassword: true, unlocked: true });
+test("v1.5: BrandCredentialService Primary Password no-hang, allow_profile_passwords opt-in, fill & generate_password idempotency", async t => {
+  const pwmDir = resolvePasswordMgrDir();
+  if (!pwmDir) {
+    t.skip("requires build/src or cached Firefox ESR tarball in build/downloads");
+    return;
+  }
+  const h = makePasswordMgrHarness({ hasPrimaryPassword: true, unlocked: true, pwmDir });
   const { BrandCredentialService } = loadGeckoModule(
     path.join(COMP_DIR, "agent/BrandCredentialService.sys.mjs"),
     {},
