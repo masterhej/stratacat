@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stratacat Dark Mode</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="popup-shell">
+    <header class="popup-header">
+      <h1>Stratacat Dark Mode</h1>
+      <div class="scope-switch" role="group" aria-label="Settings scope">
+        <button id="scope-site" type="button" aria-pressed="true">This site</button>
+        <button id="scope-global" type="button" aria-pressed="false">Global default</button>
+      </div>
+    </header>
+
+    <section class="site-summary" aria-label="Current page">
+      <div class="site-status-row">
+        <strong id="popup-hostname" class="hostname">Loading...</strong>
+        <span id="popup-status" class="status-pill" data-tone="inactive">Loading</span>
+      </div>
+      <label class="enable-row" for="site-enabled">
+        <input id="site-enabled" type="checkbox">
+        <span>Enable Dark Mode for this site</span>
+      </label>
+    </section>
+
+    <div id="popup-editor" class="editor-host"></div>
+
+    <p id="popup-message" class="message" role="status"></p>
+
+    <footer class="popup-footer">
+      <button id="reset-site" type="button" disabled>Reset site</button>
+      <button id="open-options" type="button">All settings...</button>
+    </footer>
+  </main>
+
+  <script src="../lib/dark-core.js"></script>
+  <script src="ui_shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

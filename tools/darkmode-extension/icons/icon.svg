@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">Stratacat Dark Mode</title>
+  <rect x="4" y="4" width="88" height="88" fill="#14171f" stroke="#7c5cff" stroke-width="4"/>
+  <circle cx="48" cy="50" r="22" fill="#e8edf5"/>
+  <circle cx="57" cy="41" r="22" fill="#14171f"/>
+  <path d="M67 17l2.4 7.1 7.1 2.4-7.1 2.4-2.4 7.1-2.4-7.1-7.1-2.4 7.1-2.4Z" fill="#8b73ff"/>
+  <path d="M26 21l1.5 4.5 4.5 1.5-4.5 1.5-1.5 4.5-1.5-4.5-4.5-1.5 4.5-1.5Z" fill="#7c5cff"/>
+  <rect x="14" y="76" width="68" height="4" fill="#7c5cff"/>
+</svg>

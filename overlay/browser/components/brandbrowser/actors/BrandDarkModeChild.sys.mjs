@@ -24,7 +24,79 @@ const STYLE_NODE = "style, link[rel~='stylesheet' i]";
 const GROUP_RULE = /^@(media|supports|layer|container|scope)\b/;
 const RESOURCE_VALUE = /\b(?:url|image|(?:-webkit-)?image-set|src)\(/i;
 const COLOR_STYLE_HINT = /--|\\|color|background|border|outline|fill|stroke|shadow|filter|column-rule|scrollbar|text-decoration|text-emphasis/i;
+const PRESENTATIONAL_ATTRS = new Set(["bgcolor", "color", "text", "link", "vlink", "alink", "bordercolor"]);
+const PRESENTATIONAL_SELECTOR = "[bgcolor], font[color], hr[color], body[text], body[link], body[vlink], body[alink], [bordercolor]";
 let textEncoder = null;
+
+function collectPresentationalAttrs(root) {
+  const map = new Map();
+  if (!root?.querySelectorAll) {
+    return map;
+  }
+  const add = (kind, value) => {
+    if (typeof value !== "string" || !value.trim()) {
+      return;
+    }
+    let set = map.get(kind);
+    if (!set) {
+      set = new Set();
+      map.set(kind, set);
+    }
+    set.add(value);
+  };
+  for (const el of root.querySelectorAll(PRESENTATIONAL_SELECTOR)) {
+    const tag = (el.tagName || "").toUpperCase();
+    const bg = el.getAttribute?.("bgcolor");
+    if (bg != null) add("bgcolor", bg);
+    const border = el.getAttribute?.("bordercolor");
+    if (border != null) add("bordercolor", border);
+    if (tag === "FONT") {
+      const color = el.getAttribute?.("color");
+      if (color != null) add("font-color", color);
+    } else if (tag === "HR") {
+      const color = el.getAttribute?.("color");
+      if (color != null) add("hr-color", color);
+    } else if (tag === "BODY") {
+      for (const attr of ["text", "link", "vlink", "alink"]) {
+        const val = el.getAttribute?.(attr);
+        if (val != null) add("body-" + attr, val);
+      }
+    }
+  }
+  return map;
+}
+
+function presentationalEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const [kind, values] of a) {
+    const other = b.get(kind);
+    if (!other || other.size !== values.size) return false;
+    for (const v of values) {
+      if (!other.has(v)) return false;
+    }
+  }
+  return true;
+}
+
+function serializeVarMap(map) {
+  if (!(map instanceof Map) || map.size === 0) return "";
+  return Array.from(map.entries()).map(([k, v]) => `${k}=${v}`).sort().join("\n");
+}
+
+function mergeVarMaps(parentMap, childMap) {
+  if (!(parentMap instanceof Map) || parentMap.size === 0) {
+    return childMap instanceof Map && childMap.size > 0 ? childMap : null;
+  }
+  if (!(childMap instanceof Map) || childMap.size === 0) {
+    return parentMap;
+  }
+  const merged = new Map(parentMap);
+  for (const [k, v] of childMap) {
+    merged.set(k, (merged.get(k) ?? 0) | v);
+  }
+  return merged;
+}
 
 function siteHash(salt, userContextId, siteKey) {
   const hash = Cc["@mozilla.org/security/hash;1"].createInstance(Ci.nsICryptoHash);
@@ -551,9 +623,17 @@ export class BrandDarkModeChild extends JSWindowActorChild {
       sheets: [],
       ir: null,
       inline: new Map(),
+      inlineInfo: { externalUses: [], externalDefs: [], signature: "" },
+      lastInlineInfoSig: "",
+      presentational: new Map(),
       styledInline: new WeakSet(),
       stylesDirty: true,
       inlineDirty: true,
+      presentationalDirty: true,
+      compileSig: "",
+      exportedVarsSig: "",
+      inheritedVarsSig: "",
+      lastShadowExtSig: "",
       observer: new this.#win.MutationObserver(records => this.#mutated(scope, records)),
       onLoad: event => {
         if (event.target.matches?.(STYLE_NODE)) {
@@ -568,7 +648,10 @@ export class BrandDarkModeChild extends JSWindowActorChild {
       childList: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ["style", "href", "rel", "media", "disabled", "type"],
+      attributeFilter: [
+        "style", "href", "rel", "media", "disabled", "type",
+        "bgcolor", "color", "text", "link", "vlink", "alink", "bordercolor",
+      ],
     });
     root.addEventListener("load", scope.onLoad, true);
     this.#schedule(scope);
@@ -586,6 +669,10 @@ export class BrandDarkModeChild extends JSWindowActorChild {
     let domChanged = false;
     for (const record of records) {
       const { target, type, attributeName, addedNodes, removedNodes } = record;
+      if (type === "attributes" && attributeName && PRESENTATIONAL_ATTRS.has(attributeName)) {
+        scope.presentationalDirty = true;
+        continue;
+      }
       if (type === "attributes" && attributeName === "style") {
         const raw = target.getAttribute?.("style") ?? "";
         if (raw && COLOR_STYLE_HINT.test(raw)) {
@@ -611,7 +698,7 @@ export class BrandDarkModeChild extends JSWindowActorChild {
           scope.nodes.add(node);
         }
       }
-      if (!scope.stylesDirty || !scope.inlineDirty) {
+      if (!scope.stylesDirty || !scope.inlineDirty || !scope.presentationalDirty) {
         for (const nodes of [addedNodes, removedNodes]) {
           for (const node of nodes) {
             if (node.nodeType !== node.ELEMENT_NODE) {
@@ -625,6 +712,12 @@ export class BrandDarkModeChild extends JSWindowActorChild {
                 node.querySelector("[style]"),
               );
             }
+            if (!scope.presentationalDirty) {
+              scope.presentationalDirty = Boolean(
+                node.matches(PRESENTATIONAL_SELECTOR) ||
+                node.querySelector(PRESENTATIONAL_SELECTOR),
+              );
+            }
           }
         }
       }
@@ -632,7 +725,7 @@ export class BrandDarkModeChild extends JSWindowActorChild {
     if (domChanged) {
       this.#shadowPollDelay = SHADOW_POLL_MS;
     }
-    if (scope.nodes.size || scope.stylesDirty || scope.inlineDirty) {
+    if (scope.nodes.size || scope.stylesDirty || scope.inlineDirty || scope.presentationalDirty) {
       this.#schedule(scope);
     }
   }
@@ -728,6 +821,25 @@ export class BrandDarkModeChild extends JSWindowActorChild {
     this.#schedule();
   }
 
+  #collectShadowExternalUses() {
+    const seen = new Set();
+    const uses = [];
+    for (const s of this.#scopes.values()) {
+      if (s.root === this.#doc) {
+        continue;
+      }
+      for (const u of [...(s.ir?.unresolvedUses ?? []), ...(s.inlineInfo?.externalUses ?? [])]) {
+        if (!u?.name || !u?.role) continue;
+        const key = `${u.rgbChannels ? "rgb:" : ""}${u.name}\0${u.role}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          uses.push(u);
+        }
+      }
+    }
+    return { uses, sig: Array.from(seen).sort().join("\n") };
+  }
+
   *#refresh(scope) {
     const { root } = scope;
     if (this.#scopes.get(root) !== scope) {
@@ -753,6 +865,14 @@ export class BrandDarkModeChild extends JSWindowActorChild {
     }
     scope.scanning = false;
 
+    if (scope.presentationalDirty) {
+      scope.presentationalDirty = false;
+      const nextPres = collectPresentationalAttrs(root);
+      if (!presentationalEqual(nextPres, scope.presentational)) {
+        scope.presentational = nextPres;
+      }
+    }
+
     if (scope.inlineDirty) {
       scope.inlineDirty = false;
       const inline = new Map();
@@ -771,6 +891,12 @@ export class BrandDarkModeChild extends JSWindowActorChild {
       }
       if (hasNewStyles || inline.size !== scope.inline.size) {
         scope.inline = inline;
+      }
+      const info = lazy.BrandDarkCssEngine.collectInlineVarInfo(scope.inline);
+      scope.inlineInfo = info;
+      if (info.signature !== scope.lastInlineInfoSig) {
+        scope.lastInlineInfoSig = info.signature;
+        scope.stylesDirty = true;
       }
     }
     if (scope.stylesDirty) {
@@ -799,16 +925,61 @@ export class BrandDarkModeChild extends JSWindowActorChild {
         sheets.push(entry);
         yield;
       }
-      if (sheets.length !== scope.sheets.length ||
-          sheets.some((entry, index) => entry !== scope.sheets[index])) {
+      const sheetsChanged = sheets.length !== scope.sheets.length ||
+        sheets.some((entry, index) => entry !== scope.sheets[index]);
+      const docScope = this.#scopes.get(this.#doc);
+      let compileOptions = {};
+      let compileSig = "";
+      if (root === this.#doc) {
+        const shadowExt = this.#collectShadowExternalUses();
+        scope.lastShadowExtSig = shadowExt.sig;
+        compileOptions = {
+          externalUses: [...(scope.inlineInfo?.externalUses ?? []), ...shadowExt.uses],
+          externalDefs: scope.inlineInfo?.externalDefs ?? [],
+        };
+        compileSig = `${scope.inlineInfo?.signature ?? ""}##${shadowExt.sig}`;
+      } else {
+        const docVars = docScope?.ir?.exportedVars ?? null;
+        const docVarsSig = serializeVarMap(docVars);
+        scope.inheritedVarsSig = docVarsSig;
+        compileOptions = {
+          externalUses: scope.inlineInfo?.externalUses ?? [],
+          externalDefs: scope.inlineInfo?.externalDefs ?? [],
+          inheritedVars: docVars,
+        };
+        compileSig = `${scope.inlineInfo?.signature ?? ""}##${docVarsSig}`;
+      }
+      if (sheetsChanged || compileSig !== scope.compileSig) {
         scope.sheets = sheets;
+        scope.compileSig = compileSig;
         const combined = [];
         for (const entry of sheets) {
           for (const rule of entry.rules) {
             combined.push(rule);
           }
         }
-        scope.ir = combined.length ? lazy.BrandDarkCssEngine.compileRulesetToIR(combined) : null;
+        scope.ir = combined.length
+          ? lazy.BrandDarkCssEngine.compileRulesetToIR(combined, compileOptions)
+          : null;
+        if (root === this.#doc) {
+          const nextExportSig = serializeVarMap(scope.ir?.exportedVars);
+          if (nextExportSig !== scope.exportedVarsSig) {
+            scope.exportedVarsSig = nextExportSig;
+            for (const shadow of this.#scopes.values()) {
+              if (shadow.root !== this.#doc && shadow.inheritedVarsSig !== nextExportSig) {
+                shadow.stylesDirty = true;
+                this.#schedule(shadow);
+              }
+            }
+          }
+        } else if (docScope) {
+          const shadowExt = this.#collectShadowExternalUses();
+          if (shadowExt.sig !== docScope.lastShadowExtSig) {
+            docScope.lastShadowExtSig = shadowExt.sig;
+            docScope.stylesDirty = true;
+            this.#schedule(docScope);
+          }
+        }
       }
     }
     scope.ready = true;
@@ -818,19 +989,26 @@ export class BrandDarkModeChild extends JSWindowActorChild {
     if (!scope) {
       return "";
     }
-    if (scope.renderedInline?.config === this.#config && scope.renderedInline.source === scope.inline) {
+    const docVars = scope.root !== this.#doc ? this.#scopes.get(this.#doc)?.ir?.exportedVars : null;
+    const inheritedVars = mergeVarMaps(docVars, scope.ir?.exportedVars);
+    const varsSig = serializeVarMap(inheritedVars);
+    if (
+      scope.renderedInline?.config === this.#config &&
+      scope.renderedInline.source === scope.inline &&
+      scope.renderedInline.varsSig === varsSig
+    ) {
       return scope.renderedInline.css;
     }
     const rules = [monochromeSvgCss(this.#config)];
     for (const [raw, decls] of scope.inline) {
-      const css = lazy.BrandDarkCssEngine.transformInlineStyleDeclarations(decls, this.#config);
+      const css = lazy.BrandDarkCssEngine.transformInlineStyleDeclarations(decls, this.#config, { inheritedVars });
       if (css) {
         const value = this.#win.CSS.escape(raw);
         rules.push(`[style*=":"][style="${value}"] { ${css} }`);
       }
     }
     const css = `@media not print { ${rules.join("\n")} }`;
-    scope.renderedInline = { config: this.#config, source: scope.inline, css };
+    scope.renderedInline = { config: this.#config, source: scope.inline, varsSig, css };
     return css;
   }
 
@@ -838,13 +1016,28 @@ export class BrandDarkModeChild extends JSWindowActorChild {
     if (!scope) {
       return "";
     }
-    if (scope.renderedRules?.config === this.#config && scope.renderedRules.source === scope.ir) {
+    if (
+      scope.renderedRules?.config === this.#config &&
+      scope.renderedRules.source === scope.ir &&
+      scope.renderedRules.presentational === scope.presentational
+    ) {
       return scope.renderedRules.css;
     }
-    const css = scope.ir
+    const pres = lazy.BrandDarkCssEngine.buildPresentationalAttrsCss(
+      scope.presentational,
+      this.#config,
+      raw => this.#win.CSS.escape(raw),
+    );
+    const rendered = scope.ir
       ? lazy.BrandDarkCssEngine.renderIRToCss(scope.ir, this.#config)
       : "";
-    scope.renderedRules = { config: this.#config, source: scope.ir, css };
+    const css = pres && rendered ? `${pres}\n${rendered}` : (pres || rendered);
+    scope.renderedRules = {
+      config: this.#config,
+      source: scope.ir,
+      presentational: scope.presentational,
+      css,
+    };
     return css;
   }
 

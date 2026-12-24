@@ -48,6 +48,156 @@ export function buildBaseTokensCss(rawConfig, { isSubframe = false } = {}) {
   );
 }
 
+export function parseLegacyHtmlColor(raw) {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "transparent" || lower === "inherit" || lower === "currentcolor") {
+    return null;
+  }
+  const direct = parseCssColor(trimmed);
+  if (direct && direct.a > 0) {
+    return direct;
+  }
+  if (/^[0-9a-f]{6}$/i.test(trimmed) || /^[0-9a-f]{3}$/i.test(trimmed)) {
+    const prefixed = parseCssColor("#" + trimmed);
+    if (prefixed && prefixed.a > 0) {
+      return prefixed;
+    }
+  }
+  return null;
+}
+
+function formatMappedColor({ r, g, b, a }) {
+  return a === 1
+    ? "#" + HEX_BYTE[r] + HEX_BYTE[g] + HEX_BYTE[b]
+    : "rgba(" + r + ", " + g + ", " + b + ", " + a + ")";
+}
+
+function defaultEscapeAttr(raw) {
+  return String(raw).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\n\r\f]/g, " ");
+}
+
+// Map legacy HTML presentational color attributes (bgcolor, font[color],
+// hr[color], body[text|link|vlink|alink], bordercolor) at (0,0,0) specificity
+// in the author sheet so they override HTML presentational hints while still
+// yielding to author CSS rules and inline styles.
+export function buildPresentationalAttrsCss(attrs, config, escapeAttr = defaultEscapeAttr) {
+  if (!attrs) {
+    return "";
+  }
+  const entries = attrs instanceof Map
+    ? Array.from(attrs.entries()).flatMap(([kind, values]) =>
+      Array.from(values ?? [], value => [kind, value]),
+    )
+    : Array.from(attrs);
+  if (!entries.length) {
+    return "";
+  }
+  const mapper = createColorMapper(config);
+  const out = { r: 0, g: 0, b: 0, a: 1 };
+  const rules = [];
+  const seen = new Set();
+  for (const [kind, rawValue] of entries) {
+    if (typeof kind !== "string" || typeof rawValue !== "string") {
+      continue;
+    }
+    const dedupeKey = kind + "\0" + rawValue;
+    if (seen.has(dedupeKey)) {
+      continue;
+    }
+    seen.add(dedupeKey);
+    const rgba = parseLegacyHtmlColor(rawValue);
+    if (!rgba) {
+      continue;
+    }
+    const role = kind === "bgcolor"
+      ? "bg"
+      : (kind === "hr-color" || kind === "bordercolor")
+        ? "border"
+        : "text";
+    mapper.mapSlotInto(role, rgba, null, 0, out);
+    const mapped = formatMappedColor(out);
+    const escaped = escapeAttr(rawValue);
+    switch (kind) {
+      case "bgcolor":
+        rules.push(`:where([bgcolor="${escaped}"]) { background-color: ${mapped}; }`);
+        break;
+      case "font-color":
+        rules.push(`:where(font[color="${escaped}"]) { color: ${mapped}; }`);
+        break;
+      case "hr-color":
+        rules.push(`:where(hr[color="${escaped}"]) { background-color: ${mapped}; border-color: ${mapped}; }`);
+        break;
+      case "body-text":
+        rules.push(`:where(body[text="${escaped}"]) { color: ${mapped}; }`);
+        break;
+      case "body-link":
+        rules.push(`:where(body[link="${escaped}"] :link) { color: ${mapped}; }`);
+        break;
+      case "body-vlink":
+        rules.push(`:where(body[vlink="${escaped}"] :visited) { color: ${mapped}; }`);
+        break;
+      case "body-alink":
+        rules.push(`:where(body[alink="${escaped}"] :active) { color: ${mapped}; }`);
+        break;
+      case "bordercolor":
+        rules.push(`:where([bordercolor="${escaped}"]) { border-color: ${mapped}; }`);
+        break;
+    }
+  }
+  return rules.length ? mediaCss(rules.join("\n") + "\n") : "";
+}
+
+export function collectInlineVarInfo(inlineMap) {
+  const externalUses = [];
+  const externalDefs = [];
+  if (!inlineMap) {
+    return { externalUses, externalDefs, signature: "" };
+  }
+  const seenUses = new Set();
+  const seenDefs = new Set();
+  const values = inlineMap instanceof Map ? inlineMap.values() : inlineMap;
+  for (const decls of values) {
+    for (const item of readDeclarations(decls)) {
+      if (!item.role) {
+        const key = item.property + "\0" + item.value;
+        if (!seenDefs.has(key)) {
+          seenDefs.add(key);
+          externalDefs.push(item);
+        }
+      } else {
+        const parts = parseValue(item.value);
+        for (const token of valueTokens(parts)) {
+          if (!token.name) {
+            continue;
+          }
+          const key = variableKey(token.name, token.rgbChannels) + "\0" + item.role;
+          if (!seenUses.has(key)) {
+            seenUses.add(key);
+            externalUses.push({
+              name: token.name,
+              role: item.role,
+              rgbChannels: Boolean(token.rgbChannels),
+            });
+          }
+        }
+      }
+    }
+  }
+  const sigParts = [
+    ...Array.from(seenUses).sort(),
+    "||",
+    ...Array.from(seenDefs).sort(),
+  ];
+  return { externalUses, externalDefs, signature: sigParts.join("\n") };
+}
+
 export function buildFilterModeCss(rawConfig, { isSubframe = false } = {}) {
   const { brightness, contrast, sepia, grayscale, imageBrightness } = normalizeDarkConfig(rawConfig);
   // The top document's filter composites its frames as well.
@@ -394,21 +544,59 @@ function variableOverrideName(name, rgbChannels, role, variables) {
   return ROLE_PREFIXES[role] + suffix + name;
 }
 
-function buildVariableRoleGraph(uses, definitions) {
+function buildVariableRoleGraph(uses, definitions, options = {}) {
+  const externalUses = options?.externalUses ?? [];
+  const inheritedVars = options?.inheritedVars instanceof Map ? options.inheritedVars : null;
+  const externalDefs = options?.externalDefs ?? [];
+
+  const allDefs = new Map();
+  for (const [name, list] of definitions) {
+    allDefs.set(name, list.slice());
+  }
+  for (const rawItem of externalDefs) {
+    const item = rawItem && rawItem.parts !== undefined
+      ? rawItem
+      : { ...rawItem, parts: parseValue(rawItem?.value ?? "") };
+    if (!item || typeof item.property !== "string" || !item.property.startsWith("--")) {
+      continue;
+    }
+    if (!allDefs.has(item.property)) {
+      allDefs.set(item.property, []);
+    }
+    allDefs.get(item.property).push(item);
+  }
+
   const reachable = new Map();
   const active = new Map();
   const parents = new Map();
   const pending = [];
   const colors = [];
+  const unresolvedMap = new Map();
+
+  function recordUnresolved(name, role, rgbChannels) {
+    const key = variableKey(name, rgbChannels) + "\0" + role;
+    if (!unresolvedMap.has(key)) {
+      unresolvedMap.set(key, { name, role, rgbChannels: Boolean(rgbChannels) });
+    }
+  }
 
   function visitTokens(parts, role, depth, parent) {
     let hasColor = false;
+    const bit = ROLE_BITS[role];
     for (const { name, rgba, rgbChannels } of valueTokens(parts)) {
       hasColor ||= Boolean(rgba);
-      if (depth > MAX_VAR_DEPTH || !definitions.has(name)) {
+      if (!name || depth > MAX_VAR_DEPTH) {
         continue;
       }
       const key = variableKey(name, rgbChannels);
+      if (!allDefs.has(name)) {
+        recordUnresolved(name, role, rgbChannels);
+        if (inheritedVars && (inheritedVars.get(key) & bit)) {
+          hasColor = true;
+          colors.push({ key, role });
+        }
+        continue;
+      }
       if (parent) {
         if (!parents.has(key)) {
           parents.set(key, []);
@@ -416,8 +604,8 @@ function buildVariableRoleGraph(uses, definitions) {
         parents.get(key).push({ key: parent, role });
       }
       const mask = reachable.get(key) ?? 0;
-      if (!(mask & ROLE_BITS[role])) {
-        reachable.set(key, mask | ROLE_BITS[role]);
+      if (!(mask & bit)) {
+        reachable.set(key, mask | bit);
         pending.push({ key, name, rgbChannels, role, depth });
       }
     }
@@ -428,9 +616,29 @@ function buildVariableRoleGraph(uses, definitions) {
   for (const { parts, role } of uses) {
     visitTokens(parts, role, 1);
   }
+  for (const ext of externalUses) {
+    if (!ext || typeof ext.name !== "string" || !ROLE_BITS[ext.role]) {
+      continue;
+    }
+    const rgbChannels = Boolean(ext.rgbChannels);
+    const key = variableKey(ext.name, rgbChannels);
+    if (!allDefs.has(ext.name)) {
+      recordUnresolved(ext.name, ext.role, rgbChannels);
+      if (inheritedVars && (inheritedVars.get(key) & ROLE_BITS[ext.role])) {
+        colors.push({ key, role: ext.role });
+      }
+      continue;
+    }
+    const bit = ROLE_BITS[ext.role];
+    const mask = reachable.get(key) ?? 0;
+    if (!(mask & bit)) {
+      reachable.set(key, mask | bit);
+      pending.push({ key, name: ext.name, rgbChannels, role: ext.role, depth: 1 });
+    }
+  }
   for (const { key, name, rgbChannels, role, depth } of pending) {
     let hasColor = false;
-    for (const item of definitions.get(name)) {
+    for (const item of allDefs.get(name)) {
       hasColor = visitTokens(variableParts(item, rgbChannels), role, depth + 1, key) || hasColor;
     }
     if (hasColor) {
@@ -450,7 +658,7 @@ function buildVariableRoleGraph(uses, definitions) {
       }
     }
   }
-  return active;
+  return { active, unresolvedUses: Array.from(unresolvedMap.values()) };
 }
 
 function resolveValue(parts, role, variables) {
@@ -586,12 +794,12 @@ function compactTemplate(parts) {
 
 // Accept CSS text or a list of rule records with selector, declarations and optional child rules.
 // CSSOM rule records can supply cssText. Imports should be collected by the caller.
-export function compileRulesetToIR(rulesInput) {
+export function compileRulesetToIR(rulesInput, options = {}) {
   const items = readRules(rulesInput);
   const definitions = new Map();
   const uses = [];
   collectValues(items, definitions, uses);
-  const variables = buildVariableRoleGraph(uses, definitions);
+  const { active: variables, unresolvedUses } = buildVariableRoleGraph(uses, definitions, options);
   const writer = createTemplate();
   writer.template.push("@media not print {\n");
   emitRules(items, variables, writer);
@@ -599,7 +807,13 @@ export function compileRulesetToIR(rulesInput) {
     return { overflow: true };
   }
   writer.template.push("}\n");
-  return { overflow: false, template: compactTemplate(writer.template), colors: writer.colors };
+  return {
+    overflow: false,
+    template: compactTemplate(writer.template),
+    colors: writer.colors,
+    exportedVars: variables,
+    unresolvedUses,
+  };
 }
 
 function renderTemplate({ template, colors }, config, slotCache) {
@@ -646,12 +860,32 @@ export function renderIRToCss(ir, config) {
 }
 
 // Return a declaration block body suitable for inserting into a user sheet.
-export function transformInlineStyleDeclarations(decls, config) {
+export function transformInlineStyleDeclarations(decls, config, options = {}) {
   const items = readDeclarations(decls);
   const definitions = new Map();
   const uses = [];
   collectValues(items, definitions, uses);
-  const variables = buildVariableRoleGraph(uses, definitions);
+  const inheritedVars = options?.inheritedVars instanceof Map ? options.inheritedVars : null;
+  const externalUses = [];
+  if (inheritedVars) {
+    for (const propName of definitions.keys()) {
+      for (const rgbChannels of [false, true]) {
+        const mask = inheritedVars.get(variableKey(propName, rgbChannels)) ?? 0;
+        if (!mask) {
+          continue;
+        }
+        for (const [role, bit] of Object.entries(ROLE_BITS)) {
+          if (mask & bit) {
+            externalUses.push({ name: propName, role, rgbChannels });
+          }
+        }
+      }
+    }
+  }
+  const { active: variables } = buildVariableRoleGraph(uses, definitions, {
+    externalUses,
+    inheritedVars,
+  });
   const writer = createTemplate();
   for (const item of items) {
     item.important = true;

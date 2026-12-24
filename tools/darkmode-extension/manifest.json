@@ -1,0 +1,64 @@
+{
+  "manifest_version": 2,
+  "name": "Stratacat Dark Mode",
+  "version": "1.6.1",
+  "description": "OKLCH dynamic and filter dark mode engine from Stratacat Browser.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "stratacat-darkmode@cyberfracture.com",
+      "strict_min_version": "109.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "icons": {
+    "48": "icons/icon.svg",
+    "96": "icons/icon.svg"
+  },
+  "permissions": [
+    "<all_urls>",
+    "storage",
+    "tabs"
+  ],
+  "background": {
+    "scripts": [
+      "lib/dark-core.js",
+      "src/background.js"
+    ],
+    "persistent": false
+  },
+  "browser_action": {
+    "default_area": "navbar",
+    "default_icon": {
+      "16": "icons/toolbar-moon.svg",
+      "32": "icons/toolbar-moon.svg"
+    },
+    "default_title": "Stratacat Dark Mode (Alt+Shift+D)",
+    "default_popup": "src/popup.html"
+  },
+  "options_ui": {
+    "page": "src/options.html",
+    "open_in_tab": true
+  },
+  "commands": {
+    "toggle-site-dark-mode": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "Toggle Dark Mode for the current site"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": [
+        "lib/dark-core.js",
+        "src/content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": false
+    }
+  ]
+}

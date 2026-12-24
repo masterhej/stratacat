@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-labelledby="title">
+  <title id="title">Dark mode on</title>
+  <path d="M13.5 9.5A5.45 5.45 0 0 1 6.5 2.5a5.75 5.75 0 1 0 7 7Z" fill="#8b73ff"/>
+  <path d="M12 2.1l.42 1.28 1.28.42-1.28.42-.42 1.28-.42-1.28-1.28-.42 1.28-.42Z" fill="#8b73ff"/>
+</svg>

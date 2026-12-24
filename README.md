@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="docs/stratacat-promo.mp4"><img src="https://img.shields.io/badge/Promo_Video-Watch_47s_Demo-7c3aed?logo=vlcmediaplayer&amp;logoColor=white" alt="Watch 47s Stratacat 1.5 Promo Video"></a>
+  <a href="https://addons.mozilla.org/en-US/firefox/addon/stratacat-dark-mode/"><img src="https://img.shields.io/badge/Firefox_Add--on-Stratacat_Dark_Mode-7c5cff?logo=firefoxbrowser&amp;logoColor=white" alt="Get Stratacat Dark Mode on Firefox Add-ons"></a>
   <a href="https://deepwiki.com/masterhej/stratacat"><img src="https://img.shields.io/badge/DeepWiki-Ask%20DeepWiki-2563eb?logo=bookstack&amp;logoColor=white" alt="Ask DeepWiki"></a>
   <a href="https://github.com/masterhej/stratacat/releases/latest"><img src="https://img.shields.io/github/v/release/masterhej/stratacat?label=Latest%20Release" alt="Latest release"></a>
   <a href="https://github.com/masterhej/stratacat/releases"><img src="https://img.shields.io/github/downloads/masterhej/stratacat/total?label=Total%20Downloads" alt="Total downloads"></a>
@@ -27,6 +28,7 @@
   <a href="#separate-network-routes--fail-closed-vpn">Per-Identity VPN</a> ·
   <a href="#hand-a-tab-to-a-background-ai-agent">Background AI Agent</a> ·
   <a href="#stealth-dark-mode">Stealth Dark Mode</a> ·
+  <a href="#firefox-dark-mode-extension">Firefox Add-on</a> ·
   <a href="#install">Install</a> ·
   <a href="#security--isolation-model">Isolation Model</a>
 </p>
@@ -111,6 +113,7 @@ Give each brand or persona its own egress (Direct, explicit SOCKS5/HTTP proxy, *
 
 - **Gecko paint-time darkening under RFP.** Unlike dark-mode extensions that inject DOM styles or flip `prefers-color-scheme: dark`, Stratacat applies perceptual tone mapping directly in Gecko's paint pipeline during rendering. That keeps RFP's uniform light `prefers-color-scheme` reporting intact in **Dynamic** and **Filter** modes (while explicit **Native** mode opts in to reporting dark preference to sites).
 - **One-click Sun/Moon toggle &amp; per-site tuning.** Click the address-bar icon to toggle darkening for the current hostname and remember it automatically, or open the tuning popover to switch between **Off / Native / Dynamic / Filter**, pick built-in palettes, adjust brightness/contrast/sepia, and auto-skip sites that are already dark.
+- **Also available for regular Firefox:** Want Stratacat's zero-dependency OKLCH Dynamic + Filter dark mode engine on standard Firefox without switching browsers? Install **[Stratacat Dark Mode on Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/stratacat-dark-mode/)** *(built from [`tools/darkmode-extension/`](tools/darkmode-extension/README.md); Gecko C++ RFP paint-time darkening and per-site `Native` spoofing remain Stratacat-only)*.
 
 ### Hardened Privacy Foundation, Extensions & Power-User Controls
 
@@ -240,6 +243,18 @@ sha256sum -c SHA256SUMS --ignore-missing && tar -xJf stratacat-1.6.1-linux-x86_6
 ```
 
 From a source checkout, `./stratacat.sh` verifies `dist/SHA256SUMS`, unpacks into a content-hashed directory, registers desktop icons, and preserves your profile automatically.
+
+### Firefox Dark Mode Extension
+
+Run Stratacat's zero-dependency perceptual OKLCH **Dynamic** and **Filter** dark mode engine inside standard Firefox (`109+`), with zero telemetry, five curated dark surfaces, sub-2 ms live sliders, dark-site auto-skip, `Alt+Shift+D` toggling, and offline JSON backups:
+
+<p>
+  <a href="https://addons.mozilla.org/en-US/firefox/addon/stratacat-dark-mode/"><img src="https://img.shields.io/badge/Get_the_Add--on-Firefox_Add--ons_(AMO)-7c5cff?style=for-the-badge&amp;logo=firefoxbrowser&amp;logoColor=white" alt="Get Stratacat Dark Mode on Firefox Add-ons"></a>
+  <a href="https://github.com/masterhej/stratacat/releases/download/v1.6.1/stratacat-darkmode-1.6.1.xpi"><img src="https://img.shields.io/badge/Direct_Download-stratacat--darkmode--1.6.1.xpi-1e232b?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Download stratacat-darkmode-1.6.1.xpi from GitHub Releases"></a>
+</p>
+
+- **Install from Mozilla Add-ons:** [Stratacat Dark Mode on AMO](https://addons.mozilla.org/en-US/firefox/addon/stratacat-dark-mode/) *(standard Firefox Release, ESR, Developer Edition, and LibreWolf)*.
+- **Build from source:** Run `node tools/darkmode-extension/build.mjs` (zero npm dependencies) to generate `dist/darkmode-extension/unpacked/` and `dist/stratacat-darkmode-<version>.xpi`. See [`tools/darkmode-extension/README.md`](tools/darkmode-extension/README.md).
 
 ### MCP & CLI Quickstart
 

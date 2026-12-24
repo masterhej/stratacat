@@ -1,0 +1,469 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPT_DIR, "..", "..");
+const EXT_DIR = path.join(REPO_ROOT, "tools", "darkmode-extension");
+const CORE_DIR = path.join(REPO_ROOT, "overlay", "browser", "components", "brandbrowser", "core");
+const COMMON_SH_PATH = path.join(REPO_ROOT, "scripts", "common.sh");
+
+const DOS_TIME = 0x0000;
+const DOS_DATE = 0x0021; // 1980-01-01
+const ZIP_UTF8_FLAG = 0x0800;
+const ZIP_VERSION_MADE_BY = 0x0314;
+const ZIP_VERSION_NEEDED = 20;
+const ZIP_FILE_EXTERNAL_ATTRS = (0o100644 << 16) >>> 0;
+
+const OPTIONAL_UI_FILES = [
+  "src/popup.html",
+  "src/popup.css",
+  "src/popup.js",
+  "src/options.html",
+  "src/options.css",
+  "src/options.js",
+];
+
+const CRC32_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) {
+    c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  CRC32_TABLE[i] = c >>> 0;
+}
+
+export function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buffer.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+export function readStratacatVersion(commonShPath = COMMON_SH_PATH) {
+  const text = fs.readFileSync(commonShPath, "utf8");
+  const match = /^stratacat_version=["']?([0-9]+(?:\.[0-9]+){0,3})["']?\s*$/m.exec(text);
+  if (!match) {
+    throw new Error("Could not find stratacat_version in scripts/common.sh");
+  }
+  return match[1];
+}
+
+function parseBindingList(spec) {
+  return spec
+    .split(",")
+    .map(part => part.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "").trim())
+    .filter(Boolean)
+    .map(part => {
+      const match = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
+      if (!match) {
+        throw new Error(`Unsupported module binding syntax: ${part}`);
+      }
+      return { sourceName: match[1], localName: match[2] ?? match[1] };
+    });
+}
+
+export function stripModuleSyntax(rawSource, label) {
+  let code = rawSource.replace(/\r\n/g, "\n");
+  const imports = [];
+  const exports = new Map();
+
+  code = code.replace(
+    /^import\s*\{([^}]*)\}\s*from\s*["'][^"']+["']\s*;?[ \t]*$/gm,
+    (_full, spec) => {
+      for (const binding of parseBindingList(spec)) {
+        imports.push(binding);
+      }
+      return "";
+    },
+  );
+
+  code = code.replace(
+    /^export\s*\{([^}]*)\}\s*;?[ \t]*$/gm,
+    (_full, spec) => {
+      for (const binding of parseBindingList(spec)) {
+        exports.set(binding.localName, binding.sourceName);
+      }
+      return "";
+    },
+  );
+
+  code = code.replace(
+    /^(export\s+(?:async\s+)?(?:function|class|const|let|var)\s+)([A-Za-z_$][\w$]*)/gm,
+    (_full, prefix, name) => {
+      exports.set(name, name);
+      return prefix.replace(/^export\s+/, "") + name;
+    },
+  );
+
+  if (/^(?:import|export)\s/m.test(code)) {
+    throw new Error(`Unhandled import/export statement in ${label}`);
+  }
+
+  return {
+    code: code.trim(),
+    imports,
+    exports,
+  };
+}
+
+function formatDestructure(bindings, sourceExpr) {
+  if (bindings.length === 0) {
+    return "";
+  }
+  const seen = new Map();
+  for (const { sourceName, localName } of bindings) {
+    seen.set(localName, sourceName);
+  }
+  const fields = Array.from(seen.entries()).map(([localName, sourceName]) =>
+    localName === sourceName ? localName : `${sourceName}: ${localName}`,
+  );
+  return `const { ${fields.join(", ")} } = ${sourceExpr};\n`;
+}
+
+function formatExportReturn(exportsMap) {
+  const fields = Array.from(exportsMap.entries()).map(([exportName, localName]) =>
+    exportName === localName ? exportName : `${exportName}: ${localName}`,
+  );
+  return `return {\n  ${fields.join(",\n  ")},\n};`;
+}
+
+function wrapCoreModule(varName, label, filePath, depsExpr) {
+  const raw = fs.readFileSync(filePath, "utf8");
+  const { code, imports, exports } = stripModuleSyntax(raw, label);
+  const depLine = depsExpr && imports.length > 0 ? formatDestructure(imports, "__deps") : "";
+  const arg = depsExpr ? depsExpr : "";
+  const param = depsExpr ? "__deps" : "";
+  return [
+    `  // Module: ${label}`,
+    `  const ${varName} = (function (${param}) {`,
+    depLine ? "    " + depLine.trimEnd() : "",
+    code,
+    "    " + formatExportReturn(exports).replace(/\n/g, "\n    "),
+    `  })(${arg});`,
+  ].filter(Boolean).join("\n");
+}
+
+export function buildDarkCoreBundle() {
+  const schemaPath = path.join(CORE_DIR, "BrandDarkModeSchema.mjs");
+  const colorMathPath = path.join(CORE_DIR, "BrandDarkColorMath.mjs");
+  const cssEnginePath = path.join(CORE_DIR, "BrandDarkCssEngine.mjs");
+  const storagePath = path.join(EXT_DIR, "src", "storage.mjs");
+
+  const parts = [
+    "// Generated by tools/darkmode-extension/build.mjs. Do not edit directly.",
+    "(function (globalScope) {",
+    '  "use strict";',
+    "",
+    wrapCoreModule("__schema", "BrandDarkModeSchema.mjs", schemaPath, ""),
+    "",
+    wrapCoreModule("__colorMath", "BrandDarkColorMath.mjs", colorMathPath, "__schema"),
+    "",
+    wrapCoreModule(
+      "__cssEngine",
+      "BrandDarkCssEngine.mjs",
+      cssEnginePath,
+      "Object.assign({}, __schema, __colorMath)",
+    ),
+    "",
+    wrapCoreModule("__storage", "storage.mjs", storagePath, "__schema"),
+    "",
+    "  globalScope.StratacatDarkCore = Object.freeze(Object.assign(",
+    "    {},",
+    "    __schema,",
+    "    __colorMath,",
+    "    __cssEngine,",
+    "    __storage",
+    "  ));",
+    '})(typeof globalThis !== "undefined" ? globalThis : self);',
+    "",
+  ];
+  return parts.join("\n");
+}
+
+export function buildUiSharedBundle(uiSharedPath) {
+  const raw = fs.readFileSync(uiSharedPath, "utf8");
+  const { code, imports, exports } = stripModuleSyntax(raw, "src/ui_shared.mjs");
+  const depLine = imports.length > 0
+    ? "  " + formatDestructure(imports, "globalScope.StratacatDarkCore").trimEnd()
+    : "";
+  const exportFields = Array.from(exports.entries()).map(([exportName, localName]) =>
+    exportName === localName ? exportName : `${exportName}: ${localName}`,
+  );
+  return [
+    "// Generated by tools/darkmode-extension/build.mjs. Do not edit directly.",
+    "(function (globalScope) {",
+    '  "use strict";',
+    depLine,
+    code,
+    `  globalScope.StratacatDarkUI = Object.freeze({\n    ${exportFields.join(",\n    ")},\n  });`,
+    '})(typeof globalThis !== "undefined" ? globalThis : self);',
+    "",
+  ].filter(Boolean).join("\n");
+}
+
+export function validateManifest(manifest, expectedVersion) {
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new Error("manifest.json must be a JSON object");
+  }
+  if (manifest.manifest_version !== 2) {
+    throw new Error(`Expected manifest_version 2, got ${manifest.manifest_version}`);
+  }
+  if (expectedVersion && manifest.version !== expectedVersion) {
+    throw new Error(`Manifest version mismatch: ${manifest.version} !== ${expectedVersion}`);
+  }
+  const gecko = manifest.browser_specific_settings?.gecko;
+  if (gecko?.id !== "stratacat-darkmode@cyberfracture.com") {
+    throw new Error(`Unexpected gecko add-on id: ${gecko?.id}`);
+  }
+  if (typeof gecko?.strict_min_version !== "string" || !gecko.strict_min_version) {
+    throw new Error("Missing browser_specific_settings.gecko.strict_min_version");
+  }
+  const requiredPerms = gecko?.data_collection_permissions?.required;
+  if (!Array.isArray(requiredPerms) || !requiredPerms.includes("none")) {
+    throw new Error('Missing data_collection_permissions.required containing "none"');
+  }
+}
+
+export function collectManifestReferencedPaths(manifest) {
+  const refs = new Set();
+  if (manifest.icons && typeof manifest.icons === "object") {
+    for (const p of Object.values(manifest.icons)) {
+      if (typeof p === "string") refs.add(p);
+    }
+  }
+  if (Array.isArray(manifest.background?.scripts)) {
+    for (const p of manifest.background.scripts) {
+      if (typeof p === "string") refs.add(p);
+    }
+  }
+  const actionIcon = manifest.browser_action?.default_icon;
+  if (typeof actionIcon === "string") {
+    refs.add(actionIcon);
+  } else if (actionIcon && typeof actionIcon === "object") {
+    for (const p of Object.values(actionIcon)) {
+      if (typeof p === "string") refs.add(p);
+    }
+  }
+  if (typeof manifest.browser_action?.default_popup === "string") {
+    refs.add(manifest.browser_action.default_popup);
+  }
+  if (typeof manifest.options_ui?.page === "string") {
+    refs.add(manifest.options_ui.page);
+  }
+  if (Array.isArray(manifest.content_scripts)) {
+    for (const cs of manifest.content_scripts) {
+      if (Array.isArray(cs?.js)) {
+        for (const p of cs.js) {
+          if (typeof p === "string") refs.add(p);
+        }
+      }
+      if (Array.isArray(cs?.css)) {
+        for (const p of cs.css) {
+          if (typeof p === "string") refs.add(p);
+        }
+      }
+    }
+  }
+  return Array.from(refs).sort();
+}
+
+export function buildDeterministicZip(fileMap) {
+  const sortedNames = Array.from(fileMap.keys())
+    .map(name => name.replace(/\\/g, "/").replace(/^\/+/, ""))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const name of sortedNames) {
+    const raw = Buffer.isBuffer(fileMap.get(name))
+      ? fileMap.get(name)
+      : Buffer.from(fileMap.get(name));
+    const nameBuf = Buffer.from(name, "utf8");
+    const checksum = crc32(raw);
+    const deflated = zlib.deflateRawSync(raw, { level: 9 });
+    const useDeflate = deflated.length < raw.length;
+    const method = useDeflate ? 8 : 0;
+    const payload = useDeflate ? deflated : raw;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(ZIP_VERSION_NEEDED, 4);
+    localHeader.writeUInt16LE(ZIP_UTF8_FLAG, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(DOS_TIME, 10);
+    localHeader.writeUInt16LE(DOS_DATE, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(payload.length, 18);
+    localHeader.writeUInt32LE(raw.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, payload);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(ZIP_VERSION_MADE_BY, 4);
+    centralHeader.writeUInt16LE(ZIP_VERSION_NEEDED, 6);
+    centralHeader.writeUInt16LE(ZIP_UTF8_FLAG, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(DOS_TIME, 12);
+    centralHeader.writeUInt16LE(DOS_DATE, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(payload.length, 20);
+    centralHeader.writeUInt32LE(raw.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(ZIP_FILE_EXTERNAL_ATTRS, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + payload.length;
+  }
+
+  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(sortedNames.length, 8);
+  eocd.writeUInt16LE(sortedNames.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+function collectExtensionFiles(version) {
+  const files = new Map();
+  const manifestRaw = fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8");
+  const manifest = JSON.parse(manifestRaw);
+  manifest.version = version;
+  validateManifest(manifest, version);
+
+  files.set("manifest.json", Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8"));
+  files.set("lib/dark-core.js", Buffer.from(buildDarkCoreBundle(), "utf8"));
+  files.set("src/background.js", fs.readFileSync(path.join(EXT_DIR, "src", "background.js")));
+  files.set("src/content.js", fs.readFileSync(path.join(EXT_DIR, "src", "content.js")));
+
+  const uiSharedPath = path.join(EXT_DIR, "src", "ui_shared.mjs");
+  if (fs.existsSync(uiSharedPath)) {
+    files.set("src/ui_shared.js", Buffer.from(buildUiSharedBundle(uiSharedPath), "utf8"));
+  }
+
+  for (const relPath of OPTIONAL_UI_FILES) {
+    const absPath = path.join(EXT_DIR, relPath);
+    if (fs.existsSync(absPath)) {
+      files.set(relPath, fs.readFileSync(absPath));
+    }
+  }
+
+  const iconsDir = path.join(EXT_DIR, "icons");
+  if (fs.existsSync(iconsDir) && fs.statSync(iconsDir).isDirectory()) {
+    const iconNames = fs.readdirSync(iconsDir).sort();
+    for (const iconName of iconNames) {
+      const iconPath = path.join(iconsDir, iconName);
+      if (fs.statSync(iconPath).isFile()) {
+        files.set(`icons/${iconName}`, fs.readFileSync(iconPath));
+      }
+    }
+  }
+
+  return { files, manifest };
+}
+
+function parseArgs(argv) {
+  let outDir = "dist";
+  let version = "";
+  let check = false;
+  let strict = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--check") {
+      check = true;
+    } else if (arg === "--strict") {
+      strict = true;
+    } else if (arg === "--out-dir") {
+      const next = argv[++i];
+      if (!next) throw new Error("Missing value for --out-dir");
+      outDir = next;
+    } else if (arg.startsWith("--out-dir=")) {
+      outDir = arg.slice("--out-dir=".length);
+    } else if (arg === "--version") {
+      const next = argv[++i];
+      if (!next) throw new Error("Missing value for --version");
+      version = next;
+    } else if (arg.startsWith("--version=")) {
+      version = arg.slice("--version=".length);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+
+  return { outDir, version, check, strict };
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const version = args.version || readStratacatVersion();
+  if (!/^[0-9]+(?:\.[0-9]+){0,3}$/.test(version)) {
+    throw new Error(`Invalid extension version: ${version}`);
+  }
+
+  const first = collectExtensionFiles(version);
+  if (args.strict) {
+    const missing = collectManifestReferencedPaths(first.manifest).filter(rel => !first.files.has(rel));
+    if (missing.length > 0) {
+      throw new Error(`Manifest references missing files: ${missing.join(", ")}`);
+    }
+  }
+
+  const xpiFirst = buildDeterministicZip(first.files);
+
+  if (args.check) {
+    const second = collectExtensionFiles(version);
+    const xpiSecond = buildDeterministicZip(second.files);
+    if (Buffer.compare(xpiFirst, xpiSecond) !== 0) {
+      throw new Error("Non-deterministic .xpi output detected");
+    }
+    process.stdout.write(`OK: darkmode-extension ${version} (${first.files.size} files, ${xpiFirst.length} bytes)\n`);
+    return;
+  }
+
+  const resolvedOutDir = path.isAbsolute(args.outDir)
+    ? args.outDir
+    : path.resolve(REPO_ROOT, args.outDir);
+  const unpackedDir = path.join(resolvedOutDir, "darkmode-extension", "unpacked");
+  const xpiPath = path.join(resolvedOutDir, `stratacat-darkmode-${version}.xpi`);
+
+  fs.rmSync(unpackedDir, { recursive: true, force: true });
+  fs.mkdirSync(unpackedDir, { recursive: true });
+
+  const sortedNames = Array.from(first.files.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const relPath of sortedNames) {
+    const dest = path.join(unpackedDir, relPath);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, first.files.get(relPath));
+  }
+
+  fs.mkdirSync(resolvedOutDir, { recursive: true });
+  fs.writeFileSync(xpiPath, xpiFirst);
+
+  process.stdout.write(
+    `Built stratacat-darkmode-${version}.xpi (${sortedNames.length} files, ${xpiFirst.length} bytes)\n`,
+  );
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

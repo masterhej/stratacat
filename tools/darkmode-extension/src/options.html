@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stratacat Dark Mode Settings</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main class="options-shell">
+    <header class="options-header">
+      <h1>Stratacat Dark Mode</h1>
+      <p>Shape the global appearance, manage site overrides, and back up your settings.</p>
+    </header>
+
+    <section class="panel" aria-labelledby="global-heading">
+      <h2 id="global-heading">Global Default</h2>
+      <p class="section-copy">These settings apply to supported pages without a site-specific rule.</p>
+      <div id="global-editor" class="editor-host"></div>
+      <p id="global-status" class="status-line" role="status"></p>
+    </section>
+
+    <section class="panel" aria-labelledby="rules-heading">
+      <div class="section-heading-row">
+        <div>
+          <h2 id="rules-heading">Per-Site Overrides</h2>
+          <p class="section-copy">Site rules take precedence over the global default.</p>
+        </div>
+        <label class="search-label" for="rule-search">
+          <span>Search sites</span>
+          <input id="rule-search" type="search" autocomplete="off" placeholder="example.com">
+        </label>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Site</th>
+              <th scope="col">Mode</th>
+              <th scope="col">Surface</th>
+              <th scope="col">Quick switch</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="site-rules-body"></tbody>
+        </table>
+      </div>
+      <p id="rules-empty" class="empty-state" hidden>No site overrides found.</p>
+      <p id="rules-status" class="status-line" role="status"></p>
+    </section>
+
+    <section class="panel" aria-labelledby="backup-heading">
+      <h2 id="backup-heading">Backup &amp; Restore</h2>
+      <p class="section-copy">Export a deterministic JSON backup or import a previously saved backup.</p>
+      <div class="backup-actions">
+        <button id="export-json" type="button">Export JSON</button>
+        <label class="file-label" for="import-file">
+          <span>Import JSON file</span>
+          <input id="import-file" type="file" accept="application/json,.json">
+        </label>
+      </div>
+      <label class="import-text-label" for="import-text">
+        <span>JSON backup</span>
+        <textarea id="import-text" rows="9" spellcheck="false" placeholder="Paste exported JSON here"></textarea>
+      </label>
+      <div class="backup-actions">
+        <button id="import-json" type="button">Import JSON</button>
+      </div>
+      <p id="backup-status" class="status-line" role="status"></p>
+    </section>
+  </main>
+
+  <script src="../lib/dark-core.js"></script>
+  <script src="ui_shared.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

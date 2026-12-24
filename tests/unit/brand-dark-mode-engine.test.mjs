@@ -26,6 +26,9 @@ import {
 import {
   buildPrepaintCurtainCss,
   buildBaseTokensCss,
+  buildPresentationalAttrsCss,
+  parseLegacyHtmlColor,
+  collectInlineVarInfo,
   buildFilterModeCss,
   compileRulesetToIR,
   renderIRToCss,
@@ -606,4 +609,80 @@ test("canonicalizeSiteKey fast path matches URL parsing and normalizeDarkConfig 
   const edited = normalizeDarkConfig({ ...normalized, brightness: 90 });
   assert.notDeepEqual(edited, normalized);
   assert.equal(edited.brightness, 90);
+});
+
+test("legacy HTML presentational color attributes map at (0,0,0) author specificity", () => {
+  assert.deepEqual(parseLegacyHtmlColor("#f6f6ef"), rgb(246, 246, 239));
+  assert.deepEqual(parseLegacyHtmlColor("f6f6ef"), rgb(246, 246, 239));
+  assert.deepEqual(parseLegacyHtmlColor("fff"), rgb(255, 255, 255));
+  assert.equal(parseLegacyHtmlColor("transparent"), null);
+  assert.equal(parseLegacyHtmlColor("not-a-color"), null);
+
+  const attrs = new Map([
+    ["bgcolor", new Set(["#f6f6ef", "ff6600"])],
+    ["font-color", new Set(["#000000"])],
+    ["hr-color", new Set(["#cccccc"])],
+    ["body-text", new Set(["#111111"])],
+    ["body-link", new Set(["#0000ee"])],
+    ["bordercolor", new Set(["#dddddd"])],
+  ]);
+  const css = buildPresentationalAttrsCss(attrs, DEFAULT_DARK_CONFIG);
+  assert.match(css, /:where\(\[bgcolor="#f6f6ef"\]\) \{ background-color: #161920; \}/);
+  assert.match(css, /:where\(\[bgcolor="ff6600"\]\) \{ background-color: #b04400; \}/);
+  assert.match(css, /:where\(font\[color="#000000"\]\) \{ color: #e8edf5; \}/);
+  assert.match(css, /:where\(hr\[color="#cccccc"\]\) \{ background-color: #[0-9a-f]{6}; border-color: #[0-9a-f]{6}; \}/);
+  assert.match(css, /:where\(body\[text="#111111"\]\) \{ color: #[0-9a-f]{6}; \}/);
+  assert.match(css, /:where\(body\[link="#0000ee"\] :link\) \{ color: #[0-9a-f]{6}; \}/);
+  assert.match(css, /:where\(\[bordercolor="#dddddd"\]\) \{ border-color: #[0-9a-f]{6}; \}/);
+});
+
+test("cross-scope CSS custom properties bridge document :root to shadow DOM and inline styles", () => {
+  // 1) Shadow DOM referencing a custom property defined on document :root
+  const shadowRules = ":host { background: var(--color-ui-modalbackground); color: var(--color-ui-fg); }";
+  const initialShadowIr = compileRulesetToIR(shadowRules);
+  assert.ok(initialShadowIr.unresolvedUses.some(u => u.name === "--color-ui-modalbackground" && u.role === "bg"));
+
+  const docRules = ":root { --color-ui-modalbackground: #ffffff; --color-ui-fg: #111111; }";
+  const docIr = compileRulesetToIR(docRules, { externalUses: initialShadowIr.unresolvedUses });
+  const docCss = renderIRToCss(docIr, DEFAULT_DARK_CONFIG);
+  assert.match(docCss, /--sc-bg--color-ui-modalbackground: #14171f;/);
+  assert.match(docCss, /--sc-fg--color-ui-fg: #[0-9a-f]{6};/);
+
+  const shadowIr = compileRulesetToIR(shadowRules, { inheritedVars: docIr.exportedVars });
+  const shadowCss = renderIRToCss(shadowIr, DEFAULT_DARK_CONFIG);
+  assert.match(shadowCss, /background: var\(--sc-bg--color-ui-modalbackground, var\(--color-ui-modalbackground\)\);/);
+  assert.match(shadowCss, /color: var\(--sc-fg--color-ui-fg, var\(--color-ui-fg\)\);/);
+
+  // 2) Inline style defining an alias var consumed by document CSS (GitHub pattern)
+  const inlineMap = new Map([
+    ["--author-font-color: var(--fgColor-default);", [
+      { property: "--author-font-color", value: "var(--fgColor-default)", important: false },
+    ]],
+    ["color: var(--fgColor-default);", [
+      { property: "color", value: "var(--fgColor-default)", important: false },
+    ]],
+  ]);
+  const inlineInfo = collectInlineVarInfo(inlineMap);
+  const ghDocCss = ":root { --fgColor-default: #1f2328; } .authorLink { color: var(--author-font-color); }";
+  const ghDocIr = compileRulesetToIR(ghDocCss, {
+    externalUses: inlineInfo.externalUses,
+    externalDefs: inlineInfo.externalDefs,
+  });
+  const ghDocRendered = renderIRToCss(ghDocIr, DEFAULT_DARK_CONFIG);
+  assert.match(ghDocRendered, /--sc-fg--fgColor-default: #[0-9a-f]{6};/);
+  assert.match(ghDocRendered, /\.authorLink \{\ncolor: var\(--sc-fg--author-font-color, var\(--author-font-color\)\);/);
+
+  const aliasInline = transformInlineStyleDeclarations(
+    inlineMap.get("--author-font-color: var(--fgColor-default);"),
+    DEFAULT_DARK_CONFIG,
+    { inheritedVars: ghDocIr.exportedVars },
+  );
+  assert.match(aliasInline, /--sc-fg--author-font-color: var\(--sc-fg--fgColor-default, var\(--fgColor-default\)\) !important;/);
+
+  const directInline = transformInlineStyleDeclarations(
+    inlineMap.get("color: var(--fgColor-default);"),
+    DEFAULT_DARK_CONFIG,
+    { inheritedVars: ghDocIr.exportedVars },
+  );
+  assert.match(directInline, /color: var\(--sc-fg--fgColor-default, var\(--fgColor-default\)\) !important;/);
 });

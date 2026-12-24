@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-labelledby="title">
+  <title id="title">Dark mode off</title>
+  <circle cx="8" cy="8" r="2.9" fill="#d97706"/>
+  <path d="M8 1.5V3.1M8 12.9V14.5M1.5 8H3.1M12.9 8H14.5M3.4 3.4L4.55 4.55M11.45 11.45L12.6 12.6M12.6 3.4L11.45 4.55M4.55 11.45L3.4 12.6" fill="none" stroke="#d97706" stroke-width="1.5" stroke-linecap="round"/>
+</svg>
