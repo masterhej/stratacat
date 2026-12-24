@@ -1,6 +1,6 @@
 # Stratacat Agent RPC & MCP Tool Reference
 
-> Generated from `schemas/v1/methods/*.json` (protocol `1.5`, Stratacat `1.6.1`). Do not edit manually.
+> Generated from `schemas/v1/methods/*.json` (protocol `1.5`, Stratacat `1.6.2`). Do not edit manually.
 
 ## Domain: `activity`
 

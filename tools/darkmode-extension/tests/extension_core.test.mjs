@@ -1180,7 +1180,7 @@ test("build.mjs creates deterministic valid .xpi archive and VM-executable lib/d
   const unpackedDir = path.join(tmp1, "darkmode-extension", "unpacked");
   const manifest = JSON.parse(fs.readFileSync(path.join(unpackedDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifest_version, 2);
-  assert.equal(manifest.version, "1.6.1");
+  assert.equal(manifest.version, "1.6.2");
   assert.equal(manifest.browser_specific_settings.gecko.id, "stratacat-darkmode@cyberfracture.com");
   assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, "109.0");
   assert.deepStrictEqual(manifest.browser_specific_settings.gecko.data_collection_permissions.required, ["none"]);
@@ -1235,8 +1235,8 @@ test("build.mjs creates deterministic valid .xpi archive and VM-executable lib/d
   assert.ok(rendered.includes("background-color: #14171f;"));
 
   // Deterministic .xpi archive integrity check
-  const xpi1Path = path.join(tmp1, "stratacat-darkmode-1.6.1.xpi");
-  const xpi2Path = path.join(tmp2, "stratacat-darkmode-1.6.1.xpi");
+  const xpi1Path = path.join(tmp1, "stratacat-darkmode-1.6.2.xpi");
+  const xpi2Path = path.join(tmp2, "stratacat-darkmode-1.6.2.xpi");
   const xpi1 = fs.readFileSync(xpi1Path);
   const xpi2 = fs.readFileSync(xpi2Path);
   assert.equal(Buffer.compare(xpi1, xpi2), 0, ".xpi output must be byte-for-byte deterministic");

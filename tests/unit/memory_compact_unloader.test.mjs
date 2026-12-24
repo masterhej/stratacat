@@ -43,16 +43,56 @@ function createUnloaderHarness({
     },
   };
 
+  const prefObservers = new Map();
+  const mutablePrefs = { ...prefs };
+  const mutableUserPrefs = new Set(userPrefs);
+
+  function notifyPref(key) {
+    for (const obs of Array.from(prefObservers.get(key) ?? [])) {
+      obs.observe?.(null, "nsPref:changed", key);
+    }
+  }
+
   const Services = {
     prefs: {
+      getBoolPref(key, fallback = false) {
+        return Object.hasOwn(mutablePrefs, key) ? Boolean(mutablePrefs[key]) : fallback;
+      },
       getStringPref(key, fallback = "") {
-        return Object.hasOwn(prefs, key) ? String(prefs[key]) : fallback;
+        return Object.hasOwn(mutablePrefs, key) ? String(mutablePrefs[key]) : fallback;
       },
       getIntPref(key, fallback = 0) {
-        return Object.hasOwn(prefs, key) ? Number(prefs[key]) : fallback;
+        return Object.hasOwn(mutablePrefs, key) ? Number(mutablePrefs[key]) : fallback;
+      },
+      setBoolPref(key, value) {
+        mutablePrefs[key] = Boolean(value);
+        mutableUserPrefs.add(key);
+        notifyPref(key);
+      },
+      setStringPref(key, value) {
+        mutablePrefs[key] = String(value);
+        mutableUserPrefs.add(key);
+        notifyPref(key);
+      },
+      setIntPref(key, value) {
+        mutablePrefs[key] = Number(value);
+        mutableUserPrefs.add(key);
+        notifyPref(key);
+      },
+      clearUserPref(key) {
+        delete mutablePrefs[key];
+        mutableUserPrefs.delete(key);
+        notifyPref(key);
       },
       prefHasUserValue(key) {
-        return userPrefs.has(key);
+        return mutableUserPrefs.has(key);
+      },
+      addObserver(key, obs) {
+        if (!prefObservers.has(key)) prefObservers.set(key, new Set());
+        prefObservers.get(key).add(obs);
+      },
+      removeObserver(key, obs) {
+        prefObservers.get(key)?.delete(obs);
       },
     },
     env: {
@@ -114,7 +154,7 @@ function createUnloaderHarness({
     { Services, ChromeUtils, Ci: {} },
   );
 
-  return { mod, fakeWindow, observers, intervals, discardedTabs, events };
+  return { mod, fakeWindow, observers, prefObservers, Services, intervals, discardedTabs, events };
 }
 
 function makeUnloaderTab({
@@ -175,13 +215,38 @@ function createSessionServiceHarness({
   const closedTabs = [];
   const events = [];
 
+  const prefObservers = new Map();
+  const mutablePrefs = { ...prefs };
+  const mutableUserPrefs = new Set();
+
+  function notifyPref(key) {
+    for (const obs of Array.from(prefObservers.get(key) ?? [])) {
+      obs.observe?.(null, "nsPref:changed", key);
+    }
+  }
+
   const Services = {
     prefs: {
       getStringPref(key, fallback = "") {
-        return Object.hasOwn(prefs, key) ? String(prefs[key]) : fallback;
+        return Object.hasOwn(mutablePrefs, key) ? String(mutablePrefs[key]) : fallback;
       },
       getIntPref(key, fallback = 0) {
-        return Object.hasOwn(prefs, key) ? Number(prefs[key]) : fallback;
+        return Object.hasOwn(mutablePrefs, key) ? Number(mutablePrefs[key]) : fallback;
+      },
+      setStringPref(key, value) {
+        mutablePrefs[key] = String(value);
+        mutableUserPrefs.add(key);
+        notifyPref(key);
+      },
+      prefHasUserValue(key) {
+        return mutableUserPrefs.has(key);
+      },
+      addObserver(key, obs) {
+        if (!prefObservers.has(key)) prefObservers.set(key, new Set());
+        prefObservers.get(key).add(obs);
+      },
+      removeObserver(key, obs) {
+        prefObservers.get(key)?.delete(obs);
       },
     },
     env: {
@@ -336,16 +401,52 @@ function makePoolRecord({
   };
 }
 
-test("BrandTabUnloader detects compact profile via pref and env with expected defaults", () => {
-  const standard = createUnloaderHarness();
-  assert.equal(standard.mod.isCompactMemoryProfile(), false);
-  assert.equal(standard.mod.getSweepIntervalMs(), 60000);
-  assert.equal(standard.mod.getIdleUnloadThresholdMs(), 0);
-  standard.mod.BrandTabUnloader.init();
-  assert.equal(standard.intervals.length, 1);
-  assert.equal(standard.intervals[0].ms, 60000);
-  standard.mod.BrandTabUnloader.shutdown();
-  assert.equal(standard.intervals[0].cleared, true);
+test("BrandTabUnloader defaults to disabled and detects standard/compact profiles via pref and env", async () => {
+  const now = 10_000_000;
+  const brands = [{ uuid: "brand-std", userContextId: 10, persistSessionCookies: false }];
+  const idleTab = makeUnloaderTab({ id: "tab-std-1", userContextId: 10, lastAccessed: now - 10 * 60 * 1000 });
+
+  // Off by default: no sweep timer, evaluate() is a no-op on periodic and memory-pressure.
+  const disabledDefault = createUnloaderHarness({ brands, tabs: [idleTab] });
+  assert.equal(disabledDefault.mod.isCompactMemoryProfile(), false);
+  assert.equal(disabledDefault.mod.isUnloaderEnabled(), false);
+  assert.equal(disabledDefault.mod.getSweepIntervalMs(), 60000);
+  assert.equal(disabledDefault.mod.getIdleUnloadThresholdMs(), 0);
+  disabledDefault.mod.BrandTabUnloader.init();
+  assert.equal(disabledDefault.intervals.length, 0);
+  assert.deepEqual(Array.from(await disabledDefault.mod.BrandTabUnloader.evaluate({ reason: "periodic", now })), []);
+  assert.deepEqual(Array.from(await disabledDefault.mod.BrandTabUnloader.evaluate({ reason: "memory-pressure", now })), []);
+  assert.equal(disabledDefault.discardedTabs.length, 0);
+
+  // Live pref toggle enables standard 60s unloading without restart, then compact 30s, then disables cleanly.
+  disabledDefault.Services.prefs.setBoolPref("stratacat.unloader.enabled", true);
+  assert.equal(disabledDefault.mod.isUnloaderEnabled(), true);
+  assert.equal(disabledDefault.intervals.length, 1);
+  assert.equal(disabledDefault.intervals[0].ms, 60000);
+  assert.equal(disabledDefault.intervals[0].cleared, false);
+
+  disabledDefault.Services.prefs.setStringPref("stratacat.memory.profile", "compact");
+  assert.equal(disabledDefault.mod.isCompactMemoryProfile(), true);
+  assert.equal(disabledDefault.intervals[0].cleared, true);
+  assert.equal(disabledDefault.intervals.length, 2);
+  assert.equal(disabledDefault.intervals[1].ms, 30000);
+
+  disabledDefault.Services.prefs.setBoolPref("stratacat.unloader.enabled", false);
+  assert.equal(disabledDefault.mod.isUnloaderEnabled(), true, "compact profile keeps unloader enabled");
+  disabledDefault.Services.prefs.setStringPref("stratacat.memory.profile", "standard");
+  assert.equal(disabledDefault.mod.isCompactMemoryProfile(), false);
+  assert.equal(disabledDefault.mod.isUnloaderEnabled(), false);
+  assert.equal(disabledDefault.intervals.at(-1).cleared, true);
+  disabledDefault.mod.BrandTabUnloader.shutdown();
+
+  // Explicit standard user pref overrides inherited STRATACAT_MEMORY_PROFILE=compact env var.
+  const envOverridden = createUnloaderHarness({
+    env: { STRATACAT_MEMORY_PROFILE: "compact" },
+    prefs: { "stratacat.memory.profile": "standard" },
+    userPrefs: new Set(["stratacat.memory.profile"]),
+  });
+  assert.equal(envOverridden.mod.isCompactMemoryProfile(), false);
+  assert.equal(envOverridden.mod.isUnloaderEnabled(), false);
 
   const compactPref = createUnloaderHarness({
     prefs: {
@@ -354,6 +455,7 @@ test("BrandTabUnloader detects compact profile via pref and env with expected de
     },
   });
   assert.equal(compactPref.mod.isCompactMemoryProfile(), true);
+  assert.equal(compactPref.mod.isUnloaderEnabled(), true);
   assert.equal(compactPref.mod.getSweepIntervalMs(), 30000);
   assert.equal(compactPref.mod.getIdleUnloadThresholdMs(), 5 * 60 * 1000);
   compactPref.mod.BrandTabUnloader.init();
@@ -364,6 +466,7 @@ test("BrandTabUnloader detects compact profile via pref and env with expected de
     env: { STRATACAT_MEMORY_PROFILE: "compact" },
   });
   assert.equal(compactEnv.mod.isCompactMemoryProfile(), true);
+  assert.equal(compactEnv.mod.isUnloaderEnabled(), true);
   assert.equal(compactEnv.mod.getSweepIntervalMs(), 30000);
   assert.equal(compactEnv.mod.getIdleUnloadThresholdMs(), 5 * 60 * 1000);
 
@@ -610,5 +713,25 @@ test("BrandAgentSessionService memory-pressure observer immediately reclaims det
 
   await harness.service.shutdown();
   assert.equal(harness.observers.get("memory-pressure")?.size ?? 0, 0);
+  assert.equal(harness.timers.size, 0);
+});
+
+test("BrandAgentSessionService starts and stops pool reclaim timer live when stratacat.memory.profile changes", async () => {
+  const harness = createSessionServiceHarness({
+    brands: [{ uuid: "brand-a", persistSessionCookies: false }],
+  });
+  harness.service.setInitialized(true);
+  assert.equal(harness.isCompactMemoryProfile(), false);
+  assert.equal(harness.timers.size, 0);
+
+  harness.Services.prefs.setStringPref("stratacat.memory.profile", "compact");
+  assert.equal(harness.isCompactMemoryProfile(), true);
+  assert.equal(harness.timers.size, 1);
+
+  harness.Services.prefs.setStringPref("stratacat.memory.profile", "standard");
+  assert.equal(harness.isCompactMemoryProfile(), false);
+  assert.equal(harness.timers.size, 0);
+
+  await harness.service.shutdown();
   assert.equal(harness.timers.size, 0);
 });

@@ -83,15 +83,21 @@ const DAILY_BACKUP_INTERVAL_MS = 24 * 3600 * 1000;
 const MEMORY_PROFILE_PREF = "stratacat.memory.profile";
 const MEMORY_PROFILE_ENV = "STRATACAT_MEMORY_PROFILE";
 const COMPACT_PROFILE_VALUE = "compact";
+const STANDARD_PROFILE_VALUE = "standard";
 const COMPACT_POOL_IDLE_MS = 5 * 60 * 1000;
 const COMPACT_POOL_SWEEP_INTERVAL_MS = 30 * 1000;
 const MEMORY_PRESSURE_TOPIC = "memory-pressure";
 
 export function isCompactMemoryProfile() {
   try {
+    const hasUserPref = Boolean(Services?.prefs?.prefHasUserValue?.(MEMORY_PROFILE_PREF));
     const prefVal = Services?.prefs?.getStringPref?.(MEMORY_PROFILE_PREF, "");
-    if (String(prefVal ?? "").trim().toLowerCase() === COMPACT_PROFILE_VALUE) {
+    const normalized = String(prefVal ?? "").trim().toLowerCase();
+    if (normalized === COMPACT_PROFILE_VALUE) {
       return true;
+    }
+    if (hasUserPref && normalized === STANDARD_PROFILE_VALUE) {
+      return false;
     }
   } catch {}
   try {
@@ -1906,7 +1912,32 @@ export class BrandAgentSessionService {
         this._memoryPressureObserver = observer;
       } catch {}
     }
-    if (this._poolReclaimTimer == null && this.isCompactMemoryProfile()) {
+    if (!this._memoryProfilePrefObserver && typeof Services?.prefs?.addObserver === "function") {
+      const prefObserver = {
+        observe: () => {
+          this._syncPoolReclaimTimer();
+        },
+      };
+      if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function") {
+        prefObserver.QueryInterface = ChromeUtils.generateQI(["nsIObserver"]);
+      }
+      try {
+        Services.prefs.addObserver(MEMORY_PROFILE_PREF, prefObserver);
+        this._memoryProfilePrefObserver = prefObserver;
+      } catch {}
+    }
+    this._syncPoolReclaimTimer();
+  }
+
+  _syncPoolReclaimTimer() {
+    if (this._shuttingDown || !this._initialized || !this.isCompactMemoryProfile()) {
+      if (this._poolReclaimTimer != null) {
+        this._clearTimer(this._poolReclaimTimer);
+        this._poolReclaimTimer = null;
+      }
+      return;
+    }
+    if (this._poolReclaimTimer == null) {
       const scheduleNext = () => {
         if (this._shuttingDown) {
           return;
@@ -1933,6 +1964,12 @@ export class BrandAgentSessionService {
     if (this._poolReclaimTimer != null) {
       this._clearTimer(this._poolReclaimTimer);
       this._poolReclaimTimer = null;
+    }
+    if (this._memoryProfilePrefObserver) {
+      try {
+        Services?.prefs?.removeObserver?.(MEMORY_PROFILE_PREF, this._memoryProfilePrefObserver);
+      } catch {}
+      this._memoryProfilePrefObserver = null;
     }
     if (this._memoryPressureObserver) {
       try {

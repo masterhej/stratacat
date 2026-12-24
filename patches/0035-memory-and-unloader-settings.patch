@@ -1,0 +1,84 @@
+diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/components/preferences/config/tabs-browsing.mjs
+index 0a431ec..794fd79 100644
+--- a/browser/components/preferences/config/tabs-browsing.mjs
++++ b/browser/components/preferences/config/tabs-browsing.mjs
+@@ -69,6 +69,8 @@ Preferences.addAll([
+   { id: "dom.ipc.processCount", type: "int" },
+   { id: "dom.ipc.processCount.web", type: "int" },
+   { id: "layers.acceleration.disabled", type: "bool", inverted: true },
++  { id: "stratacat.unloader.enabled", type: "bool" },
++  { id: "stratacat.memory.profile", type: "string" },
+ 
+   // CFR
+   {
+@@ -439,6 +441,36 @@ Preferences.addSetting({
+     return val;
+   },
+ });
++Preferences.addSetting({
++  id: "brandLowRamMode",
++  pref: "stratacat.memory.profile",
++  get(val) {
++    const normalized = String(val ?? "").trim().toLowerCase();
++    if (normalized === "compact") {
++      return true;
++    }
++    if (
++      Services.prefs.prefHasUserValue("stratacat.memory.profile") &&
++      normalized === "standard"
++    ) {
++      return false;
++    }
++    return (
++      String(Services.env.get("STRATACAT_MEMORY_PROFILE") ?? "")
++        .trim()
++        .toLowerCase() === "compact"
++    );
++  },
++  set: checked => (checked ? "compact" : "standard"),
++});
++Preferences.addSetting({
++  id: "brandTabUnloaderEnabled",
++  pref: "stratacat.unloader.enabled",
++  deps: ["brandLowRamMode"],
++  get: (val, { brandLowRamMode }) =>
++    brandLowRamMode.value ? true : Boolean(val),
++  disabled: ({ brandLowRamMode }) => Boolean(brandLowRamMode.value),
++});
+ 
+ // Recommendations settings
+ Preferences.addSetting({
+@@ -624,6 +656,14 @@ SettingGroupManager.registerGroups({
+         id: "allowHWAccel",
+         l10nId: "performance-allow-hw-accel",
+       },
++      {
++        id: "brandTabUnloaderEnabled",
++        l10nId: "performance-unload-inactive-tabs",
++      },
++      {
++        id: "brandLowRamMode",
++        l10nId: "performance-low-ram-mode",
++      },
+     ],
+   },
+   recommendations: {
+diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser/locales/en-US/browser/preferences/preferences.ftl
+index 31118e8..194892f 100644
+--- a/browser/locales/en-US/browser/preferences/preferences.ftl
++++ b/browser/locales/en-US/browser/preferences/preferences.ftl
+@@ -859,6 +859,14 @@ performance-allow-hw-accel =
+     .label = Use hardware acceleration when available
+     .accesskey = r
+ 
++performance-unload-inactive-tabs =
++    .label = Automatically unload inactive background tabs
++    .description = Periodically free memory from inactive background tabs across profiles. Active, audio, media-capture, upload, prompt, and agent tabs stay protected.
++
++performance-low-ram-mode =
++    .label = Low-RAM (compact memory) mode
++    .description = Aggressively unload background tabs idle for 5 minutes, reclaim idle agent pool tabs, and prioritize memory savings on low-RAM systems.
++
+ performance-limit-content-process-option = Content process limit
+     .accesskey = l
+ 

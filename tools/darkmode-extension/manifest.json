@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Stratacat Dark Mode",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "description": "OKLCH dynamic and filter dark mode engine from Stratacat Browser.",
   "browser_specific_settings": {
     "gecko": {

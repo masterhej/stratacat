@@ -1,5 +1,5 @@
 pkgname=stratacat
-pkgver=1.6.1
+pkgver=1.6.2
 pkgrel=1
 pkgdesc='Multi-profile privacy browser with per-profile fail-closed VPN and background AI agent'
 arch=('x86_64')

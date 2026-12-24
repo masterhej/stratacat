@@ -12,6 +12,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-24
+
+### Added
+- **Performance settings toggles for background tab unloading and Low-RAM mode:** Added **Automatically unload inactive background tabs** (`stratacat.unloader.enabled`, default `false`) and **Low-RAM (compact memory) mode** (`stratacat.memory.profile`, default `"standard"`) under **Settings -> Tabs and browsing -> Performance** (`0035-memory-and-unloader-settings.patch`). Both toggles apply live without restarting Stratacat; desktop tabs now remain loaded by default unless enabled, while `stratacat-agent daemon --memory-profile compact` continues enabling compact mode automatically.
+- **Standalone Firefox Dark Mode WebExtension (`tools/darkmode-extension/`):** Exported Stratacat's perceptual OKLCH Dynamic + Filter dark mode engine into a zero-dependency Firefox MV2 add-on (`stratacat-darkmode-1.6.2.xpi`) with a toolbar button (`default_area: "navbar"`), five curated dark surfaces, live sliders, per-site rules, dark-site auto-skip, `Alt+Shift+D` toggling, cookie-less cross-origin stylesheet fetching, and deterministic offline JSON backups.
+
+### Fixed
+- **HTML presentational color attributes & cross-scope CSS custom properties in Dynamic Dark Mode:** Added legacy HTML color attribute mapping (`[bgcolor]`, `font[color]`, `hr[color]`, `body[text|link|vlink|alink]`, `[bordercolor]`) at `(0,0,0)` author specificity and bridged CSS custom properties across `:root`, open Shadow DOM roots, and inline `[style]` declarations in `BrandDarkCssEngine.mjs`, `BrandDarkModeChild.sys.mjs`, and the standalone Firefox extension (fixing contrast on sites like Hacker News, Shadow DOM modals on Reddit, and inline variable aliases on GitHub).
+
 ## [1.6.1] - 2026-12-18
 
 ### Fixed

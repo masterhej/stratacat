@@ -13,13 +13,21 @@ const BrandUnloaderLogic =
 const MEMORY_PRESSURE_TOPIC = "memory-pressure";
 const DEFAULT_INTERVAL_MS = 60000;
 const COMPACT_INTERVAL_MS = 30000;
+const ENABLED_PREF = "stratacat.unloader.enabled";
 const INTERVAL_PREF = "stratacat.unloader.interval_ms";
 const IDLE_MINUTES_PREF = "stratacat.unloader.idle_minutes";
 const MEMORY_PROFILE_PREF = "stratacat.memory.profile";
 const MEMORY_PROFILE_ENV = "STRATACAT_MEMORY_PROFILE";
 const COMPACT_PROFILE_VALUE = "compact";
+const STANDARD_PROFILE_VALUE = "standard";
 const DEFAULT_COMPACT_IDLE_MINUTES = 5;
 const LARGE_UPLOAD_BYTES = 65536;
+const OBSERVED_PREFS = [
+  ENABLED_PREF,
+  MEMORY_PROFILE_PREF,
+  INTERVAL_PREF,
+  IDLE_MINUTES_PREF,
+];
 
 const lazy = {};
 if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.defineESModuleGetters === "function") {
@@ -61,13 +69,38 @@ function readIntPref(name, fallback) {
   return fallback;
 }
 
+function readBoolPref(name, fallback = false) {
+  try {
+    if (typeof Services !== "undefined" && typeof Services?.prefs?.getBoolPref === "function") {
+      return Boolean(Services.prefs.getBoolPref(name, fallback));
+    }
+  } catch {}
+  return fallback;
+}
+
 export function isCompactMemoryProfile() {
+  let hasUserPref = false;
+  try {
+    if (typeof Services !== "undefined" && typeof Services?.prefs?.prefHasUserValue === "function") {
+      hasUserPref = Boolean(Services.prefs.prefHasUserValue(MEMORY_PROFILE_PREF));
+    }
+  } catch {}
   const prefVal = readStringPref(MEMORY_PROFILE_PREF, "").trim().toLowerCase();
   if (prefVal === COMPACT_PROFILE_VALUE) {
     return true;
   }
+  if (hasUserPref && prefVal === STANDARD_PROFILE_VALUE) {
+    return false;
+  }
   const envVal = readEnvVar(MEMORY_PROFILE_ENV).trim().toLowerCase();
   return envVal === COMPACT_PROFILE_VALUE;
+}
+
+export function isUnloaderEnabled() {
+  if (isCompactMemoryProfile()) {
+    return true;
+  }
+  return readBoolPref(ENABLED_PREF, false);
 }
 
 export function getSweepIntervalMs() {
@@ -202,9 +235,14 @@ export const BrandTabUnloader = {
   _unregisterStatusProvider: null,
   _attachedWindows: new WeakSet(),
   _cookieFlusher: null,
+  _prefObserver: null,
 
   isCompactMemoryProfile() {
     return isCompactMemoryProfile();
+  },
+
+  isUnloaderEnabled() {
+    return isUnloaderEnabled();
   },
 
   getSweepIntervalMs() {
@@ -213,6 +251,25 @@ export const BrandTabUnloader = {
 
   getIdleUnloadThresholdMs() {
     return getIdleUnloadThresholdMs();
+  },
+
+  _syncSweepTimer() {
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    if (!this._initialized || !this.isUnloaderEnabled()) {
+      return;
+    }
+    let interval = this.getSweepIntervalMs();
+    this._timer = setInterval(
+      () => {
+        this.evaluate({ reason: "periodic" }).catch((ex) =>
+          console.error("BrandTabUnloader: periodic evaluation failed", ex),
+        );
+      },
+      interval,
+    );
   },
 
   setCookieFlusher(fn) {
@@ -257,15 +314,23 @@ export const BrandTabUnloader = {
     for (let window of Services.wm.getEnumerator("navigator:browser")) {
       this.attachWindow(window);
     }
-    let interval = this.getSweepIntervalMs();
-    this._timer = setInterval(
-      () => {
-        this.evaluate({ reason: "periodic" }).catch((ex) =>
-          console.error("BrandTabUnloader: periodic evaluation failed", ex),
-        );
-      },
-      interval,
-    );
+    if (typeof Services?.prefs?.addObserver === "function") {
+      const prefObserver = {
+        observe: () => {
+          this._syncSweepTimer();
+        },
+      };
+      if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.generateQI === "function") {
+        prefObserver.QueryInterface = ChromeUtils.generateQI(["nsIObserver"]);
+      }
+      this._prefObserver = prefObserver;
+      for (const pref of OBSERVED_PREFS) {
+        try {
+          Services.prefs.addObserver(pref, prefObserver);
+        } catch {}
+      }
+    }
+    this._syncSweepTimer();
     this._unregisterStatusProvider = BrandCatalog.registerStatusProvider(
       (uuid) => this.getBrandStatusSignals(uuid),
     );
@@ -280,6 +345,14 @@ export const BrandTabUnloader = {
     Services.obs.removeObserver(this, "http-on-opening-request");
     Services.obs.removeObserver(this, "http-on-stop-request");
     Services.obs.removeObserver(this, "domwindowopened");
+    if (this._prefObserver && typeof Services?.prefs?.removeObserver === "function") {
+      for (const pref of OBSERVED_PREFS) {
+        try {
+          Services.prefs.removeObserver(pref, this._prefObserver);
+        } catch {}
+      }
+    }
+    this._prefObserver = null;
     for (let window of Services.wm.getEnumerator("navigator:browser")) {
       this.detachWindow(window);
     }
@@ -366,6 +439,9 @@ export const BrandTabUnloader = {
 
   observe(subject, topic) {
     if (topic == MEMORY_PRESSURE_TOPIC) {
+      if (!this.isUnloaderEnabled()) {
+        return;
+      }
       this.evaluate({ reason: "memory-pressure" }).catch((ex) =>
         console.error(
           "BrandTabUnloader: memory-pressure evaluation failed",
@@ -636,6 +712,9 @@ export const BrandTabUnloader = {
   },
 
   async _evaluateInternal(reason, now = Date.now()) {
+    if (!this.isUnloaderEnabled()) {
+      return [];
+    }
     const compact = this.isCompactMemoryProfile();
     const idleThresholdMs = this.getIdleUnloadThresholdMs();
     let signals = this.collectTabSignals();

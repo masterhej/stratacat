@@ -17,10 +17,25 @@ add_task(async function unloaderKeepsEvictingAfterFirstDiscard() {
     const unloader = brandService("BrandTabUnloader");
     await TestUtils.waitForCondition(() => unloader.collectTabSignals()
       .filter(signal => tabs.includes(signal.tab)).every(signal => !signal.activeFetch));
-    for (let pass = 0; pass < tabs.length; pass++) {
-      const evicted = await unloader.evaluate({ reason: "periodic" });
-      is(evicted.length, 1, "One eligible tab is discarded on each pass");
-      is(tabs.filter(tab => tab.hasAttribute("pending")).length, pass + 1);
+    const hadEnabled = Services.prefs.prefHasUserValue("stratacat.unloader.enabled");
+    const prevEnabled = Services.prefs.getBoolPref("stratacat.unloader.enabled", false);
+    try {
+      Services.prefs.setBoolPref("stratacat.unloader.enabled", false);
+      const skipped = await unloader.evaluate({ reason: "periodic" });
+      is(skipped.length, 0, "Disabled unloader leaves background tabs loaded");
+
+      Services.prefs.setBoolPref("stratacat.unloader.enabled", true);
+      for (let pass = 0; pass < tabs.length; pass++) {
+        const evicted = await unloader.evaluate({ reason: "periodic" });
+        is(evicted.length, 1, "One eligible tab is discarded on each pass");
+        is(tabs.filter(tab => tab.hasAttribute("pending")).length, pass + 1);
+      }
+    } finally {
+      if (hadEnabled) {
+        Services.prefs.setBoolPref("stratacat.unloader.enabled", prevEnabled);
+      } else {
+        Services.prefs.clearUserPref("stratacat.unloader.enabled");
+      }
     }
   } finally {
     for (const tab of tabs) {
